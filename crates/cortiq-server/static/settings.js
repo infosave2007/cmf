@@ -263,7 +263,8 @@ const serverSettings = (() => {
     const ctx = engine.context !== undefined ? engine.context : (now.context || 0);
     const reqSlots = engine.slots !== undefined ? engine.slots : (now.slots || 1);
     const effSlots = vm.single_gpu_slot ? 1 : reqSlots;
-    const kvBytes = (vm.kv_bytes_per_token * ctx + vm.fixed_state_bytes) * effSlots;
+    const contexts = vm.shared_contexts ? Math.min(effSlots, vm.shared_contexts) : effSlots;
+    const kvBytes = vm.kv_bytes_per_token * ctx * contexts + vm.fixed_state_bytes * effSlots;
     const reservePerCard = Math.min(gib, minCardAvail * 0.15);
     const needBytes = vm.dense_base_bytes + kvBytes + reservePerCard * nCards;
     const perCardNeed = (vm.dense_base_bytes + kvBytes) / nCards + reservePerCard;

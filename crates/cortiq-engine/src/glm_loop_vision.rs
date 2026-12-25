@@ -84,14 +84,15 @@ pub struct Tower {
     pool: Option<Arc<Pool>>,
 }
 
-/// Whether `model` is a GLM-5.4 file with its vision tower.
+/// Whether `model` is a GLM-5.4 or a Hy4-flash file with its vision tower.
 pub fn has_vision(model: &CmfModel) -> bool {
-    model.header.arch.arch_name == "glm_loop" && model.tensor("vision.patch_embed.proj.weight").is_some()
+    crate::hy4_vision::has_vision(model)
+        || model.header.arch.arch_name == "glm_loop" && model.tensor("vision.patch_embed.proj.weight").is_some()
 }
 
-/// The rows a picture may take: `CMF_GLM_IMAGE_TOKENS`, 2048 unless set.
-fn budget() -> usize {
-    std::env::var("CMF_GLM_IMAGE_TOKENS").ok().and_then(|v| v.trim().parse().ok()).filter(|&v| v >= 16).unwrap_or(2048)
+/// The rows a picture may take: `var`, `most` unless set.
+fn budget(var: &str, most: usize) -> usize {
+    std::env::var(var).ok().and_then(|v| v.trim().parse().ok()).filter(|&v| v >= 16).unwrap_or(most)
 }
 
 /// The canvas (height, width) of a picture, whole `cell`s within `fewest..=most` of them.
@@ -397,16 +398,54 @@ impl Tower {
     }
 }
 
+/// The tower of either family.
+enum Eyes {
+    Glm(Tower),
+    Hy4(crate::hy4_vision::Tower),
+}
+
+impl Eyes {
+    /// The width of its rows, the marks before a picture, of its rows and after it, and the family's name.
+    fn marks(&self) -> (usize, [u32; 3], &'static str) {
+        match self {
+            Eyes::Glm(t) => (t.out, t.ids, "GLM-5.4"),
+            Eyes::Hy4(t) => (t.out, t.ids, "Hy4-flash"),
+        }
+    }
+
+    /// A picture's rows and how many down and across.
+    fn look(&self, img: &RgbFrame, max_pixels: Option<usize>) -> Result<(Vec<f32>, usize, usize), String> {
+        match self {
+            Eyes::Glm(t) => {
+                let cell = t.patch * t.merge;
+                let most = max_pixels.map_or(usize::MAX, |p| p / (cell * cell)).min(budget("CMF_GLM_IMAGE_TOKENS", 2048));
+                let (patches, gh, gw) = t.patches(img, most);
+                Ok((t.forward(&patches, gh, gw), gh / t.merge, gw / t.merge))
+            }
+            Eyes::Hy4(t) => {
+                let cell = t.patch * t.cells;
+                let most = budget("CMF_HY4_IMAGE_TOKENS", 4096).saturating_mul(cell * cell);
+                let (patches, gh, gw) = t.patches(img, most.min(max_pixels.unwrap_or(usize::MAX)))?;
+                // a row of cells ends with the newline
+                Ok((t.forward(&patches, gh, gw), gh / t.cells, gw / t.cells + 1))
+            }
+        }
+    }
+}
+
 /// The tower of `model`, kept for the next request.
-fn tower_of(model: &Arc<CmfModel>) -> Result<Arc<Tower>, String> {
-    static LAST: Mutex<Option<(u64, Arc<Tower>)>> = Mutex::new(None);
+fn tower_of(model: &Arc<CmfModel>) -> Result<Arc<Eyes>, String> {
+    static LAST: Mutex<Option<(u64, Arc<Eyes>)>> = Mutex::new(None);
     let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, t)) = g.as_ref().filter(|(k, _)| *k == model.uid()) {
         return Ok(t.clone());
     }
     let t0 = std::time::Instant::now();
-    let t = Arc::new(Tower::load(model)?);
-    tracing::info!("glm vision: tower loaded in {:.2} s", t0.elapsed().as_secs_f64());
+    let t = Arc::new(match crate::hy4_vision::has_vision(model) {
+        true => Eyes::Hy4(crate::hy4_vision::Tower::load(model)?),
+        false => Eyes::Glm(Tower::load(model)?),
+    });
+    tracing::info!("{} vision: tower loaded in {:.2} s", t.marks().2, t0.elapsed().as_secs_f64());
     *g = Some((model.uid(), t.clone()));
     Ok(t)
 }
@@ -429,7 +468,7 @@ fn take_pictures(messages: &[Value]) -> Result<(Vec<Value>, Vec<Value>), String>
             } else if let Some(t) = part.as_str().or_else(|| part["text"].as_str()) {
                 text.push_str(t);
             } else {
-                return Err(format!("GLM-5.4: unsupported content part '{}' (text and pictures only)", part["type"].as_str().unwrap_or("")));
+                return Err(format!("unsupported content part '{}' (text and pictures only)", part["type"].as_str().unwrap_or("")));
             }
         }
         msg["content"] = Value::String(text);
@@ -464,36 +503,35 @@ pub fn prepare(
         let token_ids = tok.try_apply_chat_template_json_with_reasoning_effort(&messages, tools, thinking, reasoning_effort)?;
         return Ok(Prepared { token_ids, media: None });
     }
-    let model = pipeline.model.as_ref().filter(|m| has_vision(m)).ok_or("this GLM-5.4 file has no vision tower")?;
+    let model = pipeline.model.as_ref().filter(|m| has_vision(m)).ok_or("this file has no vision tower")?;
     let text = tok.render_chat_or_tekken_json(&messages, tools, thinking, reasoning_effort)?;
     let parts: Vec<&str> = text.split(PLACE).collect();
     if parts.len() != pictures.len() + 1 {
-        return Err(format!("GLM-5.4: the template kept {} of {} pictures", parts.len() - 1, pictures.len()));
+        return Err(format!("the template kept {} of {} pictures", parts.len() - 1, pictures.len()));
     }
     let tower = tower_of(model)?;
-    if tower.out != pipeline.hidden_size {
-        return Err(format!("GLM-5.4: the tower's rows are {} wide, the text model's {}", tower.out, pipeline.hidden_size));
+    let (width, marks, name) = tower.marks();
+    if width != pipeline.hidden_size {
+        return Err(format!("{name}: the tower's rows are {width} wide, the text model's {}", pipeline.hidden_size));
     }
-    let cell = tower.patch * tower.merge;
-    let most = max_pixels.map_or(usize::MAX, |p| p / (cell * cell)).min(budget());
     let mut ids = tok.with_bos(tok.encode(parts[0]));
     let (mut rows, mut spans, mut grids) = (Vec::new(), Vec::new(), Vec::new());
     for (src, after) in pictures.iter().zip(&parts[1..]) {
         let frame = crate::media::decode_rgb(&crate::media::load_image_bytes(src)?)?;
-        let (patches, gh, gw) = tower.patches(&frame, most);
         let t0 = std::time::Instant::now();
-        let got = tower.forward(&patches, gh, gw);
+        let looked = tower.look(&frame, max_pixels);
         crate::gpu::vision_release();
-        let n = gh * gw / (tower.merge * tower.merge);
-        if got.len() != n * tower.out || got.iter().any(|v| !v.is_finite()) {
-            return Err("GLM-5.4: the vision tower's rows are not finite".into());
+        let (got, down, across) = looked?;
+        let n = down * across;
+        if got.len() != n * width || got.iter().any(|v| !v.is_finite()) {
+            return Err(format!("{name}: the vision tower's rows are not finite"));
         }
-        tracing::info!("glm vision: {}x{}, {n} rows in {:.2} s", frame.width, frame.height, t0.elapsed().as_secs_f64());
-        ids.push(tower.ids[0]);
+        tracing::info!("{name} vision: {}x{}, {n} rows in {:.2} s", frame.width, frame.height, t0.elapsed().as_secs_f64());
+        ids.push(marks[0]);
         spans.push((ids.len(), n));
-        grids.push((ids.len(), gh / tower.merge, gw / tower.merge));
-        ids.resize(ids.len() + n, tower.ids[1]);
-        ids.push(tower.ids[2]);
+        grids.push((ids.len(), down, across));
+        ids.resize(ids.len() + n, marks[1]);
+        ids.push(marks[2]);
         rows.extend(got);
         ids.extend(tok.encode(after));
     }

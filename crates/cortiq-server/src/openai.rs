@@ -339,6 +339,20 @@ pub(crate) fn too_long(info: &crate::ServerInfo, tokens: usize) -> Option<Respon
     })
 }
 
+/// 429 when `CMF_SERVE_QUEUE` requests (64) wait for a slot already: better said at once than after minutes in the line.
+pub(crate) fn crowded(state: &AppState) -> Option<Response> {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| std::env::var("CMF_SERVE_QUEUE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64));
+    // this one is counted already
+    let waiting = state.monitor.running().saturating_sub(1).saturating_sub(state.slots.busy());
+    (waiting >= most).then(|| {
+        let message = format!("{waiting} requests wait for {} slots already, try again later", state.slots.n_slots());
+        let mut resp = coded_error(StatusCode::TOO_MANY_REQUESTS, message, Some("server_busy"));
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from_static("5"));
+        resp
+    })
+}
+
 fn coded_error(status: StatusCode, message: impl Into<String>, code: Option<&'static str>) -> Response {
     (
         status,
@@ -710,7 +724,7 @@ pub(crate) async fn run_generation(
     // Qwen4-35B-A3B image prompt: the tower's rows of its pads and the prompt's MRoPE positions.
     q4_media: Option<std::sync::Arc<cortiq_engine::qwen4_vision::Media>>,
     nc_media: Option<std::sync::Arc<cortiq_engine::nemochonk_vision::Media>>,
-    // GLM-5.4: a prompt's picture rows and positions.
+    // GLM-5.4 and Hy4-flash: a prompt's picture rows and positions.
     glm_media: Option<std::sync::Arc<cortiq_engine::glm_loop::Media>>,
     max_tokens: usize,
     mask: Option<TaskMask>,
@@ -798,7 +812,7 @@ pub(crate) async fn run_generation(
         // A pooled pipeline must not inherit sampling state or RNG position
         // from the request that previously occupied this slot.
         p.set_sampler_config(sampler_config);
-        p.set_think_close(think_close);
+        p.set_think_close(think_close.map(|c| c.0), think_close.and_then(|c| c.1));
         if let Some(tools) = &tools {
             p.set_call_guard(tools);
         }
@@ -894,7 +908,8 @@ pub(crate) async fn run_generation(
             let read = p.last_prefill_tokens.saturating_add(probed).min(r.prompt_tokens);
             let first = first.get().copied().unwrap_or(end);
             let ms = |a: std::time::Instant, b: std::time::Instant| b.duration_since(a).as_secs_f64() * 1000.0;
-            let t = streaming::Timings::new(r.prompt_tokens - read, read, ms(read_from, first), r.tokens_generated, ms(first, end));
+            let mut t = streaming::Timings::new(r.prompt_tokens - read, read, ms(read_from, first), r.tokens_generated, ms(first, end));
+            t.queue_ms = read_from.saturating_duration_since(started).as_secs_f64() * 1000.0;
             (r, t)
         })
     })
@@ -1645,8 +1660,10 @@ pub(crate) async fn prepare_chat(
         Err(response) => bail_prep!(response),
     };
     if !minimax_m3 && req.thinking() == Some(false) {
+        // One token, or nothing: where the text is several ordinary ones, this took `<` and `>` from the whole answer.
         let think_tokens = state.tokenizer.encode("<think>");
-        sampler_config.suppress_tokens.extend(think_tokens);
+        sampler_config.suppress_tokens.extend(think_tokens.first().filter(|_| think_tokens.len() == 1));
+        sampler_config.suppress_tokens.extend(["<think:opensource>", "</think:opensource>"].iter().filter_map(|t| state.tokenizer.token_to_id(t)));
         // GLM-5.4's template closes the block itself. A second closer after a sentence of thought reached the stream as text.
         if state.runtime.model().arch().arch_name == "glm_loop" {
             sampler_config.suppress_tokens.extend(state.tokenizer.token_to_id("</think>"));
@@ -1788,7 +1805,7 @@ pub(crate) async fn prepare_chat(
     } else {
         None
     };
-    // A GLM-5.4 file with image parts in the request.
+    // A GLM-5.4 or Hy4-flash file with image parts in the request.
     let glm_messages = if cortiq_engine::glm_loop_vision::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::glm_loop_vision::has_media(&messages) {
@@ -2008,7 +2025,7 @@ pub(crate) async fn prepare_chat(
         (prepared.token_ids, None)
     } else if let Some(messages) = glm_messages {
         if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
-            bail_prep!(error_response(StatusCode::BAD_REQUEST, "GLM-5.4 images cannot use a network split or cortiq.class_tokens"));
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, "images cannot use a network split or cortiq.class_tokens with this model"));
         }
         let slot = state.slots.acquire().await;
         let tools = req.effective_tools().map(|t| t.to_vec());
@@ -2021,8 +2038,8 @@ pub(crate) async fn prepare_chat(
             Ok(Ok(p)) => p,
             Ok(Err(e)) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
             Err(e) => {
-                tracing::error!("GLM-5.4 image preparation failed: {e}");
-                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "GLM-5.4 image preparation failed"));
+                tracing::error!("image preparation failed: {e}");
+                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "image preparation failed"));
             }
         };
         glm_media = prepared.media;
@@ -2301,7 +2318,7 @@ pub(crate) async fn prepare_chat(
         };
         (prompt_ids, None)
     };
-    if let Some(resp) = too_long(&state.info, prompt_ids.len()) {
+    if let Some(resp) = too_long(&state.info, prompt_ids.len()).or_else(|| crowded(&state)) {
         bail_prep!(resp);
     }
 
@@ -3139,14 +3156,20 @@ fn prompt_ends_in_think(tok: &cortiq_engine::tokenizer::Tokenizer, ids: &[u32]) 
     THINK_PAIRS.iter().any(|&(open, _)| trimmed.ends_with(open))
 }
 
-/// Where GLM-5.4's reasoning is closed if it is still open: a quarter of the answer's budget (at most 4,096 tokens) is left for
-/// the answer itself, which would otherwise be empty.
-fn think_limit(state: &AppState, ids: &[u32], max_tokens: usize) -> Option<(u32, usize)> {
-    if state.runtime.model().arch().arch_name != "glm_loop" || !prompt_ends_in_think(&state.tokenizer, ids) {
-        return None;
-    }
-    let close = state.tokenizer.encode("</think>");
-    (close.len() == 1).then(|| (close[0], max_tokens - (max_tokens / 4).min(4096)))
+/// Where the reasoning of GLM-5.4, Hy4-flash and NemoChonk is closed if it is still open, and with which token: a quarter of the answer's
+/// budget (at most 4,096 tokens) is left for the answer itself, which would otherwise be empty. `.1`: the token with which the
+/// answer opens its reasoning, where the prompt has not.
+fn think_limit(state: &AppState, ids: &[u32], max_tokens: usize) -> Option<((u32, usize), Option<u32>)> {
+    let opened = prompt_ends_in_think(&state.tokenizer, ids);
+    let (open, close) = match state.runtime.model().arch().arch_name.as_str() {
+        "glm_loop" if opened => THINK_PAIRS[0],
+        "hy_v4_flash" if opened => ("<think:opensource>", "</think:opensource>"),
+        "mistral_large5" => THINK_PAIRS[1],
+        _ => return None,
+    };
+    let one = |t: &str| state.tokenizer.token_to_id(t);
+    let open = if opened { None } else { Some(one(open)?) };
+    Some(((one(close)?, max_tokens - (max_tokens / 4).min(4096)), open))
 }
 
 /// Whether the first text of a reply can still turn out to be an opening
@@ -3593,7 +3616,7 @@ async fn completions(
     // Gemma prompt is one token short of what the model was trained on
     // (the humanizer's raw-prompt rewrite drifted from the chat one).
     let prompt_ids = state.tokenizer.with_bos(state.tokenizer.encode(&prompt));
-    if let Some(resp) = too_long(&state.info, prompt_ids.len()) {
+    if let Some(resp) = too_long(&state.info, prompt_ids.len()).or_else(|| crowded(&state)) {
         return resp;
     }
     let max_new = effective_max_tokens(&state, req.max_completion_tokens.or(req.max_tokens)) as usize;

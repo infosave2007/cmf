@@ -161,7 +161,7 @@ pub(super) fn talk(c: &Ctx, d: &mut Dev, layers: &[Layer], cfg: &Cfg, end: usize
         return Ok(());
     }
     // with the drafts that follow it
-    let want = (end + 64).next_multiple_of(STEP).min(d.cap);
+    let want = (end + 64).next_multiple_of(STEP).min(d.all);
     if want > d.held.positions {
         let need = d.pools[0].talk.iter().map(|g| g.lacks(want)).sum();
         room(c, d, layers, cfg, 0, need)?;

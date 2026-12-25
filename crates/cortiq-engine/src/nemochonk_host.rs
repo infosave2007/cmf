@@ -4,6 +4,7 @@
 
 #![cfg_attr(not(feature = "gpu"), allow(dead_code))]
 
+use crate::expert_shelf::{self, Kept, Loan};
 use crate::nemochonk::{Cfg, MoeLayer, clamped_relu2};
 use crate::pool::Pool;
 use cortiq_core::CmfModel;
@@ -449,30 +450,95 @@ static STORE: RwLock<Option<(u64, Arc<HostStore>)>> = RwLock::new(None);
 pub(crate) struct ExpertBytes<'a> {
     model: &'a CmfModel,
     store: Option<Arc<HostStore>>,
+    shelf: Option<Arc<Kept>>,
+    /// The experts of the shelf somebody has asked this for: they stay there as long as it lives.
+    loans: std::sync::Mutex<Vec<Loan>>,
 }
 
 impl<'a> ExpertBytes<'a> {
     pub(crate) fn of(model: &'a CmfModel) -> Self {
         let g = STORE.read().unwrap();
         let store = g.as_ref().filter(|(uid, _)| *uid == model.uid()).map(|(_, s)| s.clone());
-        Self { model, store }
+        Self { model, store, shelf: expert_shelf::of(model.uid()), loans: Default::default() }
+    }
+
+    /// Tensor `idx` out of the shelf, whether the cards read it there by themselves.
+    fn shelved(&self, idx: usize) -> Option<(&[u8], bool)> {
+        let kept = self.shelf.as_ref()?;
+        let (e, j) = kept.expert(idx)?;
+        let mut loans = self.loans.lock().unwrap();
+        let i = match loans.iter().position(|l| expert_shelf::whose(l) == e) {
+            Some(i) => i,
+            None => {
+                loans.push(kept.shelf.lend(e)?);
+                loans.len() - 1
+            }
+        };
+        let (b, seen) = (expert_shelf::bytes(&loans[i], j), expert_shelf::seen_by_cards(&loans[i]));
+        // SAFETY: the loan stays in the list as long as `self`, and the bytes where they are as long as the loan.
+        Some((unsafe { std::slice::from_raw_parts(b.as_ptr(), b.len()) }, seen))
+    }
+
+    /// The expert tensor `idx` belongs to, kept on the shelf for whoever reads it after this is gone. None: it is not there, or
+    /// there is no shelf.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn lend(&self, idx: usize) -> Option<Loan> {
+        let kept = self.shelf.as_ref()?;
+        kept.shelf.lend(kept.expert(idx)?.0)
+    }
+
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn shelved_any(&self) -> bool {
+        self.shelf.is_some()
+    }
+
+    /// Tensor `idx` is in the memory, or the page cache has to do.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn here(&self, idx: usize) -> bool {
+        self.shelf.is_none() || self.shelved(idx).is_some()
+    }
+
+    /// The expert of tensor `idx` when it is on its way from the disk to the shelf, from now on at the latest, ahead of the others
+    /// when somebody waits for it (`now`). None: it need not come, or has no room there.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn coming(&self, idx: usize, now: bool) -> Option<Loan> {
+        let kept = self.shelf.as_ref()?;
+        if self.shelved(idx).is_some() {
+            return None;
+        }
+        kept.shelf.fetch(kept.expert(idx)?.0, now)
+    }
+
+    /// Waits until some of `loans`, which came from [`Self::coming`], are there, and says which.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn arrived(&self, loans: &[&Loan]) -> Result<Vec<usize>, String> {
+        self.shelf.as_ref().map_or(Ok(Vec::new()), |k| k.shelf.arrived(loans))
     }
 
     /// Whether a card may give tensor `idx` up without a read from the disk to follow: the store has a place for it, or
     /// there is no store and the page cache serves them all.
     pub(crate) fn spares(&self, idx: usize) -> bool {
+        if let Some(k) = &self.shelf {
+            return k.expert(idx).is_none_or(|(e, _)| k.shelf.spares(e));
+        }
         self.store.as_ref().is_none_or(|s| s.held[idx].len > 0)
     }
 
     /// Tensor `idx` out of memory the cards read by themselves ([`pin_experts`]), if it is there.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) fn pinned(&self, idx: usize) -> Option<&[u8]> {
+        if self.shelf.is_some() {
+            return self.shelved(idx).filter(|b| b.1).map(|b| b.0);
+        }
         let s = self.store.as_ref()?;
         let bytes = s.get(idx)?;
         s.pieces[s.held[idx].piece].pinned.load(Ordering::Acquire).then_some(bytes)
     }
 
     pub(crate) fn get(&self, idx: usize) -> &[u8] {
+        if let Some((b, _)) = self.shelved(idx) {
+            return b;
+        }
         let held = self.store.as_ref().and_then(|s| s.get(idx));
         held.unwrap_or_else(|| self.model.entry_bytes(&self.model.tensors[idx]))
     }
@@ -487,15 +553,51 @@ pub(crate) fn held_tensors() -> u64 {
 
 /// [`hold_experts`] still reads: answers are slower than they will be.
 pub(crate) fn holding() -> bool {
+    if expert_shelf::filling() {
+        return true;
+    }
     let store = STORE.read().unwrap().as_ref().map(|(_, s)| s.clone());
     store.is_some_and(|s| s.held.iter().any(|h| h.len > 0 && h.state.load(Ordering::Relaxed) < HERE))
 }
 
 /// Lets go of the experts [`hold_experts`] keeps for the model `uid`: its loader stops at the tensor it is at.
 pub(crate) fn release_experts(uid: u64) {
+    expert_shelf::release(uid);
     let mut g = STORE.write().unwrap();
     if g.as_ref().is_some_and(|(u, _)| *u == uid) {
         g.take().unwrap().1.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Bytes of memory for a shelf of experts (`expert_shelf`), when the memory cannot hold the `need` bytes no card has: what a
+/// model may take of it, or `CMF_NC_HOST_GB` as far as the machine bears it. `CMF_GLM_SHELF=0`: the page cache serves instead; `=1`: a shelf in any case.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn shelf_budget(need: u64) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let own = std::env::var("CMF_NC_HOST_GB").ok().and_then(|v| v.trim().parse::<f64>().ok()).map(|gb| (gb * 1e9) as u64);
+        let room = match own {
+            Some(own) => {
+                let (total, avail) = (crate::fcd::physical_total_bytes(), crate::fcd::available_ram_bytes());
+                let most = most_pinned(total.unwrap_or(0), avail.unwrap_or(u64::MAX));
+                if own > most {
+                    tracing::warn!("CMF_NC_HOST_GB={:.0} would leave too little memory for the machine; {:.0} GB taken", own as f64 / 1e9, most as f64 / 1e9);
+                }
+                own.min(most)
+            }
+            None => memory_room(),
+        };
+        let wanted = match std::env::var("CMF_GLM_SHELF").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => need > room,
+        };
+        (wanted && room > 0).then_some(room)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = need;
+        None
     }
 }
 
@@ -510,6 +612,14 @@ fn store_budget(need: u64, beside: u64, file: u64) -> u64 {
     }
     let room = memory_room();
     if file <= room || need > room { 0 } else { room.min(need + beside) }
+}
+
+/// The most memory a shelf may pin when its size is given by hand: a seventh of the machine, 26 GB at most, stays. The kernel
+/// cannot take pinned pages back, and it counts pages as available that it cannot free either: with 20 of 184 GB left a
+/// server stood still for 85 minutes, with 24 GB it ran for hours.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn most_pinned(total: u64, avail: u64) -> u64 {
+    avail.saturating_sub((total / 7).min(26 << 30))
 }
 
 /// Memory a model may take: what is available, less a fifth of the machine, 16 GB at least.
@@ -631,10 +741,17 @@ pub(crate) fn hold_tensors(model: &Arc<CmfModel>, missed: &[usize], spare: &[usi
 pub(crate) fn pin_experts(uid: u64, pin: impl Fn(*mut u8, usize) -> bool + Send + 'static, unpin: fn(*mut u8)) {
     #[cfg(target_os = "linux")]
     {
+        let total = crate::fcd::physical_total_bytes().unwrap_or(0);
+        let off = |bytes: usize| std::env::var("CMF_NC_DMA").as_deref() == Ok("0") || bytes as u64 > total / 4 * 3;
+        if let Some(k) = expert_shelf::of(uid) {
+            if !off(k.shelf.bytes()) {
+                k.shelf.pin(pin, unpin);
+            }
+            return;
+        }
         let store = STORE.read().unwrap().as_ref().filter(|(u, _)| *u == uid).map(|(_, s)| s.clone());
         let Some(store) = store else { return };
-        let total = crate::fcd::physical_total_bytes().unwrap_or(0);
-        if std::env::var("CMF_NC_DMA").as_deref() == Ok("0") || store.len as u64 > total / 4 * 3 {
+        if off(store.len) {
             return;
         }
         let _ = store.unpin.set(unpin);
@@ -664,8 +781,13 @@ pub(crate) fn pin_experts(uid: u64, pin: impl Fn(*mut u8, usize) -> bool + Send 
 }
 
 /// `buf` from `file` at `at` (whole pages), of which the first `want` bytes must be there: directly, else through the page cache.
-#[cfg(target_os = "linux")]
-fn read_span(direct: Option<&std::fs::File>, plain: &std::fs::File, buf: &mut [u8], at: usize, want: usize) -> bool {
+#[cfg(not(unix))]
+pub(crate) fn read_span(_: Option<&std::fs::File>, _: &std::fs::File, _: &mut [u8], _: usize, _: usize) -> bool {
+    false
+}
+
+#[cfg(unix)]
+pub(crate) fn read_span(direct: Option<&std::fs::File>, plain: &std::fs::File, buf: &mut [u8], at: usize, want: usize) -> bool {
     use std::os::unix::fs::FileExt;
     let mut got = 0usize;
     if let Some(f) = direct {

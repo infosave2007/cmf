@@ -714,7 +714,7 @@ __device__ __forceinline__ void values_body(const float* __restrict__ S, const f
         float m = -INF;
         for (int q = q0 + lane; q < nblk + extra; q += 32) m = fmaxf(m, Mx[((size_t)b * nh + g * HPK + j) * nbcap + q]);
         for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(FULL, m, o));
-        // a learned sink logit joins the max (and, block 0, the weights) with no value
+        // a learned sink logit joins the max (and, the first block, the weights) with no value
         if (sink) m = fmaxf(m, sink[g * HPK + j]);
         mx[j] = m;
     }
@@ -765,7 +765,9 @@ __device__ __forceinline__ void values_body(const float* __restrict__ S, const f
     if (tid < HPK) {
         float s = 0.0f;
         for (int w = 0; w < NW; w++) s = __fadd_rn(s, se[w][tid]);
-        if (sink && blk == 0) {
+        // the first block the row reads takes the sink: under a sliding window
+        // that is `q0`, block 0 has left by then
+        if (sink && blk == q0) {
             float mj = mx[0];
 #pragma unroll
             for (int j = 1; j < HPK; j++)
@@ -6458,7 +6460,8 @@ extern "C" __global__ void hy_hy4_put(const float* __restrict__ kva, int kstride
 // (knw) and its last `rope` channels rotated at the group's first position.
 extern "C" __global__ void hy_hy4_pool(const float* __restrict__ ikc, const float* __restrict__ kv, const float* __restrict__ kg,
                                        const float* __restrict__ ape, const float* __restrict__ knw, float eps,
-                                       const float* __restrict__ invf, int rope, float* __restrict__ pooled, int p0, int kp, int id)
+                                       const float* __restrict__ invf, const float* __restrict__ turns, int rope, float* __restrict__ pooled,
+                                       int p0, int kp, int id)
 {
     PDL_PRO();
     extern __shared__ float key[];
@@ -6493,7 +6496,13 @@ extern "C" __global__ void hy_hy4_pool(const float* __restrict__ ikc, const floa
     if (d >= base) {
         const int i = (d - base) < half ? d - base : d - base - half;
         float sn, c;
-        sincosf((float)(p * kp) * invf[i], &sn, &c);
+        // `turns`: the groups' own (sin, cos), beside pictures
+        if (turns) {
+            const float* t = turns + (size_t)blockIdx.x * rope + 2 * i;
+            sn = t[0];
+            c = t[1];
+        } else
+            sincosf((float)(p * kp) * invf[i], &sn, &c);
         if (d - base < half) o = key[d] * c - key[d + half] * sn;
         else o = key[d] * c + key[d - half] * sn;
     }

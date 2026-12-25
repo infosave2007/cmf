@@ -1,4 +1,5 @@
-//! Pack tencent/Hy4-flash (`model_type: hy_v4_flash`) into one `.cmf`.
+//! Pack tencent/Hy4-flash or tencent/Hy4.1-flash (`model_type: hy_v4_flash`)
+//! into one `.cmf`.
 //!
 //! `cortiq convert --model <dir with config.json> --output x.cmf --quant P`
 //! detects the model type and comes here; the generic LLM walk is never
@@ -46,7 +47,17 @@
 //!
 //! Globals: `model.embed_tokens.weight`, `lm_head.weight`, `model.norm.weight`,
 //! `model.hc_head.{fn,base,scale}`, and the vision tower `vit.*` verbatim.
-//! The DFly2 drafter is left out.
+//!
+//! The DFly2 / DFly2.1 drafter, when the checkpoint has one, as `model.dfly.`:
+//! * `{i}.{input_layernorm,post_attention_layernorm}.weight`, `{i}.self_attn.*`
+//!   as in a layer of the stack (gated MLA, no indexer: it reads the choice and
+//!   the latent K/V of one of the stack's sparse layers), `{i}.mlp.{gate,up,down}_proj.weight`;
+//! * `final_norm.weight`, `fusion.{enorm,hnorm,eh_proj}.weight`,
+//!   `fusion.{gate,gate1,gate2}` (`gate1`, `gate2` in 2.1);
+//! * `correction.{hidden_norm,embed_norm,gate_proj,up_proj,down_proj}.weight`:
+//!   of the hidden state in 2, of the logits in 2.1, which adds
+//!   `correction.out_proj.weight` `[vocab, rank]` and `correction.slot_scale`;
+//! * `confidence.{weight,bias}`.
 //!
 //! ## Profiles (`--quant`)
 //!
@@ -380,6 +391,89 @@ fn release_multipliers(layer_id: usize, seed: u64, vocab: usize, max_ngram: usiz
     })
 }
 
+/// A gated MLA without its indexer: `from` and `to` are the names' beginnings,
+/// `heads` the widths of a head without and with rotation.
+fn attention(src: &Sources, out: &mut Out, (group, profile, block): (&'static str, Profile, usize), (from, to): (&str, &str), (nope, rope): (usize, usize)) -> anyhow::Result<()> {
+    let hd = rope + nope;
+    for n in ["q_a_layernorm.weight", "kv_a_layernorm.weight", "post_proj_norm.weight"] {
+        let (v, sh) = src.matrix(&format!("{from}{n}"), block)?;
+        out.f32(group, &format!("{to}{n}"), &sh, &v)?;
+    }
+    let (v, sh) = src.matrix(&format!("{from}learnable_sink_param"), block)?;
+    out.f32(group, &format!("{to}sinks"), &sh, &v)?;
+    for (srcn, dst) in [
+        ("q_a_proj.weight", "q_a_proj.weight"),
+        ("q_b_proj.weight", "q_b_proj.weight"),
+        ("kv_a_proj_with_mqa.weight", "kv_a_proj_with_mqa.weight"),
+        ("kv_b_proj.weight", "kv_b_proj.weight"),
+        ("linear_gate.weight", "gate_proj.weight"),
+        ("o_proj.weight", "o_proj.weight"),
+    ] {
+        let (mut v, sh) = src.matrix(&format!("{from}{srcn}"), block)?;
+        let (rows, cols) = (sh[0], sh[1]);
+        if srcn == "q_b_proj.weight" {
+            anyhow::ensure!(rows % hd == 0, "{from}{srcn}: rows {rows} not a multiple of {hd}");
+            v = rope_first_heads(&v, cols, nope, rope);
+        }
+        if srcn == "kv_a_proj_with_mqa.weight" {
+            permute_rope_rows(&mut v, cols, rows, rows - rope, rope);
+        }
+        let n = format!("{to}{dst}");
+        out.matrix(group, &n, matrix_codec(&n, profile), &v, rows, cols)?;
+    }
+    Ok(())
+}
+
+/// The DFly2 or DFly2.1 drafter behind the names `from`, as `model.dfly.`.
+fn drafts(src: &Sources, out: &mut Out, (profile, block): (Profile, usize), config: &serde_json::Value, from: &str, heads: (usize, usize)) -> anyhow::Result<()> {
+    let to = "model.dfly.";
+    let n = config.get("dfly_num_hidden_layers").and_then(|v| v.as_u64()).ok_or_else(|| anyhow::anyhow!("hy_v4_flash: no dfly_num_hidden_layers"))?;
+    let plain = |out: &mut Out, a: &str, b: &str| -> anyhow::Result<()> {
+        let (v, sh) = src.matrix(&format!("{from}{a}"), block)?;
+        out.f32("drafter", &format!("{to}{b}"), &sh, &v)
+    };
+    let matrix = |out: &mut Out, a: &str, b: &str| -> anyhow::Result<()> {
+        let (v, sh) = src.matrix(&format!("{from}{a}"), block)?;
+        let n = format!("{to}{b}");
+        out.matrix("drafter", &n, matrix_codec(&n, profile), &v, sh[0], sh[1])
+    };
+    for i in 0..n {
+        for k in ["input_layernorm.weight", "post_attention_layernorm.weight"] {
+            plain(out, &format!("{i}.{k}"), &format!("{i}.{k}"))?;
+        }
+        attention(src, out, ("drafter", profile, block), (&format!("{from}{i}.self_attn."), &format!("{to}{i}.self_attn.")), heads)?;
+        for k in ["gate_proj.weight", "up_proj.weight", "down_proj.weight"] {
+            matrix(out, &format!("{i}.mlp.{k}"), &format!("{i}.mlp.{k}"))?;
+        }
+    }
+    plain(out, "final_norm.weight", "final_norm.weight")?;
+    for k in ["enorm.weight", "hnorm.weight", "gate", "gate1", "gate2"] {
+        if src.meta(&format!("{from}mtp_fusion.{k}")).is_some() {
+            plain(out, &format!("mtp_fusion.{k}"), &format!("fusion.{k}"))?;
+        }
+    }
+    matrix(out, "mtp_fusion.eh_proj.weight", "fusion.eh_proj.weight")?;
+    let kind = ["hidden_correction", "logit_correction"].into_iter().find(|k| src.meta(&format!("{from}{k}.down_proj.weight")).is_some());
+    if let Some(c) = kind {
+        for k in ["hidden_norm.weight", "embed_norm.weight", "slot_scale"] {
+            if src.meta(&format!("{from}{c}.{k}")).is_some() {
+                plain(out, &format!("{c}.{k}"), &format!("correction.{k}"))?;
+            }
+        }
+        for k in ["gate_proj.weight", "up_proj.weight", "down_proj.weight", "out_proj.weight"] {
+            if src.meta(&format!("{from}{c}.{k}")).is_some() {
+                matrix(out, &format!("{c}.{k}"), &format!("correction.{k}"))?;
+            }
+        }
+    }
+    for k in ["weight", "bias"] {
+        if src.meta(&format!("{from}confidence_head.proj.{k}")).is_some() {
+            plain(out, &format!("confidence_head.proj.{k}"), &format!("confidence.{k}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Convert the checkpoint in `dir` into `output` under the `quant` profile.
 pub fn convert(dir: &Path, quant: &str, output: &str) -> anyhow::Result<()> {
     let profile = parse_profile(quant)?;
@@ -607,33 +701,7 @@ pub fn convert(dir: &Path, quant: &str, output: &str) -> anyhow::Result<()> {
 
         // ---- attention
         let a = format!("{p}self_attn.");
-        let hd = rope + nope;
-        for n in ["q_a_layernorm.weight", "kv_a_layernorm.weight", "post_proj_norm.weight"] {
-            let (v, sh) = src.matrix(&format!("{a}{n}"), block)?;
-            out.f32("skeleton", &format!("{a}{n}"), &sh, &v)?;
-        }
-        let (v, sh) = src.matrix(&format!("{a}learnable_sink_param"), block)?;
-        out.f32("skeleton", &format!("{a}sinks"), &sh, &v)?;
-        for (srcn, dst) in [
-            ("q_a_proj.weight", "q_a_proj.weight"),
-            ("q_b_proj.weight", "q_b_proj.weight"),
-            ("kv_a_proj_with_mqa.weight", "kv_a_proj_with_mqa.weight"),
-            ("kv_b_proj.weight", "kv_b_proj.weight"),
-            ("linear_gate.weight", "gate_proj.weight"),
-            ("o_proj.weight", "o_proj.weight"),
-        ] {
-            let (mut v, sh) = src.matrix(&format!("{a}{srcn}"), block)?;
-            let (rows, cols) = (sh[0], sh[1]);
-            if srcn == "q_b_proj.weight" {
-                anyhow::ensure!(rows % hd == 0, "{a}{srcn}: rows {rows} not a multiple of {hd}");
-                v = rope_first_heads(&v, cols, nope, rope);
-            }
-            if srcn == "kv_a_proj_with_mqa.weight" {
-                permute_rope_rows(&mut v, cols, rows, rows - rope, rope);
-            }
-            let n = format!("{a}{dst}");
-            out.matrix("skeleton", &n, matrix_codec(&n, profile), &v, rows, cols)?;
-        }
+        attention(&src, &mut out, ("skeleton", profile, block), (&a, &a), (nope, rope))?;
         if !sliding[li] {
             let i = format!("{a}compressed_indexer.");
             let o = format!("{a}indexer.");
@@ -716,6 +784,13 @@ pub fn convert(dir: &Path, quant: &str, output: &str) -> anyhow::Result<()> {
         eprintln!("  layer {li} done, {:.0}s", t0.elapsed().as_secs_f64());
     }
 
+    // ---- the drafter
+    let from = "model.dfly_layers.";
+    let drafter = src.meta(&format!("{from}final_norm.weight")).is_some();
+    if drafter {
+        drafts(&src, &mut out, (profile, block), &config, from, (nope, rope))?;
+    }
+
     // ---- vision tower, verbatim
     let mut vit: Vec<&String> = src.by_name.keys().filter(|k| k.starts_with("vit.")).collect();
     vit.sort();
@@ -739,7 +814,7 @@ pub fn convert(dir: &Path, quant: &str, output: &str) -> anyhow::Result<()> {
     let mut left: Vec<&String> = src
         .by_name
         .keys()
-        .filter(|k| !used.contains(*k) && !k.contains("dfly_layers") && !k.ends_with("_scale_inv"))
+        .filter(|k| !used.contains(*k) && !k.ends_with("_scale_inv"))
         .collect();
     left.sort();
     anyhow::ensure!(left.is_empty(), "hy_v4_flash: source tensors left unpacked: {left:?}");
@@ -794,12 +869,13 @@ pub fn convert(dir: &Path, quant: &str, output: &str) -> anyhow::Result<()> {
     }
     let provenance = serde_json::json!({
         "source": dir.display().to_string(),
-        "base_model": "tencent/Hy4-flash",
+        "base_model": if config.get("dfly_enable_logit_correction").and_then(|v| v.as_bool()) == Some(true) { "tencent/Hy4.1-flash" } else { "tencent/Hy4-flash" },
         "quant": profile_name(profile),
         "license": "tencent-hy-license",
         "hy4_flash": {
             "text_config": text,
             "vision_config": config.get("vision_config").cloned(),
+            "dfly": drafter.then(|| config.as_object().map(|o| o.iter().filter(|(k, _)| k.starts_with("dfly_")).map(|(k, v)| (k.clone(), v.clone())).collect::<serde_json::Map<_, _>>())),
             "image_token_id": config.get("image_token_id").cloned(),
             "video_token_id": config.get("video_token_id").cloned(),
             "image_start_token_id": config.get("image_start_token_id").cloned(),

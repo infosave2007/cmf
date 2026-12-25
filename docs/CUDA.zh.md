@@ -83,7 +83,7 @@ prompt eval time =    8334.96 ms / 20283 tokens (    0.41 ms per token,  2433.49
 
 Qwen3.5 系列的混合模型（`qwen3_5`：GDN 混合器与带门和 Q/K 归一化的全局注意力，稠密 FFN，一个 MTP
 块；Qwen3.8-27B）走后端的第二条分支，草稿及其验证也都在显卡上，见[混合模型](#qwen35-系列混合模型)。
-Fast Code 堆栈（`qwen4_exp`）有自己的路径（`gpu_cuda/qwen4.rs`），DeepSeek-V4.1-Flash 也是（`gpu_cuda/hyb/dsv41.rs`，见 [DeepSeek-V4.1-Flash](#显存小于文件的显卡上的-deepseek-v41-flash)）。Nemotron Labs Dory（`dory`，循环的 nGPT）连同 turbo 文件运行在混合分支的内核上，见 [Dory](#dory循环的-ngpt)。Dory 2.0（`dory2`，Gated DeltaProduct 与注意力的循环混合模型）也在其上运行，多个对话共用计算：[DORY2.zh.md](DORY2.zh.md)。Muse Glimmer 1.5 30B（`muse_glimmer`：夹层归一化、输出门、每三个滑动窗口层接一个全局层）也在这里运行，文件旁附 DFlash-2 草稿器。其余的（其他 MoE、夹层归一化、这些之外的
+Fast Code 堆栈（`qwen4_exp`）有自己的路径（`gpu_cuda/qwen4.rs`），DeepSeek-V4.1-Flash 也是（`gpu_cuda/hyb/dsv41.rs`，见 [DeepSeek-V4.1-Flash](#显存小于文件的显卡上的-deepseek-v41-flash)）。Nemotron Labs Dory（`dory`，循环的 nGPT）连同 turbo 文件运行在混合分支的内核上，见 [Dory](#dory循环的-ngpt)。Dory 2.0（`dory2`，Gated DeltaProduct 与注意力的循环混合模型）也在其上运行，多个对话共用计算：[DORY2.zh.md](DORY2.zh.md)。腾讯 Hy4-flash 与 Hy4.1-flash（`hy_v4_flash`）同样如此：[HY4.zh.md](HY4.zh.md)。Muse Glimmer 1.5 30B（`muse_glimmer`：夹层归一化、输出门、每三个滑动窗口层接一个全局层）也在这里运行，文件旁附 DFlash-2 草稿器。其余的（其他 MoE、夹层归一化、这些之外的
 输出门）在改动任何状态之前被拒绝，模型走 CPU 路径；`CMF_CUDA_DEBUG=1` 打印原因。
 
 ## 工作方式
@@ -944,10 +944,12 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 cortiq serve nemochonk-q4tp.cmf --port 180
 画像从未见过的四个提示在第三轮为 38.1 tok/s。启动后的第一轮要从磁盘读取专家：13–15 tok/s。画像值得在两次启动之间保留：让 `CMF_NC_PROFILE` 与
 `CMF_NC_PROFILE_SAVE` 指向同一个文件。
 
-- **一次一个对话。** 显卡只保留一个对话的缓存，因此无论 `CMF_SERVE_SLOTS` 或 `--gpus` 要求多少，`serve` 对该模型只用一个槽位；
-  其他请求排队等待。
+- **CUDA 上可同时进行多个对话。** `CMF_SERVE_SLOTS`（最多 8）个对话共用同一次计算：所有对话的下一批 token 出自同一轮。若部分专家由处理器计算，
+  这一轮分两组依次通过各层：处理器计算一组的专家时，显卡处理另一组。在上述四张 V100 上（精简版 Flash `q4tp`，每个回答 300 个 token，按常规温度采样，
+  同时提问），四个对话合计 91 tok/s（82–99），两个 84（71–91），单个 70（55–87）。各对话共用窗口的显存。不超过 1024 个 token 的提示词先于其他对话的回答读取，
+  更长的则与它们交替进行。在 Vulkan 上一次只回答一个对话，其他请求排队等待。
 - **窗口为 16 384 个位置。** 显卡的缓存和服务器的窗口都是这个长度；`CMF_NC_CTX` 或 `CMF_MAX_SEQ` 同时改变两者，窗口越长，留给专家的
-  空间越少。显卡上的回答到此结束，返回 `finish_reason: "length"`。更长的提示词由处理器读取，速度很慢。
+  空间越少。显卡上的回答到此结束，返回 `finish_reason: "length"`。更长的提示词会立即被拒绝：HTTP 400，`context_length_exceeded`。
 
 ### NemoChonk 在一张 96 GB 显卡上：CUDA 与 Vulkan
 
@@ -998,6 +1000,26 @@ cortiq glmloop-join --config GLM-5.4 --parts parts --kinds common,gu2 --quant q2
 | Vulkan | 16.3 | 0.92 | 47 / 47 / — | 12.3 / 16.6 | 6302 |
 
 启动后的第一张图片还要多等 40–50 秒（在此平台上测得），此时才加载视觉部分；之后关于 448×448 图片的回答，首个词在 CUDA 上需 2.7 秒，在 Vulkan 上需 5.8 秒。
+
+### GLM-5.4 铺在多张显卡上，以及大于显存与内存的文件
+
+`CMF_CUDA_SPREAD=all` 时每张显卡得到一段连续的层，分界的选取使路由统计中最常用的专家在自己的显卡上有位置。数据流在显卡之间直接传递（NVLink 或总线）。
+
+当不在显卡上的专家连内存也放不下时（Linux），专家有三个去处，每个专家只在其中一处：显卡、内存中由总线直接读取的专家架，以及磁盘上的文件。
+
+- 专家架保留最近被请求最多的专家；来自磁盘的专家占用其中最冷的位置。读取绕过页缓存，某一步正在等待的内容最先读。
+- 显卡上变冷的专家与架上更热的专家互换位置：显卡把它逐字节还原成文件中的样子，因此不必重新读取。
+- 下一层的路由器提前一层指出可能用到的专家，读取随即开始。
+- 读取提示时，已经走过的层的专家最先离开专家架。
+
+`glm54-q4tp.cmf`（395 GB），四张 Tesla V100 SXM2 32 GB（每卡总线 x8）、Xeon E5-2690 v4、184 GB 内存、一块 2.9 GB/s 的 NVMe 磁盘、窗口 32,768，CUDA：
+5,235 个专家在显卡上，6,572 个在内存中，7,600 个只在磁盘上。256 个 token 的回答为 1.7 tok/s，最后四分之一为 2.0；38 个 token 的问题在 20 秒后出现第一个词。
+每个 token 约读取 1 GB，因此速度由磁盘决定：内存中每多 100 个专家，读取量约减少 4 %。
+无论长短，一个提示几乎会用到每个专家一次：368 个 token 读取需 56 秒，1,246 个需 73 秒，2,437 个需 80 秒。
+
+```bash
+CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF_GLM_GUESTS=16 cortiq serve glm54-q4tp.cmf
+```
 
 ## 选项
 
@@ -1062,6 +1084,7 @@ cortiq glmloop-join --config GLM-5.4 --parts parts --kinds common,gu2 --quant q2
 | `CMF_NC_ROUTE_FIRST=0` | NemoChonk 像以前一样在注意力投影之后才选择该层专家 |
 | `CMF_NC_PROJ_PEERS=0` | 每张显卡各算 NemoChonk 混合器投影的一部分；默认在三张及以上 40 GB 以下显卡时由其余显卡在第一张选择专家的同时完成 |
 | `CMF_NC_SPLIT_SHARED=0` | NemoChonk 的共享专家留在第一张显卡上；默认在三张及以上显卡时由其余显卡各存一部分行 |
+| `CMF_NC_TALKS=N`, `CMF_NC_LANES=0` | CUDA：NemoChonk 同时回答的对话数（最多 8）：默认 1，`cortiq serve` 设为自己的槽位数；每一轮一次通过，而不是分两组 |
 | `CMF_NC_STAT=1` | 每 64 步打印一次 NemoChonk 解码步骤的时间分布 |
 | `CMF_NC_KT=N` | 对 NemoChonk 每第 N 个草稿轮次的每个内核计时；配合 `CMF_KT_LINE=1` 为每次启动打印一行：显卡、内核、开始时间和时长（微秒） |
 | `CMF_GLM_CTX=N` | GLM-5.4 的上下文窗口，显卡（CUDA 与 Vulkan）和服务器共用：否则取 `CMF_MAX_SEQ`，默认 32 768。窗口越长，留给专家的空间越少 |
@@ -1071,6 +1094,9 @@ cortiq glmloop-join --config GLM-5.4 --parts parts --kinds common,gu2 --quant q2
 | `CMF_GLM_TALKS=N` | GLM-5.4 同时回答的对话数（最多 8），每个对话在显卡上有自己的缓存；各对话的下一个 token 由同一次计算得出。默认 1，`cortiq serve` 设为自己的槽位数 |
 | `CMF_GLM_POOL=N` | 所有这些对话合计的位置数：默认一个窗口，因此放不进正在回答的对话旁边的提示词要等它们结束。在 Vulkan 上缓存是一个 4 GB 的缓冲区，连同草稿层为 16,640 个位置，这也是那里最长的窗口。更大的值会占用专家的位置 |
 | `CMF_GLM_ROWS=N` | GLM-5.4 的提示词一次通过一层的行数：CUDA 为 8192，Vulkan 为 256（均为上限）。没有位置的专家在每次通过时都要重新送入，因此行数越少，读提示词越慢；设为 2048 可为专家多留约 100 个位置 |
+| `CMF_GLM_SHELF=0\|1` | CUDA，Linux：不在显卡上的 GLM-5.4 专家放在内存中的专家架上，其余来自磁盘（1：内存放得下全部时也如此；0：由页缓存提供）。内存放不下时默认开启。大小由 `CMF_NC_HOST_GB` 决定（若剩给系统的内存不足七分之一，最多 26 GB，则自动减小），磁盘读取由 `CMF_SHELF_THREADS`（16）和 `CMF_SHELF_BLOCK_KB`（1024）决定 |
+| `CMF_GLM_KEEP=fit\|N` | CUDA：GLM-5.4 的路由器只在显卡或专家架上有位置的专家中选择（`fit`），或只在最常用的 N 个中选择（`N`），这样几乎不必读磁盘。文件保持不变。当路由器对其余某个专家的评分比下一个高出 `CMF_GLM_KEEP_COST` 个百分之一时，仍会从磁盘调用它（默认 30；越小越接近完整模型也越慢；100：从不）。留下哪些专家由 `CMF_GLM_PROFILE` 决定：请用这台机器要做的工作的文本生成该文件，其他主题损失更大。默认所有专家都参与 |
+| `CMF_GLM_SURE=N` | CUDA：对下一层的猜测要有百分之多少的把握，其专家才会提前经总线或从磁盘取来：默认 60，有专家来自磁盘时为 70。大于 100：不提前取 |
 | `CMF_GLM_GUESTS=N` | CUDA：供 GLM-5.4 过路专家使用的位置，默认 64。一次通过所需而没有位置的专家，一部分经总线送入这些位置在显卡上计算，其余同时由处理器计算；比例按两者实测的速度分配 |
 | `CMF_GLM_DENSE=N` | CUDA：在 N 个位置以内，提示词的各行与全部键计算得分，索引未选中的部分用掩码屏蔽；超过后则与每 128 行所选位置的并集计算。默认 12288；0 表示每行只读自己选中的位置，与生成 token 时相同 |
 | `CMF_GLM_SCORES_MB=N` | CUDA：每块得分的大小，默认 64（显卡缓存能容纳的量） |

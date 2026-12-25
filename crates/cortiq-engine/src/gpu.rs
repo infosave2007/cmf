@@ -1685,6 +1685,15 @@ mod pause_gate_tests {
     }
 }
 
+/// Bytes of routed experts in system memory the card reads (Vulkan, DX12), since the start; for the tests.
+#[doc(hidden)]
+pub fn experts_in_system_memory() -> u64 {
+    #[cfg(feature = "gpu")]
+    return crate::gpu_wgpu::sys_expert_bytes();
+    #[cfg(not(feature = "gpu"))]
+    0
+}
+
 /// Default-on condition for the wgpu whole-token graph: the wgpu
 /// backend on a DISCRETE adapter. NOT plain `enabled()` (macOS/Metal
 /// must not pay a per-token layer scan for a graph its backend
@@ -2891,6 +2900,21 @@ pub fn tight_card() -> bool {
     TIGHT_CARD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static COLD_BANKS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// A model whose expert banks are read into the page cache a layer at a time before they go on a card
+/// (`expert_store::read_cold`).
+pub fn read_cold_banks(model: u64) {
+    let mut g = COLD_BANKS.lock().unwrap();
+    if !g.contains(&model) {
+        g.push(model);
+    }
+}
+
+pub(crate) fn cold_banks(model: u64) -> bool {
+    COLD_BANKS.lock().unwrap().contains(&model)
+}
+
 static PACKED_CODES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The model's experts compete for the card's memory: CUDA's tiles pack their rung codes, unless this process has laid out
@@ -3727,7 +3751,34 @@ pub fn glm_loop_holds(id: u64) -> bool {
     false
 }
 
-/// Mistral 5 / NemoChonk (`mistral_large5`) call on CUDA or wgpu/Vulkan; `false` leaves the host to run it.
+/// Mistral 5 / NemoChonk (`mistral_large5`) call on CUDA or wgpu/Vulkan: `ids` at `pos` of conversation `id`, and the logits
+/// after the last one when `want`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn nemochonk_run(
+    g: &crate::nemochonk::Globals,
+    layers: &[crate::nemochonk::Layer],
+    cfg: &crate::nemochonk::Cfg,
+    id: u64,
+    ids: &[u32],
+    pos: usize,
+    want: bool,
+    logits: &mut Vec<f32>,
+    media: Option<&crate::nemochonk_vision::Media>,
+) -> Result<(), crate::glm_loop::No> {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::nemochonk_forward(g, layers, cfg, id, ids, pos, want, logits, media);
+    }
+    #[cfg(feature = "gpu")]
+    if backend() == Backend::Wgpu {
+        return crate::gpu_wgpu::nemochonk::forward(g, layers, cfg, id, ids, pos, want, logits, media);
+    }
+    let _ = (g, layers, cfg, id, ids, pos, want, logits, media);
+    Err(crate::glm_loop::No::Card)
+}
+
+/// [`nemochonk_run`] for the tests: whether the card has run it.
+#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub fn nemochonk_forward(
     g: &crate::nemochonk::Globals,
@@ -3740,16 +3791,7 @@ pub fn nemochonk_forward(
     logits: &mut Vec<f32>,
     media: Option<&crate::nemochonk_vision::Media>,
 ) -> bool {
-    #[cfg(feature = "cuda")]
-    if backend() == Backend::Cuda {
-        return crate::gpu_cuda::nemochonk_forward(g, layers, cfg, id, ids, pos, want, logits, media);
-    }
-    #[cfg(feature = "gpu")]
-    if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::nemochonk::forward(g, layers, cfg, id, ids, pos, want, logits, media);
-    }
-    let _ = (g, layers, cfg, id, ids, pos, want, logits, media);
-    false
+    nemochonk_run(g, layers, cfg, id, ids, pos, want, logits, media).is_ok()
 }
 
 /// Does the card still hold this NemoChonk conversation's caches?
@@ -3766,46 +3808,38 @@ pub fn nemochonk_holds(id: u64) -> bool {
     false
 }
 
-/// A draft verify on the card: every row's greedy pick, or every row's logits.
-#[allow(clippy::too_many_arguments)]
-pub fn nemochonk_spec_verify(
+/// The token at hand and its drafts in one pass, with the rounds of other conversations. [`nemochonk_drew`] has to follow.
+#[doc(hidden)]
+pub fn nemochonk_round(
     g: &crate::nemochonk::Globals,
     layers: &[crate::nemochonk::Layer],
     cfg: &crate::nemochonk::Cfg,
-    id: u64,
-    ids: &[u32],
-    pos: usize,
-    greedy_only: bool,
-    out_ids: &mut Vec<u32>,
-    out_logits: &mut crate::nemochonk::LogitRows,
-    media: Option<&crate::nemochonk_vision::Media>,
-) -> bool {
+    round: crate::nemochonk::Round,
+) -> Result<crate::nemochonk::Check, crate::glm_loop::No> {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
-        return crate::gpu_cuda::nemochonk_spec_verify(g, layers, cfg, id, ids, pos, greedy_only, out_ids, out_logits, media);
+        return crate::gpu_cuda::nemochonk_round(g, layers, cfg, round);
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        let mut rows = Vec::new();
-        let done = crate::gpu_wgpu::nemochonk::spec_verify(g, layers, cfg, id, ids, pos, greedy_only, out_ids, &mut rows, media);
-        *out_logits = crate::nemochonk::LogitRows::Own(rows);
-        return done;
+        return crate::gpu_wgpu::nemochonk::round(g, layers, cfg, round);
     }
-    let _ = (g, layers, cfg, id, ids, pos, greedy_only, out_ids, out_logits, media);
-    false
+    let _ = (g, layers, cfg, round);
+    Err(crate::glm_loop::No::Card)
 }
 
-pub fn nemochonk_spec_restore(cfg: &crate::nemochonk::Cfg, id: u64, keep: usize) -> bool {
+/// The first `keep` rows of the last round of conversation `id` hold, the others never were.
+#[doc(hidden)]
+pub fn nemochonk_drew(g: &crate::nemochonk::Globals, layers: &[crate::nemochonk::Layer], cfg: &crate::nemochonk::Cfg, id: u64, keep: usize) {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
-        return crate::gpu_cuda::nemochonk_spec_restore(cfg, id, keep);
+        return crate::gpu_cuda::nemochonk_drew(g, layers, cfg, id, keep);
     }
     #[cfg(feature = "gpu")]
     if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::nemochonk::spec_restore(cfg, id, keep);
+        return crate::gpu_wgpu::nemochonk::drew(g, layers, cfg, id, keep);
     }
-    let _ = (cfg, id, keep);
-    false
+    let _ = (g, layers, cfg, id, keep);
 }
 
 #[doc(hidden)]
@@ -3829,67 +3863,6 @@ pub fn nemochonk_has_mtp(g: &crate::nemochonk::Globals) -> bool {
         return crate::gpu_wgpu::nemochonk::has_mtp();
     }
     g.mtp.is_some() && cuda_active()
-}
-
-/// Up to `k` drafts of the model's own draft layer after `anchor_tok`, each with the chance the layer gives to it and all of
-/// those before it. No more of them once that chance is below `go_on`.
-#[allow(clippy::too_many_arguments)]
-pub fn nemochonk_mtp_draft(
-    g: &crate::nemochonk::Globals,
-    cfg: &crate::nemochonk::Cfg,
-    id: u64,
-    anchor_tok: u32,
-    next_pos: usize,
-    k: usize,
-    go_on: f32,
-    out_drafts: &mut Vec<(u32, f32)>,
-) -> bool {
-    #[cfg(feature = "cuda")]
-    if backend() == Backend::Cuda {
-        return crate::gpu_cuda::nemochonk_mtp_draft(g, cfg, id, anchor_tok, next_pos, k, go_on, out_drafts);
-    }
-    #[cfg(feature = "gpu")]
-    if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::nemochonk::mtp_draft(g, cfg, id, anchor_tok, next_pos, k, go_on, out_drafts);
-    }
-    let _ = (g, cfg, id, anchor_tok, next_pos, k, go_on, out_drafts);
-    false
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn nemochonk_mtp_commit(
-    g: &crate::nemochonk::Globals,
-    cfg: &crate::nemochonk::Cfg,
-    id: u64,
-    pos0: usize,
-    ids: &[u32],
-    a: usize,
-    drafted_by_mtp: bool,
-    media: Option<&crate::nemochonk_vision::Media>,
-) -> bool {
-    #[cfg(feature = "cuda")]
-    if backend() == Backend::Cuda {
-        return crate::gpu_cuda::nemochonk_mtp_commit(g, cfg, id, pos0, ids, a, drafted_by_mtp, media);
-    }
-    #[cfg(feature = "gpu")]
-    if backend() == Backend::Wgpu {
-        return crate::gpu_wgpu::nemochonk::mtp_commit(cfg, id, pos0, a, drafted_by_mtp);
-    }
-    let _ = (g, cfg, id, pos0, ids, a, drafted_by_mtp, media);
-    false
-}
-
-/// Reset NemoChonk sequence state on CUDA or wgpu/Vulkan.
-pub fn nemochonk_reset(id: u64) {
-    #[cfg(feature = "cuda")]
-    if backend() == Backend::Cuda {
-        crate::gpu_cuda::nemochonk_reset(id);
-    }
-    #[cfg(feature = "gpu")]
-    if backend() == Backend::Wgpu {
-        crate::gpu_wgpu::nemochonk::reset(id);
-    }
-    let _ = id;
 }
 
 /// A new Inkling sequence on the device.

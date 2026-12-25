@@ -59,6 +59,8 @@ pub struct Timings {
     pub predicted_ms: f64,
     pub predicted_per_token_ms: f64,
     pub predicted_per_second: f64,
+    /// The wait for a slot before the prompt was read.
+    pub queue_ms: f64,
     /// Every new token, the first one included.
     #[serde(skip)]
     pub generated: usize,
@@ -94,6 +96,7 @@ impl Timings {
             predicted_ms: if predicted_n > 0 { decode_ms } else { 0.0 },
             predicted_per_token_ms,
             predicted_per_second,
+            queue_ms: 0.0,
             generated,
         }
     }

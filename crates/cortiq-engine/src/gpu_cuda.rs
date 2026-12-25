@@ -812,6 +812,30 @@ impl KvMirror {
         Ok(())
     }
 
+    /// A sliding layer's buffer back to its window and the rows an answer adds, once a prompt's long calls are over.
+    fn trim(&mut self, c: &Ctx) -> Res<()> {
+        let cap = (self.window + 255).max(1);
+        if self.window == 0 || self.cap <= cap {
+            return Ok(());
+        }
+        let from = self.base.max((self.stored + 1).saturating_sub(self.window));
+        if self.mark > 0 {
+            self.keep_turn(c, from)?;
+        }
+        let (keep, off) = (self.stored - from, ((from - self.base) * self.row * 4) as u64);
+        let (nk, nv) = (Buf::new(cap * self.row * 4)?, Buf::new(cap * self.row * 4)?);
+        if keep > 0 {
+            unsafe {
+                cu::memcpy_dtod_async(nk.ptr, self.kptr() + off, keep * self.row * 4, c.stream).map_err(derr)?;
+                cu::memcpy_dtod_async(nv.ptr, self.vptr() + off, keep * self.row * 4, c.stream).map_err(derr)?;
+            }
+        }
+        c.sync()?;
+        c.kv_bytes.fetch_sub(((self.cap - cap) * self.row * 8) as u64, Ordering::Relaxed);
+        (self.k, self.v, self.cap, self.base) = (Some(nk), Some(nv), cap, from);
+        Ok(())
+    }
+
     /// Bring the mirror to exactly `upto` rows: rewind past rows of another
     /// continuation, or take the rows the host holds and the card does not.
     /// Ok(false): the host does not hold them either.
@@ -2413,8 +2437,10 @@ impl State {
             if b.bytes >= bytes {
                 return Ok(b.ptr);
             }
-            // queued work may still read the old one
+            // queued work may still read the old one, which goes first: a card
+            // that is nearly full has no room for both
             c.sync()?;
+            self.scratch.remove(name);
         }
         if prof_on() && bytes >= 32 << 20 {
             eprintln!("cuda scratch {name}: {} MB", bytes >> 20);
@@ -4358,6 +4384,20 @@ fn verify_tree_take() -> Vec<(u32, u32)> {
     VERIFY_TREE.with(|t| std::mem::take(&mut *t.borrow_mut()))
 }
 
+thread_local! {
+    static SHARED: std::cell::RefCell<Vec<(u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The rows of this thread's next verify window belong to several conversations: of each its state's key, its position
+/// and its rows, one after another.
+pub fn shared_rows_arm(parts: Vec<(u64, usize, usize)>) {
+    SHARED.with(|t| *t.borrow_mut() = parts);
+}
+
+fn shared_rows_take() -> Vec<(u64, usize, usize)> {
+    SHARED.with(|t| std::mem::take(&mut *t.borrow_mut()))
+}
+
 /// After a tree's verify at `pos0`: the mirror rows of its `path` (the window's rows, ascending) moved together behind
 /// `pos0`, layer by layer; the rows past them are let go by `kv_set_stored`.
 pub fn kv_tree_keep(kv_id: u64, layers: usize, pos0: usize, path: &[usize]) -> bool {
@@ -4398,6 +4438,7 @@ pub fn verify_argmax_take() -> Option<Vec<u32>> {
 }
 
 pub use hyb::int_windows;
+pub use hyb::dfly::{Dev as DflyDev, LayerIn as DflyLayerIn, SpecIn as DflySpecIn};
 pub use hyb::dflash::{Dev as DflashDev, LayerIn as DflashLayerIn, SETTLE_MAX as DFLASH_SETTLE_MAX, SpecIn as DflashSpecIn, context_bytes as dflash_context_bytes};
 
 /// A verify window over the far fields of `kv_id` kept `rows` rows: they
@@ -4480,9 +4521,9 @@ pub fn glm_loop_stats() -> Option<([u64; 3], usize, usize)> {
     if selected() { hyb::glm_loop::stats() } else { None }
 }
 
-/// Mistral 5 / NemoChonk (`mistral_large5`) call on the card (`hyb::nemochonk`); `false` leaves the host to run it.
+/// Mistral 5 / NemoChonk (`mistral_large5`) call on the card (`hyb::nemochonk`).
 #[allow(clippy::too_many_arguments)]
-pub fn nemochonk_forward(
+pub(crate) fn nemochonk_forward(
     g: &crate::nemochonk::Globals,
     layers: &[crate::nemochonk::Layer],
     cfg: &crate::nemochonk::Cfg,
@@ -4492,29 +4533,31 @@ pub fn nemochonk_forward(
     want: bool,
     logits: &mut Vec<f32>,
     media: Option<&crate::nemochonk_vision::Media>,
-) -> bool {
-    selected() && hyb::nemochonk::forward(g, layers, cfg, id, ids, pos, want, logits, media)
+) -> Result<(), crate::glm_loop::No> {
+    if !selected() {
+        return Err(crate::glm_loop::No::Card);
+    }
+    hyb::nemochonk::forward(g, layers, cfg, id, ids, pos, want, logits, media)
 }
 
-/// A NemoChonk draft verify on the card.
-#[allow(clippy::too_many_arguments)]
-pub fn nemochonk_spec_verify(
+/// A NemoChonk round: the token at hand and its drafts, with those of other conversations.
+pub(crate) fn nemochonk_round(
     g: &crate::nemochonk::Globals,
     layers: &[crate::nemochonk::Layer],
     cfg: &crate::nemochonk::Cfg,
-    id: u64,
-    ids: &[u32],
-    pos: usize,
-    greedy_only: bool,
-    out_ids: &mut Vec<u32>,
-    out_logits: &mut crate::nemochonk::LogitRows,
-    media: Option<&crate::nemochonk_vision::Media>,
-) -> bool {
-    selected() && hyb::nemochonk::spec_verify(g, layers, cfg, id, ids, pos, greedy_only, out_ids, out_logits, media)
+    round: crate::nemochonk::Round,
+) -> Result<crate::nemochonk::Check, crate::glm_loop::No> {
+    if !selected() {
+        return Err(crate::glm_loop::No::Card);
+    }
+    hyb::nemochonk::round(g, layers, cfg, round)
 }
 
-pub fn nemochonk_spec_restore(cfg: &crate::nemochonk::Cfg, id: u64, keep: usize) -> bool {
-    selected() && hyb::nemochonk::spec_restore(cfg, id, keep)
+/// The first `keep` rows of the last round of conversation `id` hold.
+pub(crate) fn nemochonk_drew(g: &crate::nemochonk::Globals, layers: &[crate::nemochonk::Layer], cfg: &crate::nemochonk::Cfg, id: u64, keep: usize) {
+    if selected() {
+        hyb::nemochonk::drew(g, layers, cfg, id, keep);
+    }
 }
 
 #[doc(hidden)]
@@ -4522,42 +4565,9 @@ pub fn nemochonk_cache_stats() -> (u64, u64, u64, u64) {
     if selected() { hyb::nemochonk::cache_stats() } else { (0, 0, 0, 0) }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn nemochonk_mtp_draft(
-    g: &crate::nemochonk::Globals,
-    cfg: &crate::nemochonk::Cfg,
-    id: u64,
-    anchor_tok: u32,
-    next_pos: usize,
-    k: usize,
-    go_on: f32,
-    out_drafts: &mut Vec<(u32, f32)>,
-) -> bool {
-    selected() && hyb::nemochonk::mtp_draft(g, cfg, id, anchor_tok, next_pos, k, go_on, out_drafts)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn nemochonk_mtp_commit(
-    g: &crate::nemochonk::Globals,
-    cfg: &crate::nemochonk::Cfg,
-    id: u64,
-    pos0: usize,
-    ids: &[u32],
-    a: usize,
-    drafted_by_mtp: bool,
-    media: Option<&crate::nemochonk_vision::Media>,
-) -> bool {
-    selected() && hyb::nemochonk::mtp_commit(g, cfg, id, pos0, ids, a, drafted_by_mtp, media)
-}
-
 /// Does the card hold this NemoChonk conversation's caches?
 pub fn nemochonk_holds(id: u64) -> bool {
     selected() && hyb::nemochonk::holds(id)
-}
-
-/// A new NemoChonk sequence on the card.
-pub fn nemochonk_reset(id: u64) {
-    hyb::nemochonk::reset(id);
 }
 
 /// Resident FP16 Tensor-Core Pixtral ViT forward pass on the card with highest free VRAM.
@@ -4874,6 +4884,72 @@ pub(crate) fn streams_want() {
 pub(crate) fn streams_take() -> Vec<f32> {
     hyb::STREAMS_WANT.with(|w| w.set(false));
     hyb::STREAMS_OUT.with(|s| std::mem::take(&mut *s.borrow_mut()))
+}
+
+/// What a sequence's caches hold beyond what its next rows read is given back to the card: the sliding layers' room for a
+/// prompt's long calls, and the K/V rows of a sparse layer past its first `dense` positions, where it reads latents.
+pub(crate) fn kv_trim(kv_id: u64, dense: usize) {
+    for c in cards_of(kv_id) {
+        on_card(c, || {
+            let mut st = c.st.lock().unwrap();
+            // (a layer's rows are copied before its old ones go)
+            if card_free() < 1 << 28 {
+                work_drop(c, &mut st);
+            }
+            if let Err(e) = hyb::trim(c, &mut st, kv_id, dense) {
+                tracing::debug!("cuda: the caches of sequence {kv_id} keep their size: {e}");
+            }
+        });
+    }
+}
+
+/// The buffers prompts work in go: the next call takes its own.
+fn work_drop(c: &Ctx, st: &mut State) {
+    if c.sync().is_ok() {
+        st.scratch.retain(|k, _| !k.starts_with("hb_"));
+    }
+}
+
+/// The bytes of a sequence's card that conversations have for themselves: what is free, in their caches and in the buffers
+/// prompts work in. None: the sequence is spread over several cards.
+pub(crate) fn talks_room(kv_id: u64) -> Option<usize> {
+    let cards = cards_of(kv_id);
+    let [c] = cards.as_slice() else { return None };
+    Some(on_card(c, || {
+        let st = c.st.lock().unwrap();
+        card_free() + st.prompt_scratch() + c.kv_bytes.load(Ordering::Relaxed) as usize
+    }))
+}
+
+/// Where the card's bytes are, for the log of a call it had no room for.
+pub(crate) fn room_told(kv_id: u64) -> String {
+    let mb = |b: usize| b >> 20;
+    let told = |c: &Ctx| {
+        let st = c.st.lock().unwrap();
+        let mut each: std::collections::BTreeMap<u64, (usize, usize, usize)> = Default::default();
+        for (k, m) in &st.kv {
+            let e = each.entry(k.0).or_default();
+            (e.0, e.1) = (e.0 + m.cap * m.row * 8, e.1.max(m.cap));
+        }
+        for (id, bytes) in hyb::index_bytes(&st) {
+            each.entry(id).or_default().2 += bytes;
+        }
+        let each = each.iter().map(|(id, e)| format!("{id}: {} of {} rows at most + {}", mb(e.0), e.1, mb(e.2))).collect::<Vec<_>>().join(", ");
+        format!("{} MB free, {} MB in caches ({each}), {} MB in prompts' buffers", mb(card_free()), mb(c.kv_bytes.load(Ordering::Relaxed) as usize), mb(st.prompt_scratch()))
+    };
+    cards_of(kv_id).iter().map(|c| on_card(c, || told(c))).collect::<Vec<_>>().join("; ")
+}
+
+/// Those buffers may take `most` bytes of the card from now on: larger ones go.
+pub(crate) fn work_room(kv_id: u64, most: usize) {
+    for c in cards_of(kv_id) {
+        on_card(c, || {
+            let mut st = c.st.lock().unwrap();
+            if st.prompt_scratch() > most {
+                work_drop(c, &mut st);
+            }
+        });
+    }
 }
 
 pub fn kv_set_stored(kv_id: u64, layer: usize, stored: usize) -> bool {

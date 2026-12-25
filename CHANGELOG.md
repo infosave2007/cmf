@@ -7,6 +7,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.69] — 2026-12-25
+
+### Added
+- Tencent Hy4.1-flash (`hy_v4_flash`, 220B, 12B active): text and pictures, on the processor, CUDA, Vulkan and Metal, in `q4tp` and
+  `q2tp`. On CUDA the file's own five-layer drafter (DFly2.1) guesses tokens ahead. [docs/HY4.md](docs/HY4.md)
+- Hy4-flash and Hy4.1-flash read a prompt many rows at a time (2,048 on CUDA from 32 GB of the card on, 512 on Vulkan) where they
+  took a token at a time past 2,048 positions; the index of the sparse layers runs on the card on Vulkan too.
+- `cortiq serve` on CUDA answers several Hy4-flash conversations in common passes (`CMF_HY4_SHARED=0`: by turns).
+- `cortiq serve` counts how many Hy4-flash conversations the card has room for beside the weights, and says so.
+- `cortiq serve` answers several NemoChonk conversations at a time on CUDA, as many as `CMF_SERVE_SLOTS` says, 8 at most: their
+  next tokens and the prompts that wait together share passes. Where the processor computes a part of the experts, a round goes
+  through the layers in two groups, and the cards work on one while the processor is at the other's experts (`CMF_NC_LANES=0`:
+  in one pass). `CMF_NC_TALKS` sets how many. On Vulkan one conversation is answered at a time, as before.
+- GLM-5.4 on CUDA over several cards (`CMF_CUDA_SPREAD=all`), and files larger than cards and memory together on Linux: the
+  experts that fit nowhere come from the disk, and those on the cards and in memory follow the conversation. `glm54-q4tp.cmf`
+  (395 GB) on four Tesla V100 32 GB with 184 GB of memory: 1.7 tok/s over an answer of 256 tokens, 2.0 in its last quarter; one
+  NVMe disk sets the pace. `CMF_GLM_SHELF`, `CMF_NC_HOST_GB`. Several conversations at once work over several cards too.
+- `CMF_GLM_KEEP=fit`: GLM-5.4 on CUDA uses the experts that fit on the cards and in memory, chosen by a profile of the texts the
+  machine is for, and asks the disk only for one a router wants much more than the next (`CMF_GLM_KEEP_COST`). The file stays as
+  it is. On the same four V100, with 60 % of the experts of `glm54-q4tp.cmf` kept for coding, CAD and Russian: 4.6 tok/s.
+- `GET /props`, as llama-server has it: the context window, the number of slots, the chat template.
+- `timings.queue_ms`: how long a request waited for a slot.
+
+### Changed
+- Hy4-flash's 4-bit weights take 2 % less of a CUDA card (their rung codes are packed): 1.7 GB of Hy4.1-flash's `q4tp`, which leaves
+  room for a fourth conversation on 96 GB.
+- Vulkan and Metal keep a window of Hy4-flash's 30 sliding layers instead of the whole conversation, about 4 MB a token less.
+- The Engram tables are read into free memory in the background and stay there, and the experts are read in the file's order before
+  they go on the card. On a host whose file cache was full the first prompt of 9,000 tokens took 100 to 260 s, now it takes 7.
+  With experts in system memory the first long prompt waits 2 to 5 s instead of 14 to 22, and `q4tp` on 48 GB answers at 55 tok/s, 38 before.
+- The file's drafter is on where a fifth of the experts has room on the card. Without it the text's own repeats are drafted by how often they have held and what a row costs there:
+  at 12 GB a new text keeps its speed (21.2 tok/s against 21.6 without drafts, 17.3 before), one to copy gains (18.7 to 23.8).
+- NemoChonk goes on with a conversation from where its last answer or prompt ended, and reads only what is new.
+- NemoChonk with reasoning keeps a quarter of `max_tokens` (4,096 at most) for the answer, as GLM-5.4 does.
+- With 64 requests waiting for a slot already (`CMF_SERVE_QUEUE`) the next one gets HTTP 429 with `Retry-After` and the code
+  `server_busy` at once.
+- GLM-5.4 on CUDA answers faster where the card does not hold all experts.
+  RTX PRO 6000 with the coding file: one conversation 21.8 → 26.2 tok/s, two 25.1 → 31.5, three 25.6 → 31.0, four 26.6 → 36.1
+  together; a prompt of 4,580 tokens 738 → 775 tok/s:
+  - the bus brings the experts the next layer will most likely ask for while the processor computes those of this one; the next
+    layer's own router names them, and 95 % of what is brought ahead is asked for (`CMF_GLM_SURE`);
+  - experts in passing are computed from the bytes of the file instead of being laid out for the card first (`CMF_GLM_RAW=0`: as
+    before);
+  - the experts on the card follow the conversation. Before, the places that were to change were those of experts the host does
+    not hold, which cannot leave, so that next to none did;
+  - the processor's `q2tp` inputs are prepared six times faster, bit for bit the same;
+  - kernels start while the one before them ends, on compute capability 9 and up (`CMF_GLM_PDL=0`: as before).
+
+### Fixed
+- Hy4-flash on CUDA lost the learned sinks of its sliding layers from position 576 of a conversation on, and its answers got
+  worse: `q2tp` of Hy4.1-flash solves 143 problems of HumanEval's 164 without them and 153 with them.
+- Hy4-flash on CUDA kept two f32 matrices of its sparse layers' index in 8 bits and chose other positions past 2,048 than the
+  model does.
+- Hy4-flash on Vulkan with experts in system memory read a prompt expert by expert over the bus: 1,084 tokens took 71 s with 24 GB
+  of the card. A layer's experts now go to the card whole for a prompt (`CMF_HY4_WGPU_STAGE=0`: as before).
+- Hy4-flash on Vulkan answered `!!!!` when the card had no room left for the output matrix: the processor computes it then. The
+  placement of the layers now counts all of the model's matrices.
+- Hy4-flash asked for the room of its caches after the Vulkan card had been set up, so a card of 24 GB took weights in their place.
+- A second Hy4-flash model opened in the same process on Vulkan could be computed with the first one's index tables.
+- Several Hy4-flash conversations at once on CUDA could run the card out of memory: a prompt left a conversation's caches up to
+  6 GB large, and the one the card refused went on at the processor for minutes. The caches shrink after the prompt, every
+  conversation says beforehand what it may come to hold, and a long prompt goes on in shorter calls while another waits for room.
+  A call the card still has no room for is repeated with fewer rows.
+- CUDA read a cold file's experts from the disk again for the second plan of a session, with all of them on the card already:
+  the first answer of Hy4.1-flash's `q4tp` waited 4 minutes for it.
+- A conversation the CUDA card refused left the caches it had begun there, and every later one was refused too.
+- Hy4-flash's conversations each had a copy of the layers' small tables, and CUDA built its plan anew at every turn between them.
+- Hy4-flash's reasoning and tool calls came out of `cortiq serve` as plain text: its tags carry a suffix the server did not know.
+- `"enable_thinking": false` kept a model whose `<think>` is not one token from writing `<`, `>` and the word `think`.
+- Clients that left in the middle of a long prompt could stop the request thread with a panic.
+- NemoChonk on Vulkan did not notice the end of its context window and went on past its caches.
+- A NemoChonk tool call with `[ARGS]` before its id as well as after it reached the client as text. It is a tool call now when
+  it names a function the request offers.
+- A short GLM-5.4 question that came while a long prompt was read could wait for the end of that prompt's part.
+- A NemoChonk request the cards could not take was moved to the processor in the middle of an answer. It ends with an error now.
+- The prompt of a client that has left ends between two layers on CUDA (GLM-5.4), not after the whole pass, which takes minutes
+  when experts come from the disk.
+- `CMF_NC_HOST_GB` no longer takes so much memory for GLM-5.4's experts that the machine stands still: a seventh of it, 26 GB at
+  most, stays, and the log says so.
+- A client that left while a long prompt was read made the request panic (`index out of bounds` in the shared batch graph) for
+  the models with a layer stack of their own: seen on GLM-5.4, the same path was open for NemoChonk, Maxwell, Hy4, Inkling, Qwen4
+  and DeepSeek-V4. The request now ends as cancelled. The other requests were not affected.
+- GLM-5.4 with two to four conversations: a step that had waited for a pass to end went off alone, without the conversation that
+  had just been in that pass, so that the conversations took turns instead of sharing passes. The wait now counts from the end of
+  the last pass.
+- GLM-5.4: a short question that came after a long one in the same slot kept the caches' room of the long one, so that a second
+  conversation waited until the first was answered. It gives back what it does not need.
+
 ## [0.9.68] — 2026-12-24
 
 ### Added

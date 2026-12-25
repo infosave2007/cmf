@@ -651,20 +651,73 @@ fn moe(m: &Moe, cfg: &Cfg, li: usize, x: &[f32], n: usize, pool: Option<&Pool>) 
 
 /// The rows of `xs` through the experts a card does not hold: `away`, (expert, row) in the experts' order; a row of output each.
 pub(crate) fn host_experts(cfg: &Cfg, moe: &Moe, away: &[(usize, usize)], xs: &[&[f32]]) -> Result<Vec<f32>, String> {
+    let dim = cfg.dim;
+    let mut y = Vec::new();
+    let pairs: Vec<(usize, usize, f32)> = away.iter().map(|&(e, r)| (e, r, 1.0)).collect();
+    host_experts_with(cfg, moe, &pairs, None, xs, |scr| {
+        y.clear();
+        y.extend_from_slice(&scr.y[..pairs.len() * dim]);
+    })?;
+    Ok(y)
+}
+
+/// Reusable scratch buffers for [`host_experts_sum`] and [`host_experts`], avoiding ~50 MB/layer heap page faults.
+#[derive(Default)]
+struct HostScratch {
+    gu: Vec<f32>,
+    mid: Vec<f32>,
+    y: Vec<f32>,
+}
+
+/// The rows of `xs` through the experts a card does not hold: `away`, (expert, row, weight) in the experts' order, accumulated
+/// directly into `out[dest * dim..]` where `dest = place.map_or(r, |p| p[r] as usize)`. `first`: zero `out` before adding.
+pub(crate) fn host_experts_sum(
+    cfg: &Cfg,
+    moe: &Moe,
+    away: &[(usize, usize, f32)],
+    place: Option<&[u32]>,
+    xs: &[&[f32]],
+    out: &mut [f32],
+    first: bool,
+) -> Result<(), String> {
+    if first {
+        out.fill(0.0);
+    }
+    if away.is_empty() {
+        return Ok(());
+    }
+    let dim = cfg.dim;
+    host_experts_with(cfg, moe, away, place, xs, |scr| {
+        for (&(_, r, w), y) in away.iter().zip(scr.y[..away.len() * dim].chunks_exact(dim)) {
+            let dest = place.map_or(r, |p| p[r] as usize);
+            out[dest * dim..(dest + 1) * dim].iter_mut().zip(y).for_each(|(o, &v)| *o += w * v);
+        }
+    })
+}
+
+fn host_experts_with(
+    cfg: &Cfg,
+    moe: &Moe,
+    away: &[(usize, usize, f32)],
+    place: Option<&[u32]>,
+    xs: &[&[f32]],
+    on_done: impl FnOnce(&HostScratch),
+) -> Result<(), String> {
     use crate::qtensor::{HostBatch, float_activations_scope, q2tp_host_rows, tiledp_matmat_host_own_then};
     const OUT: &str = "an expert outside the file";
     let (dim, inter, total) = (cfg.dim, cfg.moe_inter, away.len());
     let mut sets: Vec<(usize, Vec<usize>)> = Vec::new();
-    for &(e, r) in away {
+    for &(e, r, _) in away {
+        let xi = place.map_or(r, |p| p[r] as usize);
         match sets.last_mut() {
-            Some((l, rows)) if *l == e => rows.push(r),
-            _ => sets.push((e, vec![r])),
+            Some((l, rows)) if *l == e => rows.push(xi),
+            _ => sets.push((e, vec![xi])),
         }
     }
-    let Some(first) = sets.first() else { return Ok(Vec::new()) };
+    let Some(first) = sets.first() else { return Ok(()) };
     // the threads below take one job at a time, whichever card or stack asks
-    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    static TURN: std::sync::Mutex<HostScratch> = std::sync::Mutex::new(HostScratch { gu: Vec::new(), mid: Vec::new(), y: Vec::new() });
+    let mut scr = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let model = moe.experts[first.0][0].model_arc().ok_or(OUT)?;
     let held = crate::nemochonk_host::ExpertBytes::of(&model);
     let pool = crate::nemochonk_host::host_pool();
@@ -702,9 +755,19 @@ pub(crate) fn host_experts(cfg: &Cfg, moe: &Moe, away: &[(usize, usize)], xs: &[
     };
     let offs: Vec<Vec<usize>> = sets.iter().map(|s| s.1.clone()).collect();
     let t = std::time::Instant::now();
-    // an expert's gate rows, then its up rows: one round of the threads for both
-    let (mut gu, mut mid, mut y) = (vec![0f32; 2 * total * inter], vec![0f32; total * inter], vec![0f32; total * dim]);
-    run(&[0, 1], xs, &offs, &mut gu, inter)?;
+    // an expert's gate rows, then its up rows: one round of the threads for both; grow only, never free between layers
+    let (gu_need, mid_need, y_need) = (2 * total * inter, total * inter, total * dim);
+    if scr.gu.len() < gu_need {
+        scr.gu.resize(gu_need, 0.0);
+    }
+    if scr.mid.len() < mid_need {
+        scr.mid.resize(mid_need, 0.0);
+    }
+    if scr.y.len() < y_need {
+        scr.y.resize(y_need, 0.0);
+    }
+    let HostScratch { gu, mid, y } = &mut *scr;
+    run(&[0, 1], xs, &offs, &mut gu[..gu_need], inter)?;
     let t_gu = t.elapsed();
     let mut at = 0;
     for (_, rows) in &sets {
@@ -714,7 +777,7 @@ pub(crate) fn host_experts(cfg: &Cfg, moe: &Moe, away: &[(usize, usize)], xs: &[
         at += n;
     }
     let t_mid = t.elapsed();
-    let mids: Vec<&[f32]> = mid.chunks_exact(inter).collect();
+    let mids: Vec<&[f32]> = mid[..mid_need].chunks_exact(inter).collect();
     let mut at = 0;
     let own: Vec<Vec<usize>> = sets
         .iter()
@@ -723,9 +786,10 @@ pub(crate) fn host_experts(cfg: &Cfg, moe: &Moe, away: &[(usize, usize)], xs: &[
             (at - s.1.len()..at).collect()
         })
         .collect();
-    run(&[2], &mids, &own, &mut y, dim)?;
+    run(&[2], &mids, &own, &mut y[..y_need], dim)?;
     host_times(sets.len(), [t_gu, t_mid - t_gu, t.elapsed() - t_mid]);
-    Ok(y)
+    on_done(&scr);
+    Ok(())
 }
 
 /// `CMF_GLM_PROF`: where the host's part of a layer's experts goes, a line every 1024 calls.

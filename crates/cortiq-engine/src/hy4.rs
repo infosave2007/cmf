@@ -24,6 +24,7 @@
 //! half-split, MLA heads rope first, and the Engram rows already through the
 //! model's fp8 round trip.
 
+use crate::glm_loop::{Media, place_of};
 use crate::loader::{Overlay, load_f32, load_matrix};
 use crate::pool::Pool;
 use crate::qtensor::QTensor;
@@ -157,16 +158,71 @@ fn e4m3(b: u8) -> f32 {
     sign * mag
 }
 
-/// Half-split rotation of `v[..rd]` at `pos` (`rd / 2` frequencies).
-pub(crate) fn rope_half(v: &mut [f32], invf: &[f32], pos: usize) {
+/// The axis (time, height, width) the `i`-th of `half` frequencies turns by: the three take turns, the last two of
+/// 32 stay with time (`mrope_section` 12, 10, 10).
+fn axis(i: usize, half: usize) -> usize {
+    if i < half * 15 / 16 { i % 3 } else { 0 }
+}
+
+/// Half-split rotation of `v[..rd]` at the place `at` (`rd / 2` frequencies; a text token's three axes are the same).
+pub(crate) fn rope_half(v: &mut [f32], invf: &[f32], at: [i32; 3]) {
     let half = invf.len();
     for i in 0..half {
-        let a = pos as f64 * invf[i] as f64;
+        let a = at[axis(i, half)] as f64 * invf[i] as f64;
         let (s, c) = (a.sin() as f32, a.cos() as f32);
         let (x0, x1) = (v[i], v[i + half]);
         v[i] = x0 * c - x1 * s;
         v[i + half] = x1 * c + x0 * s;
     }
+}
+
+thread_local! {
+    /// The pictures of the prompt whose graph call this thread makes.
+    static PICS: std::cell::RefCell<Option<Arc<Media>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While it lives, this thread's graph calls turn their rows by the places of `pics`.
+struct Turned;
+
+impl Turned {
+    fn by(pics: &Option<Arc<Media>>) -> Self {
+        PICS.with(|p| p.borrow_mut().clone_from(pics));
+        Self
+    }
+}
+
+impl Drop for Turned {
+    fn drop(&mut self) {
+        PICS.with(|p| *p.borrow_mut() = None);
+    }
+}
+
+/// (sin, cos) of every frequency at each of `positions` when the call's prompt has pictures.
+pub(crate) fn picture_turns(invf: &[f32], positions: impl Iterator<Item = usize>) -> Option<Vec<f32>> {
+    PICS.with(|p| {
+        let p = p.borrow();
+        let pics = p.as_deref()?;
+        let mut out = Vec::new();
+        for pos in positions {
+            let at = pics.place(pos);
+            for (i, &f) in invf.iter().enumerate() {
+                let (s, c) = (at[axis(i, invf.len())] as f32 * f).sin_cos();
+                out.extend([s, c]);
+            }
+        }
+        Some(out)
+    })
+}
+
+/// The frequencies that turn position `pos` by its place's angles in a
+/// kernel that multiplies them by the position, when the call's prompt has
+/// pictures.
+pub(crate) fn picture_invf(invf: &[f32], pos: usize) -> Option<Vec<f32>> {
+    PICS.with(|p| {
+        let p = p.borrow();
+        let at = p.as_deref()?.place(pos);
+        Some(invf.iter().enumerate().map(|(i, &f)| (at[axis(i, invf.len())] as f64 * f as f64 / pos.max(1) as f64) as f32).collect())
+    })
 }
 
 /// One identity hyper-connection: `[2·hc, hc·dim]` mixes, their bases and
@@ -317,6 +373,8 @@ pub struct Globals {
     pub head_fn: Vec<f32>,
     pub head_base: Vec<f32>,
     pub head_scale: f32,
+    /// Hy4.1-flash's own block drafter.
+    pub dfly: Option<Dfly>,
 }
 
 pub struct Cfg {
@@ -372,16 +430,21 @@ pub struct State {
     /// The sequence runs on the card's graphs: None not tried yet, Some(false)
     /// the host runs it, Some(true) the card holds its states.
     graph: Option<bool>,
+    /// The prompt's pictures, their rows and places (`Pipeline::generate_glm_media`).
+    pub pics: Option<Arc<Media>>,
+    /// Where the drafter goes on from (`spec_round`).
+    tail: Option<Tail>,
+    spec: SpecState,
+    /// The card lost the sequence: the request ends with an error.
+    pub(crate) failed: bool,
 }
 
 static NEXT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl State {
     pub fn reset(&mut self, n_layers: usize) {
-        if self.graph == Some(true) {
-            crate::gpu::graph_kv_reset(self.kv_id());
-        }
-        self.graph = None;
+        self.off_card();
+        (self.tail, self.spec) = (None, SpecState::default());
         self.sequence_id = NEXT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.pos = 0;
         self.tokens.clear();
@@ -391,21 +454,766 @@ impl State {
     fn kv_id(&self) -> u64 {
         (1u64 << 61) | self.sequence_id
     }
+
+    /// The card has taken a call of this conversation: its caches are there.
+    fn on_card(&mut self) {
+        self.graph = Some(true);
+        SERVED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The card has declined the first call of this conversation: it may have made some of its caches before it ran out.
+    fn no_caches(&self) {
+        if self.graph.is_none() {
+            crate::gpu::graph_kv_reset(self.kv_id());
+        }
+    }
+
+    fn off_card(&mut self) {
+        if self.graph == Some(true) {
+            crate::gpu::graph_kv_reset(self.kv_id());
+        }
+        room::ROOM.leave(self.kv_id());
+        self.graph = None;
+    }
+
+    /// The embeddings of `ids` from position `start` on into `rows`: a picture's own where one stands.
+    fn embed(&self, g: &Globals, ids: &[u32], start: usize, rows: &mut [f32]) {
+        let dim = rows.len() / ids.len().max(1);
+        for (j, (&t, row)) in ids.iter().zip(rows.chunks_exact_mut(dim)).enumerate() {
+            match self.pics.as_ref().and_then(|p| p.row(start + j, dim)) {
+                Some(e) => row.copy_from_slice(e),
+                None if (t as usize) < g.embed.rows() => g.embed.row_f32(t as usize, row),
+                None => {}
+            }
+        }
+    }
 }
 
 impl Drop for State {
     fn drop(&mut self) {
-        if self.graph == Some(true) {
-            crate::gpu::graph_kv_reset(self.kv_id());
+        self.off_card();
+    }
+}
+
+fn layer_count(tc: &serde_json::Value) -> usize {
+    tc["layer_types"].as_array().map_or(0, |a| a.len())
+}
+
+/// DFly2.1 (`hy4pack::drafts`, `model.dfly.*`): five plain layers over a block
+/// of `[the last token, masks]` that read the target's own caches
+/// (`gpu_cuda::DflyDev`), the target's last state fused into the block's first
+/// rows, and a low-rank correction of each row's logits by the draft before.
+pub struct Dfly {
+    layers: Vec<DflyLayer>,
+    norm: Vec<f32>,
+    enorm: Vec<f32>,
+    hnorm: Vec<f32>,
+    eh: QTensor,
+    gates: Vec<f32>,
+    hidden_norm: Vec<f32>,
+    embed_norm: Vec<f32>,
+    fix: [QTensor; 4],
+    slot_scale: Vec<f32>,
+    conf: Vec<f32>,
+    conf_b: f32,
+    eps: f32,
+    mask: u32,
+    #[cfg(feature = "cuda")]
+    dev: std::sync::Mutex<DflyCard>,
+}
+
+struct DflyLayer {
+    target: usize,
+    in_norm: Vec<f32>,
+    post_norm: Vec<f32>,
+    q_a: QTensor,
+    q_a_norm: Vec<f32>,
+    q_b: QTensor,
+    kv_a: QTensor,
+    kv_a_norm: Vec<f32>,
+    kv_b: QTensor,
+    gate: QTensor,
+    o: QTensor,
+    o_norm: Vec<f32>,
+    sinks: Vec<f32>,
+    mlp: [QTensor; 3],
+}
+
+#[cfg(feature = "cuda")]
+#[derive(Default)]
+enum DflyCard {
+    #[default]
+    New,
+    On(Box<crate::gpu_cuda::DflyDev>),
+    /// It did not go on the card: said once, ordinary steps from then on.
+    Off,
+}
+
+impl Dfly {
+    /// None: a file without one, or `CMF_HY4_DFLY=0`. Where less than about a
+    /// fifth of the experts has room on the card only with `CMF_HY4_DFLY=1`:
+    /// every row of a check brings experts of its own over the bus there, and
+    /// the drafts cost more than they save (tok/s without and with them: q2tp
+    /// at 16 GB 28.7 and 26.4, q4tp at 24 GB 25.9 and 24.8).
+    fn load(model: &Arc<CmfModel>, prov: &serde_json::Value, target_layers: usize) -> Result<Option<Self>, CmfError> {
+        let asked = std::env::var("CMF_HY4_DFLY");
+        if model.tensor("model.dfly.final_norm.weight").is_none() || !crate::gpu::cuda_active() || asked.as_deref() == Ok("0") {
+            return Ok(None);
+        }
+        let experts: u64 = model.tensors.iter().filter(|e| e.name.contains(".mlp.experts.")).map(|e| e.nbytes as u64).sum();
+        if crate::gpu::vram_budget().saturating_sub(10 << 30) < experts / 5 && asked.as_deref() != Ok("1") {
+            return Ok(None);
+        }
+        let c = prov.get("dfly").ok_or_else(|| err("no dfly record"))?;
+        let list = |k: &str| -> Vec<usize> { c[k].as_array().map(|a| a.iter().filter_map(|v| v.as_u64()).map(|v| v as usize).collect()).unwrap_or_default() };
+        let targets = list("dfly_target_kv_layers");
+        // what the block on the card runs: DFly2.1 as Hy4.1-flash has it
+        let as_known = c["dfly_num_hidden_layers"].as_u64() == Some(targets.len() as u64)
+            && targets == list("dfly_target_index_layer")
+            && targets.iter().all(|&t| t < target_layers)
+            && c["dfly_sample_from_anchor"] == true
+            && c["dfly_attn_causal"] == true
+            && c["dfly_mtp_fusion"] == "fuse012"
+            && c["dfly_enable_logit_correction"] == true
+            && c["dfly_confidence_head_with_lc"] == true
+            && c["dfly_has_own_lm_head"] != true
+            && c["dfly_enable_ihc"] != true
+            && c["dfly_context_local_window"].as_u64().unwrap_or(0) == 0;
+        if targets.is_empty() || !as_known {
+            return Err(err("a drafter of another kind than DFly2.1"));
+        }
+        let d = "model.dfly.";
+        let v = |n: &str| f(model, &format!("{d}{n}"));
+        let m = |n: &str| t(model, &format!("{d}{n}"));
+        let layers = targets
+            .iter()
+            .enumerate()
+            .map(|(i, &target)| {
+                let a = format!("{i}.self_attn.");
+                Ok(DflyLayer {
+                    target,
+                    in_norm: v(&format!("{i}.input_layernorm.weight"))?,
+                    post_norm: v(&format!("{i}.post_attention_layernorm.weight"))?,
+                    q_a: m(&format!("{a}q_a_proj.weight"))?,
+                    q_a_norm: v(&format!("{a}q_a_layernorm.weight"))?,
+                    q_b: m(&format!("{a}q_b_proj.weight"))?,
+                    kv_a: m(&format!("{a}kv_a_proj_with_mqa.weight"))?,
+                    kv_a_norm: v(&format!("{a}kv_a_layernorm.weight"))?,
+                    kv_b: m(&format!("{a}kv_b_proj.weight"))?,
+                    gate: m(&format!("{a}gate_proj.weight"))?,
+                    o: m(&format!("{a}o_proj.weight"))?,
+                    o_norm: v(&format!("{a}post_proj_norm.weight"))?,
+                    sinks: v(&format!("{a}sinks"))?,
+                    mlp: [m(&format!("{i}.mlp.gate_proj.weight"))?, m(&format!("{i}.mlp.up_proj.weight"))?, m(&format!("{i}.mlp.down_proj.weight"))?],
+                })
+            })
+            .collect::<Result<Vec<_>, CmfError>>()?;
+        let me = Self {
+            layers,
+            norm: v("final_norm.weight")?,
+            enorm: v("fusion.enorm.weight")?,
+            hnorm: v("fusion.hnorm.weight")?,
+            eh: m("fusion.eh_proj.weight")?,
+            gates: [v("fusion.gate")?, v("fusion.gate1")?, v("fusion.gate2")?].concat(),
+            hidden_norm: v("correction.hidden_norm.weight")?,
+            embed_norm: v("correction.embed_norm.weight")?,
+            fix: [m("correction.gate_proj.weight")?, m("correction.up_proj.weight")?, m("correction.down_proj.weight")?, m("correction.out_proj.weight")?],
+            slot_scale: v("correction.slot_scale")?,
+            conf: v("confidence.weight")?,
+            conf_b: v("confidence.bias")?.first().copied().unwrap_or(0.0),
+            eps: c["dfly_rms_norm_eps"].as_f64().unwrap_or(1e-5) as f32,
+            mask: c["dfly_mask_token_id"].as_u64().ok_or_else(|| err("dfly_mask_token_id"))? as u32,
+            #[cfg(feature = "cuda")]
+            dev: Default::default(),
+        };
+        // the target's plan leaves room for it: its matrices, and what a block works in
+        let bytes: usize = model.tensors.iter().filter(|e| e.name.starts_with(d)).map(|e| model.entry_bytes(e).len()).sum();
+        crate::gpu::draft_room_set(model.uid(), (bytes * 9 / 8 + (256 << 20)) as u64);
+        Ok(Some(me))
+    }
+
+    /// The drafts behind `last` at position `pos` (`Dev::draft`), the block
+    /// put on the card at the first call.
+    #[cfg(feature = "cuda")]
+    fn draft(&self, g: &Globals, cfg: &Cfg, st: &State, last: u32, n: usize, more: impl FnMut(&[(u32, f32)]) -> bool) -> Vec<(u32, f32)> {
+        use crate::gpu_cuda::{DflyDev, DflyLayerIn, DflySpecIn};
+        let Some(tail) = st.tail.as_ref().filter(|t| t.pos == st.pos) else { return Vec::new() };
+        let mut dev = self.dev.lock().unwrap();
+        if matches!(*dev, DflyCard::New) {
+            let made = (|| -> Result<DflyDev, String> {
+                let w = |t| gw(t).ok_or_else(|| "a matrix of a codec the card does not take".to_string());
+                let kv_b: Vec<Vec<f32>> = self
+                    .layers
+                    .iter()
+                    .map(|l| {
+                        let cols = l.kv_b.cols();
+                        let mut v = vec![0f32; l.kv_b.rows() * cols];
+                        v.chunks_exact_mut(cols).enumerate().for_each(|(r, row)| l.kv_b.row_f32(r, row));
+                        v
+                    })
+                    .collect();
+                let first = self.layers.first().ok_or("no layers")?;
+                let layers = self
+                    .layers
+                    .iter()
+                    .zip(&kv_b)
+                    .map(|(l, kv_b)| {
+                        Ok(DflyLayerIn {
+                            target: l.target,
+                            in_norm: &l.in_norm,
+                            post_norm: &l.post_norm,
+                            q_a: w(&l.q_a)?,
+                            q_a_norm: &l.q_a_norm,
+                            q_b: w(&l.q_b)?,
+                            kv_a: w(&l.kv_a)?,
+                            kv_a_norm: &l.kv_a_norm,
+                            kv_b,
+                            gate: w(&l.gate)?,
+                            o: w(&l.o)?,
+                            o_norm: &l.o_norm,
+                            sinks: &l.sinks,
+                            mlp: [w(&l.mlp[0])?, w(&l.mlp[1])?, w(&l.mlp[2])?],
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let spec = DflySpecIn {
+                    hs: cfg.dim,
+                    nh: first.sinks.len(),
+                    rope: cfg.rope,
+                    nope: cfg.nope,
+                    vd: cfg.v,
+                    lora: cfg.lora,
+                    scale: cfg.scale,
+                    eps: self.eps,
+                    inv_freq: &cfg.invf_dsa,
+                    ffn: first.mlp[0].rows(),
+                    layers,
+                    norm: &self.norm,
+                    enorm: &self.enorm,
+                    hnorm: &self.hnorm,
+                    eh: w(&self.eh)?,
+                    gates: &self.gates,
+                    hidden_norm: &self.hidden_norm,
+                    embed_norm: &self.embed_norm,
+                    fix: [w(&self.fix[0])?, w(&self.fix[1])?, w(&self.fix[2])?, w(&self.fix[3])?],
+                    fix_ffn: self.fix[0].rows(),
+                    rank: self.fix[3].cols(),
+                    slot_scale: &self.slot_scale,
+                    conf: &self.conf,
+                    conf_b: self.conf_b,
+                    head: w(&g.lm_head)?,
+                    vocab: g.lm_head.rows(),
+                };
+                DflyDev::new(&g.model, &spec, cfg.candidate + cfg.ratio)
+            })();
+            *dev = match made {
+                Ok(d) => {
+                    tracing::info!("hy_v4_flash: the file's drafter is on the card");
+                    DflyCard::On(Box::new(d))
+                }
+                Err(e) => {
+                    tracing::warn!("hy_v4_flash: the file's drafter stays off the card: {e}");
+                    DflyCard::Off
+                }
+            };
+            crate::gpu::draft_room_set(g.model.uid(), 0);
+        }
+        let DflyCard::On(d) = &mut *dev else { return Vec::new() };
+        let embed = |t: u32, row: &mut [f32]| if (t as usize) < g.embed.rows() { g.embed.row_f32(t as usize, row) } else { row.fill(0.0) };
+        let mut mask = vec![0f32; cfg.dim];
+        embed(self.mask, &mut mask);
+        let _turned = Turned::by(&st.pics);
+        match d.draft(st.kv_id(), st.pos, tail.row, last, &tail.hidden, &mask, &embed, n, more) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!("hy_v4_flash: no drafts at {}: {e}", st.pos);
+                Vec::new()
+            }
         }
     }
+}
+
+/// The target's state after its final norm at the last position it has taken
+/// (`pos` of them), and that position's row in its last call.
+struct Tail {
+    pos: usize,
+    row: usize,
+    hidden: Vec<f32>,
+}
+
+/// What the drafts of this conversation have been worth.
+#[derive(Default)]
+struct SpecState {
+    wide: bool,
+    pace: Pace,
+    repeats: Repeats,
+}
+
+/// How often what followed the last tokens before follows them again. Every round makes the guess and the next one compares
+/// it with what was written, so it is known without a pass.
+struct Repeats {
+    guess: Vec<u32>,
+    at: usize,
+    chance: f32,
+}
+
+impl Default for Repeats {
+    fn default() -> Self {
+        Self { guess: Vec::new(), at: 0, chance: 0.5 }
+    }
+}
+
+/// What a drafted row adds to a pass, in ms, a running mean (0: none yet).
+static MORE_ROW_MS: std::sync::Mutex<f32> = std::sync::Mutex::new(0.0);
+
+impl Repeats {
+    fn look(&mut self, ids: &[u32], most: usize) {
+        for (own, guess) in ids.get(self.at..).unwrap_or_default().iter().zip(&self.guess) {
+            self.chance = 0.85 * self.chance + if own == guess { 0.15 } else { 0.0 };
+            if own != guess {
+                break;
+            }
+        }
+        (self.guess, self.at) = (crate::nemochonk::nc_lookup_continuation(ids, 2, most), ids.len());
+    }
+
+    /// How many of the guess a pass should take along: each is worth its chance, and costs `share` of a pass of one row.
+    fn worth(&self, share: f32) -> usize {
+        (1..=self.guess.len()).take_while(|&i| self.chance.powi(i as i32) > share).count()
+    }
+
+    /// A pass of `rows` drafts more than one took `ms`, one of a single row takes `plain`.
+    fn add(rows: usize, ms: f32, plain: f32) {
+        let more = (ms - plain).max(0.0) / rows as f32;
+        let mut m = MORE_ROW_MS.lock().unwrap();
+        // a wait for the disk says nothing
+        if plain > 0.0 && more < 4.0 * plain {
+            *m = if *m == 0.0 { more } else { 0.8 * *m + 0.2 * more };
+        }
+    }
+
+    fn share() -> f32 {
+        let (more, plain) = (*MORE_ROW_MS.lock().unwrap(), *ONE_ROW_MS.lock().unwrap());
+        if more > 0.0 && plain > 0.0 { (1.05 * more / plain).clamp(0.05, 0.9) } else { 0.15 }
+    }
+}
+
+/// Whether the drafter's rounds give tokens faster than rounds of one row, by the clock: where a text cannot be guessed the
+/// drafter sits out a stretch, a longer one each time it does no better.
+#[derive(Default)]
+struct Pace {
+    rounds: u32,
+    ms: f32,
+    tokens: f32,
+    /// Rounds still to go without the drafter, and the last stretch.
+    out: u32,
+    stretch: u32,
+}
+
+impl Pace {
+    const LOOK: u32 = 12;
+
+    /// A round of the drafter: `ms` with its drafts for `tokens`; `plain` is what a round of one row takes.
+    fn add(&mut self, ms: f32, tokens: usize, plain: f32) {
+        self.rounds += 1;
+        self.ms = 0.95 * self.ms + ms;
+        self.tokens = 0.95 * self.tokens + tokens as f32;
+        if self.rounds < Self::LOOK || plain <= 0.0 {
+            return;
+        }
+        if self.ms > 0.97 * plain * self.tokens {
+            self.stretch = (2 * self.stretch).clamp(32, 256);
+            *self = Self { out: self.stretch, stretch: self.stretch, ..Self::default() };
+        } else if self.rounds >= 4 * Self::LOOK {
+            self.stretch = 0;
+        }
+    }
+
+    /// Whether this round goes without the drafter.
+    fn sits_out(&mut self) -> bool {
+        let out = self.out > 0;
+        self.out = self.out.saturating_sub(1);
+        out
+    }
+}
+
+/// The time of a round of one row, a running mean (0: none yet).
+static ONE_ROW_MS: std::sync::Mutex<f32> = std::sync::Mutex::new(0.0);
+
+/// What a check of drafts costs here, from the rounds so far.
+static DRAFT_COST: std::sync::Mutex<crate::nemochonk::DraftCost> = std::sync::Mutex::new(crate::nemochonk::DraftCost::NONE);
+
+/// `ids` from the sequence's position on in one pass of the card, every row's
+/// logits into `rows` and its state after the stack returned. None: declined
+/// (nothing moved), or lost and the host has taken the sequence over.
+#[allow(clippy::too_many_arguments)]
+pub fn step_rows(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32], rows: &mut Vec<f32>, pool: Option<&Pool>) -> Option<Vec<f32>> {
+    use crate::gpu::{BatchGraphOutcome, SpecTail};
+    #[cfg(feature = "cuda")]
+    if let Some(p) = common::passes(g, cfg) {
+        match p.step(g, layers, cfg, st, ids) {
+            Ok((lg, h)) => {
+                *rows = lg;
+                st.tokens.extend_from_slice(ids);
+                st.pos += ids.len();
+                return Some(h);
+            }
+            Err(common::Not::Taken) => {}
+            Err(common::Not::Finished) => {
+                host_replay(g, layers, cfg, st, pool);
+                return None;
+            }
+        }
+    }
+    let (n, start, dim) = (ids.len(), st.pos, cfg.dim);
+    let mut all = st.tokens.clone();
+    all.extend_from_slice(ids);
+    let eng = engram_rows(g, layers, cfg, &all, start..start + n)?;
+    let gl = graph_layers(g, layers, cfg, &eng, start + n)?;
+    let (nh, hd, scale, inter) = graph_geom(layers, cfg);
+    let mut h = vec![0f32; n * dim];
+    st.embed(g, ids, start, &mut h);
+    let _turned = Turned::by(&st.pics);
+    let o1: Vec<Option<Vec<crate::nystrom::O1DeviceView<'_>>>> = (0..gl.len()).map(|_| None).collect();
+    let positions: Vec<usize> = (start..start + n).collect();
+    let spec = SpecTail { lm: gw(&g.lm_head)?, lm_rows: g.lm_head.rows(), final_norm: &g.norm, logits_out: rows, pick: None };
+    let out = crate::gpu::forward_batch_graph_at(
+        &g.model, st.kv_id(), 0, &gl, &cfg.invf_swa, &mut h, nh, nh, hd, cfg.rope, dim, inter, &positions, GRAPH_CAP, false, cfg.eps as f32, scale, n, &o1, 0, Some(spec), None,
+    );
+    match out {
+        BatchGraphOutcome::Completed => {
+            st.tokens.extend_from_slice(ids);
+            st.pos = start + n;
+            Some(h)
+        }
+        BatchGraphOutcome::Declined => None,
+        BatchGraphOutcome::Failed => {
+            host_replay(g, layers, cfg, st, pool);
+            None
+        }
+    }
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+mod room;
+
+/// Answers that are written at the same time in common passes of a CUDA card: a pass of eight rows takes about twice what
+/// one of a single row does. `CMF_HY4_SHARED=0`: each conversation has its own passes, by turns.
+#[cfg(feature = "cuda")]
+mod common {
+    use super::*;
+    use crate::gpu::{BatchGraphOutcome, SpecTail};
+    use crate::passes;
+    use std::sync::Mutex;
+
+    /// Rows of a pass (the small path's most).
+    const ROWS: usize = 16;
+
+    /// A step as its own thread has prepared it: the Engram rows, the embeddings, the pictures.
+    pub(super) struct Ready {
+        eng: Vec<(Vec<f32>, Vec<bool>)>,
+        h: Vec<f32>,
+        pics: Option<Arc<Media>>,
+    }
+
+    pub(super) enum Not {
+        /// Nothing has moved.
+        Taken,
+        /// The card has lost it.
+        Finished,
+    }
+
+    pub(super) struct Common {
+        uid: u64,
+        passes: passes::Passes<Ready>,
+        dev: Mutex<()>,
+    }
+
+    pub(super) fn passes(g: &Globals, cfg: &Cfg) -> Option<Arc<Common>> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static ALL: Mutex<Vec<Arc<Common>>> = Mutex::new(Vec::new());
+        if !crate::gpu::cuda_active() || !*ON.get_or_init(|| std::env::var("CMF_HY4_SHARED").as_deref() != Ok("0")) {
+            return None;
+        }
+        let (uid, mut all) = (g.model.uid(), ALL.lock().unwrap());
+        if let Some(c) = all.iter().find(|c| c.uid == uid) {
+            return Some(c.clone());
+        }
+        all.retain(|c| Arc::strong_count(c) > 1);
+        all.push(Arc::new(Common { uid, passes: passes::Passes::new(ROWS, g.lm_head.rows() + cfg.dim), dev: Mutex::new(()) }));
+        all.last().cloned()
+    }
+
+    impl Common {
+        /// Conversations beside `st` that are being answered now.
+        pub(super) fn others(&self, st: &State) -> usize {
+            self.passes.others(st.kv_id())
+        }
+
+        /// The logits of `ids` from the conversation's position on, and the rows' states after the stack.
+        pub(super) fn step(&self, g: &Globals, layers: &[Layer], cfg: &Cfg, st: &State, ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>), Not> {
+            let (n, start) = (ids.len(), st.pos);
+            let mut all = st.tokens.clone();
+            all.extend_from_slice(ids);
+            let eng = engram_rows(g, layers, cfg, &all, start..start + n).ok_or(Not::Taken)?;
+            let mut h = vec![0f32; n * cfg.dim];
+            st.embed(g, ids, start, &mut h);
+            let ready = Ready { eng, h, pics: st.pics.clone() };
+            // pictures have places of their own, which a call reads as one table: such a talk has its own passes
+            let alone = if st.pics.is_some() { st.kv_id() as usize } else { 0 };
+            let step = passes::Step { id: st.kv_id(), seq: Arc::new(Mutex::new(ready)), ids: ids.to_vec(), pos: start, loops: alone, snap: n > 1 };
+            let out = self.passes.step(step, &self.dev, |_, steps| run(g, layers, cfg, steps));
+            match out {
+                Ok(mut lg) => {
+                    let h = lg.split_off(n * g.lm_head.rows());
+                    Ok((lg, h))
+                }
+                Err(e) if e == LOST => Err(Not::Finished),
+                Err(_) => Err(Not::Taken),
+            }
+        }
+    }
+
+    const LOST: &str = "lost";
+
+    /// One pass: of every step its rows' logits, then its rows' states.
+    fn run(g: &Globals, layers: &[Layer], cfg: &Cfg, steps: &[passes::Step<Ready>]) -> Result<Vec<f32>, String> {
+        let no = || "declined".to_string();
+        let (dim, vocab) = (cfg.dim, g.lm_head.rows());
+        let mut ready: Vec<_> = steps.iter().map(|s| s.seq.lock().unwrap()).collect();
+        let mut eng = std::mem::take(&mut ready[0].eng);
+        let mut h = std::mem::take(&mut ready[0].h);
+        for r in &ready[1..] {
+            for (all, (mem, on)) in eng.iter_mut().zip(&r.eng) {
+                all.0.extend_from_slice(mem);
+                all.1.extend_from_slice(on);
+            }
+            h.extend_from_slice(&r.h);
+        }
+        let _turned = Turned::by(&ready[0].pics);
+        let positions: Vec<usize> = steps.iter().flat_map(|s| s.pos..s.pos + s.ids.len()).collect();
+        let (n, end) = (positions.len(), steps.iter().map(|s| s.pos + s.ids.len()).max().unwrap_or(0));
+        let gl = graph_layers(g, layers, cfg, &eng, end).ok_or_else(no)?;
+        let (nh, hd, scale, inter) = graph_geom(layers, cfg);
+        let o1: Vec<Option<Vec<crate::nystrom::O1DeviceView<'_>>>> = (0..gl.len()).map(|_| None).collect();
+        let mut lg = Vec::with_capacity(n * (vocab + dim));
+        let spec = SpecTail { lm: gw(&g.lm_head).ok_or_else(no)?, lm_rows: vocab, final_norm: &g.norm, logits_out: &mut lg, pick: None };
+        if steps.len() > 1 {
+            crate::gpu_cuda::shared_rows_arm(steps.iter().map(|s| (s.id, s.pos, s.ids.len())).collect());
+        }
+        let out = crate::gpu::forward_batch_graph_at(
+            &g.model, steps[0].id, 0, &gl, &cfg.invf_swa, &mut h, nh, nh, hd, cfg.rope, dim, inter, &positions, GRAPH_CAP, false, cfg.eps as f32, scale, n, &o1, 0, Some(spec), None,
+        );
+        crate::gpu_cuda::shared_rows_arm(Vec::new());
+        match out {
+            BatchGraphOutcome::Completed if steps.len() == 1 => {
+                lg.extend_from_slice(&h);
+                Ok(lg)
+            }
+            BatchGraphOutcome::Completed => {
+                let (mut out, mut at) = (Vec::with_capacity(n * (vocab + dim)), 0);
+                for s in steps {
+                    let to = at + s.ids.len();
+                    out.extend_from_slice(&lg[at * vocab..to * vocab]);
+                    out.extend_from_slice(&h[at * dim..to * dim]);
+                    at = to;
+                }
+                Ok(out)
+            }
+            BatchGraphOutcome::Declined => Err(no()),
+            BatchGraphOutcome::Failed => Err(LOST.into()),
+        }
+    }
+}
+
+/// The token at `next_pos` (the last of `all_ids`) with a few drafts behind it, checked in one pass on the card: drafts of
+/// the text's own repeats, else of the file's drafter, as many as their chances are worth here. None: an ordinary step.
+/// `CMF_HY4_SPEC=0`: never; `CMF_HY4_DRAFTS=<n>`: always so many.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "cuda"), allow(unused_mut, unused_variables))]
+pub fn spec_round(
+    g: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    st: &mut State,
+    next_pos: usize,
+    all_ids: &[u32],
+    budget: usize,
+    is_stop: &dyn Fn(u32) -> bool,
+    pick: Option<crate::nemochonk::SpecPick<'_>>,
+    pool: Option<&Pool>,
+) -> Option<crate::nemochonk::SpecRound> {
+    #[cfg(feature = "cuda")]
+    use crate::nemochonk::DraftCost;
+    use crate::nemochonk::nc_lookup_continuation;
+    static FIXED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    const MOST: usize = 7;
+    if budget == 0
+        || next_pos == 0
+        || all_ids.len() != next_pos + 1
+        || st.graph != Some(true)
+        || st.pos != next_pos
+        || !crate::gpu::cuda_active()
+        || !*ON.get_or_init(|| std::env::var("CMF_HY4_SPEC").as_deref() != Ok("0"))
+    {
+        return None;
+    }
+    let fixed = *FIXED.get_or_init(|| std::env::var("CMF_HY4_DRAFTS").ok()?.trim().parse().ok().map(|k: usize| k.min(MOST)));
+    let (token, start) = (all_ids[next_pos], std::time::Instant::now());
+    // the pass that leaves the sparse layers' dense range starts at its end: before it their K/V rows are read, past it no more written
+    let room = if next_pos < cfg.candidate { cfg.candidate - next_pos } else { usize::MAX };
+    let most = MOST.min(budget).min(room - 1);
+    let mut drafts = Vec::new();
+    // what followed the last tokens where the text had them before
+    let before = if g.dfly.is_some() { nc_lookup_continuation(all_ids, 3, most) } else { Vec::new() };
+    if g.dfly.is_some() {
+        // alone only while the answer copies a stretch: else the drafter knows more
+        if st.spec.wide {
+            drafts.clone_from(&before);
+        }
+    } else {
+        let r = &mut st.spec.repeats;
+        r.look(all_ids, most);
+        // a small card fetches the experts of every drafted row over the bus
+        drafts.extend_from_slice(&r.guess[..fixed.unwrap_or_else(|| r.worth(Repeats::share())).min(r.guess.len())]);
+    }
+    let (looked_up, mut made, mut same, mut drew) = (!drafts.is_empty(), 0, 0, false);
+    #[cfg(feature = "cuda")]
+    let beside = common::passes(g, cfg).map_or(0, |p| p.others(st));
+    #[cfg(not(feature = "cuda"))]
+    let beside = 0usize;
+    #[cfg(feature = "cuda")]
+    if let (false, Some(d), true) = (looked_up, &g.dfly, most > 0 && fixed != Some(0) && !(fixed.is_none() && st.spec.pace.sits_out())) {
+        drew = true;
+        let (row, draft, step) = {
+            let cost = DRAFT_COST.lock().unwrap();
+            let (row, draft, step) = cost.shares();
+            // in a pass with others a token costs a part of its time, and a draft as much as before
+            let dear = if beside > 0 { (cost.row_beside(beside) / row).max(1.0) } else { 1.0 };
+            (row * dear, draft * dear, step * dear)
+        };
+        let mut chance = 1.0f32;
+        let mut told: Vec<f32> = Vec::new();
+        let got = d.draft(g, cfg, st, token, fixed.unwrap_or(MOST).min(most), |d| {
+            let (at, mut p) = (d.len() - 1, d[d.len() - 1].1);
+            if fixed.is_none() && same == at && before.get(at) == Some(&d[at].0) {
+                // the text and the drafter say the same: half the doubt
+                same += 1;
+                p = 1.0 - (1.0 - p) * 0.5;
+            }
+            chance *= p;
+            told.push(chance);
+            fixed.is_some() || chance >= (row + draft) / 0.75
+        });
+        made = got.len();
+        if made > told.len() {
+            told.push(chance * got[made - 1].1);
+        }
+        let n = match made > 0 && fixed.is_none() {
+            true if told[0] <= row => 0,
+            true => DraftCost::worth(&told, row, step),
+            false => made,
+        };
+        drafts.extend(got[..n].iter().map(|d| d.0));
+        // the drafter followed the text all the way: the text goes on alone
+        if n >= 3 && same >= n && n == made && told[n - 1] >= 0.6 {
+            drafts.extend_from_slice(&before[n..]);
+        }
+    }
+    let draft_ms = start.elapsed().as_secs_f32() * 1e3;
+    let k = drafts.len();
+    let ids: Vec<u32> = std::iter::once(token).chain(drafts.iter().copied()).collect();
+    let (check, mut rows) = (std::time::Instant::now(), Vec::new());
+    let h = step_rows(g, layers, cfg, st, &ids, &mut rows, pool)?;
+    let vocab = g.lm_head.rows();
+    let mut pick = pick;
+    let (mut accepted, mut bonus) = (Vec::with_capacity(k), 0);
+    for (i, row) in rows.chunks_exact(vocab).enumerate() {
+        let t = match pick.as_mut() {
+            Some(draw) => draw(row, &accepted),
+            None => crate::sampler::argmax(row),
+        };
+        if i < k && t == drafts[i] && !is_stop(t) {
+            accepted.push(t);
+        } else {
+            bonus = t;
+            break;
+        }
+    }
+    let a = accepted.len();
+    if a < k {
+        // what did not hold is written over by the next pass
+        st.pos = next_pos + a + 1;
+        st.tokens.truncate(st.pos);
+        #[cfg(feature = "cuda")]
+        for li in 0..layers.len() {
+            crate::gpu_cuda::kv_set_stored(st.kv_id(), li, st.pos);
+        }
+    }
+    past_dense(st, cfg, next_pos);
+    st.tail = g.dfly.is_some().then(|| Tail { pos: st.pos, row: a, hidden: rms_w(&h[a * cfg.dim..(a + 1) * cfg.dim], &g.norm, cfg.eps) });
+    st.spec.wide = k >= 5 && a == k && (looked_up || same >= 3);
+    let ms = check.elapsed().as_secs_f32() * 1e3;
+    if looked_up {
+        if g.dfly.is_none() && beside == 0 {
+            Repeats::add(k, ms, *ONE_ROW_MS.lock().unwrap());
+        }
+    } else {
+        let plain = {
+            let mut one = ONE_ROW_MS.lock().unwrap();
+            if k == 0 && beside == 0 && (*one == 0.0 || ms < 4.0 * *one) {
+                *one = if *one == 0.0 || ms * 4.0 < *one { ms } else { 0.95 * *one + 0.05 * ms };
+            }
+            *one
+        };
+        // what a round costs is read off rounds of one's own
+        if drew && beside == 0 {
+            DRAFT_COST.lock().unwrap().add(k + 1, ms, made, draft_ms, a + 1);
+            st.spec.pace.add(ms + draft_ms, a + 1, plain);
+        }
+    }
+    tracing::debug!(
+        "{ARCH_NAME}: {k} drafts of {made} ({}) in {draft_ms:.1} ms, {a} held, check {:.1} ms",
+        if looked_up { "text" } else if same > 0 { "drafter and text" } else { "drafter" },
+        check.elapsed().as_secs_f32() * 1e3
+    );
+    Some(crate::nemochonk::SpecRound { drafted: k, accepted, logits: Vec::new(), bonus: Some(bonus) })
 }
 
 fn inv_freq(theta: f64, rope: usize) -> Vec<f32> {
     (0..rope / 2).map(|i| (1.0 / theta.powf(2.0 * i as f64 / rope as f64)) as f32).collect()
 }
 
-pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Layer>, Cfg, State), CmfError> {
+/// A model's parts, the same for every conversation, and a fresh state.
+pub type Loaded = (Arc<Globals>, Arc<Vec<Layer>>, Arc<Cfg>, State);
+
+/// The parts are shared by the conversations of a server: the card's plan goes by their addresses, so a copy for each
+/// would have it built anew at every turn from one to another.
+pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<Loaded, CmfError> {
+    type Parts = (std::sync::Weak<Globals>, std::sync::Weak<Vec<Layer>>, std::sync::Weak<Cfg>);
+    static LOADED: std::sync::Mutex<Vec<(u64, Parts)>> = std::sync::Mutex::new(Vec::new());
+    reserve(model, 1);
+    // (1.7 GB of the 4-bit file: places for experts, or room for a conversation more)
+    crate::gpu::note_packed_codes();
+    let mut all = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(_, p)| p.0.strong_count() > 0);
+    let held = all.iter().find(|(uid, _)| *uid == model.uid()).and_then(|(_, p)| Some((p.0.upgrade()?, p.1.upgrade()?, p.2.upgrade()?)));
+    let (g, layers, cfg) = match held {
+        Some(p) => p,
+        None => {
+            let (g, layers, cfg) = parts(model, arch)?;
+            let p = (Arc::new(g), Arc::new(layers), Arc::new(cfg));
+            all.push((model.uid(), (Arc::downgrade(&p.0), Arc::downgrade(&p.1), Arc::downgrade(&p.2))));
+            p
+        }
+    };
+    let mut state = State { pos: 0, tokens: Vec::new(), layers: Vec::new(), sequence_id: 0, graph: None, pics: None, tail: None, spec: SpecState::default(), failed: false };
+    state.reset(layers.len());
+    Ok((g, layers, cfg, state))
+}
+
+fn parts(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Layer>, Cfg), CmfError> {
     let prov = model.header.provenance.as_ref().and_then(|p| p.get("hy4_flash")).ok_or_else(|| err("header has no hy4_flash record"))?;
     let tc = prov.get("text_config").ok_or_else(|| err("no text_config"))?;
     let u = |k: &str| -> Result<usize, CmfError> {
@@ -459,10 +1267,19 @@ pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Lay
         head_fn: f(model, "model.hc_head.fn")?,
         head_base: f(model, "model.hc_head.base")?,
         head_scale: *hs.first().ok_or_else(|| err("hc_head.scale"))?,
+        dfly: Dfly::load(model, prov, layer_count(tc)).unwrap_or_else(|e| {
+            tracing::warn!("hy_v4_flash: the file's drafter stays out: {e}");
+            None
+        }),
     };
     let n_exp = arch.moe.as_ref().map_or(0, |m| m.num_experts);
     let hc = cfg.hc;
     let mut layers = Vec::with_capacity(arch.num_layers);
+    // 48 rows a token out of 61 GB of Engram tables: by default the kernel reads 128 KB around each, 8 GB for a prompt of a
+    // thousand tokens on a host that does not hold the file (`CMF_HY4_ENGRAM_ADVISE=0`: so again)
+    if std::env::var("CMF_HY4_ENGRAM_ADVISE").as_deref() != Ok("0") {
+        crate::expert_store::advise_random(model, |n| n.contains("engram.table"));
+    }
     for li in 0..arch.num_layers {
         let p = format!("model.layers.{li}.");
         let hc_of = |kind: &str| -> Result<Hc, CmfError> {
@@ -619,9 +1436,12 @@ pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Lay
             engram,
         });
     }
-    let mut state = State { pos: 0, tokens: Vec::new(), layers: Vec::new(), sequence_id: 0, graph: None };
-    state.reset(layers.len());
-    Ok((globals, layers, cfg, state))
+    warm_engram(model, &layers, false);
+    // the card's banks are filled plane by plane, the file goes by expert
+    if std::env::var("CMF_HY4_READ_COLD").as_deref() != Ok("0") {
+        crate::gpu::read_cold_banks(model.uid());
+    }
+    Ok((globals, layers, cfg))
 }
 
 impl Engram {
@@ -699,13 +1519,13 @@ impl Engram {
 
 /// The groups a sparse query recalls past `cfg.candidate` positions:
 /// the `group_topk − 1` best complete groups before its own, then its own.
-fn select_groups(ix: &Indexer, ls: &LayerState, x: &[f32], q_resid: &[f32], pos: usize, cfg: &Cfg, pool: Option<&Pool>) -> Vec<usize> {
+fn select_groups(ix: &Indexer, ls: &LayerState, x: &[f32], q_resid: &[f32], (pos, at): (usize, [i32; 3]), cfg: &Cfg, pool: Option<&Pool>) -> Vec<usize> {
     let (ih, id) = (cfg.ix_nh, cfg.ix_hd);
     let own = pos / cfg.ratio;
     let mut iq = vec![0f32; ih * id];
     ix.q.matvec(q_resid, &mut iq, pool);
     for h in 0..ih {
-        rope_half(&mut iq[h * id + id - cfg.rope..(h + 1) * id], &cfg.invf_dsa, pos);
+        rope_half(&mut iq[h * id + id - cfg.rope..(h + 1) * id], &cfg.invf_dsa, at);
     }
     let hscale = (ih as f32).sqrt().recip() * (id as f32).sqrt().recip();
     let hw: Vec<f32> = (0..ih).map(|h| ix.hw[h * cfg.dim..(h + 1) * cfg.dim].iter().zip(x).map(|(a, b)| a * b).sum::<f32>() * hscale).collect();
@@ -733,7 +1553,7 @@ fn select_groups(ix: &Indexer, ls: &LayerState, x: &[f32], q_resid: &[f32], pos:
 /// Pool the just-completed group `g` of a sparse layer's token keys into its
 /// key: `Σ_slot softmax_slot(kg·k + ape) ⊙ (kv·k)`, normed, rotated at the
 /// group's first position.
-fn pool_group(ix: &Indexer, ls: &mut LayerState, g: usize, cfg: &Cfg) {
+fn pool_group(ix: &Indexer, ls: &mut LayerState, g: usize, at: [i32; 3], cfg: &Cfg) {
     let id = cfg.ix_hd;
     let r = cfg.ratio;
     let mut vals = vec![0f32; r * id];
@@ -752,7 +1572,7 @@ fn pool_group(ix: &Indexer, ls: &mut LayerState, g: usize, cfg: &Cfg) {
         pooled[d] = (0..r).map(|s| (gates[s * id + d] - mx).exp() / z * vals[s * id + d]).sum();
     }
     let mut key = rms_w(&pooled, &ix.k_norm, cfg.eps);
-    rope_half(&mut key[id - cfg.rope..], &cfg.invf_dsa, g * r);
+    rope_half(&mut key[id - cfg.rope..], &cfg.invf_dsa, at);
     ls.gkeys.extend_from_slice(&key);
 }
 
@@ -768,7 +1588,8 @@ impl Attn {
         })
     }
 
-    fn forward(&self, x: &[f32], ls: &mut LayerState, pos: usize, cfg: &Cfg, pool: Option<&Pool>) -> Vec<f32> {
+    fn forward(&self, x: &[f32], ls: &mut LayerState, pos: usize, pics: Option<&Media>, cfg: &Cfg, pool: Option<&Pool>) -> Vec<f32> {
+        let at = place_of(pics, pos);
         let (nh, rope, nope, vd, lora) = (self.nh, cfg.rope, cfg.nope, cfg.v, cfg.lora);
         let hd = rope + nope;
         let invf = if self.sliding { &cfg.invf_swa } else { &cfg.invf_dsa };
@@ -781,9 +1602,9 @@ impl Attn {
         self.kv_a.matvec(x, &mut kv, pool);
         let lat = rms_w(&kv[..lora], &self.kv_a_norm, cfg.eps);
         let mut kr = kv[lora..].to_vec();
-        rope_half(&mut kr, invf, pos);
+        rope_half(&mut kr, invf, at);
         for h in 0..nh {
-            rope_half(&mut q[h * hd..h * hd + rope], invf, pos);
+            rope_half(&mut q[h * hd..h * hd + rope], invf, at);
         }
         ls.lat.extend_from_slice(&lat);
         ls.kr.extend_from_slice(&kr);
@@ -804,13 +1625,14 @@ impl Attn {
             let tk = rms_w(&tk, &ix.tk_norm, cfg.eps);
             ls.tkeys.extend_from_slice(&tk);
             if (pos + 1) % cfg.ratio == 0 {
-                pool_group(ix, ls, pos / cfg.ratio, cfg);
+                let g = pos / cfg.ratio;
+                pool_group(ix, ls, g, place_of(pics, g * cfg.ratio), cfg);
             }
             if pos < cfg.candidate {
                 (0..=pos).collect()
             } else {
                 let mut p = Vec::with_capacity(cfg.candidate);
-                for g in select_groups(ix, ls, x, &q_resid, pos, cfg, pool) {
+                for g in select_groups(ix, ls, x, &q_resid, (pos, at), cfg, pool) {
                     for s in g * cfg.ratio..((g + 1) * cfg.ratio).min(pos + 1) {
                         p.push(s);
                     }
@@ -1116,6 +1938,198 @@ fn expand(streams: &mut [f32], post: &[f32], y: &[f32], dim: usize) {
 
 const GRAPH_CAP: usize = 1 << 20;
 
+/// What the caches of a conversation are made of, in numbers a position: K and V of all sliding layers, of all sparse ones,
+/// the indexer's latents and keys; the window, the sparse layers' dense range.
+struct Caches {
+    sliding: usize,
+    sparse: usize,
+    index: usize,
+    window: usize,
+    dense: usize,
+}
+
+impl Caches {
+    fn of(model: &CmfModel) -> Option<Self> {
+        let mla = model.header.arch.mla.as_ref()?;
+        let tc = &model.header.provenance.as_ref()?["hy4_flash"]["text_config"];
+        let u = |k: &str| tc[k].as_u64().map(|v| v as usize);
+        let (window, ratio) = (u("sliding_window")?, u("compressed_indexer_compress_ratio")?);
+        let id = u("compressed_indexer_head_dim")?;
+        let hd = mla.qk_rope_head_dim + mla.qk_nope_head_dim;
+        let mut me = Self { sliding: 0, sparse: 0, index: 0, window, dense: u("compressed_indexer_group_topk")? * ratio };
+        for li in 0..model.header.arch.num_layers {
+            let a = format!("model.layers.{li}.self_attn.");
+            let nh = *model.tensor(&format!("{a}q_b_proj.weight"))?.shape.first()? / hd;
+            let row = nh * (hd + mla.v_head_dim);
+            if model.tensor(&format!("{a}indexer.token_key_norm.weight")).is_some() {
+                me.sparse += row;
+                me.index += mla.kv_lora_rank + mla.qk_rope_head_dim + id + id.div_ceil(ratio);
+            } else {
+                me.sliding += row;
+            }
+        }
+        Some(me)
+    }
+
+    /// Bytes on a wgpu card, in f32: the sliding layers' rings of twice their window, the sparse layers' rows of their dense
+    /// range, the indexer's caches of every position.
+    fn wgpu(&self, positions: usize) -> u64 {
+        4 * (self.sliding * (2 * self.window).next_power_of_two() + self.sparse * self.dense.min(positions.next_power_of_two()) + self.index * positions) as u64
+    }
+
+    /// Bytes on a CUDA card between its prompt's calls (`gpu_cuda::kv_trim`): K and V in f16, the sparse layers' only in their
+    /// dense range, the indexer's in f32 and in powers of two.
+    #[cfg(feature = "cuda")]
+    fn cuda(&self, positions: usize) -> u64 {
+        (2 * self.sliding * (self.window + 255) + (self.near() + self.index_of(self.dense)).max(self.index_of(positions))) as u64
+    }
+
+    #[cfg(feature = "cuda")]
+    fn index_of(&self, positions: usize) -> usize {
+        4 * self.index * positions.next_power_of_two().max(4096)
+    }
+
+    /// The sparse layers' K/V of a conversation in its dense range.
+    #[cfg(feature = "cuda")]
+    fn near(&self) -> usize {
+        2 * self.sparse * (self.dense + (self.dense / 8).max(256))
+    }
+}
+
+/// Bytes a conversation of `positions` keeps on a wgpu card.
+pub fn talk_bytes(model: &CmfModel, positions: usize) -> Option<u64> {
+    Some(Caches::of(model)?.wgpu(positions))
+}
+
+/// Room for `talks` conversations beside the weights on a wgpu card, on top of
+/// the backend's own reserve (2.5 GiB at least), which holds the chunks'
+/// buffers and 0.75 GiB of the first conversation: with 512 rows a chunk a
+/// card had up to 7.6 GiB in use beside the weights, 6.3 of them a
+/// conversation at the default context. The first question about the card sets it up,
+/// `wgpu_active` too: ask for the room before.
+fn reserve(model: &CmfModel, talks: u64) -> Option<u64> {
+    let talk = talk_bytes(model, crate::gpu::context_cap(model))?;
+    crate::gpu::wgpu_reserve_at_least((talks * talk).saturating_sub(3 << 28));
+    Some(talk)
+}
+
+/// The conversations `serve` takes at once: `asked` by name, else as many of
+/// `most` as find room beside the weights on the card (a card that runs out of
+/// memory fails the request, a wgpu one is lost to the whole process). Called
+/// before the card is set up: it leaves the first one's room.
+pub fn serve_slots(model: &CmfModel, most: usize, asked: bool) -> usize {
+    SERVER.store(true, std::sync::atomic::Ordering::Relaxed);
+    let Some(talk) = reserve(model, if asked { most as u64 } else { 1 }) else { return most };
+    #[cfg(feature = "cuda")]
+    if crate::gpu::cuda_active() {
+        return cuda_slots(model, most, asked);
+    }
+    if asked || !crate::gpu::wgpu_active() {
+        return most;
+    }
+    let budget = crate::gpu::vram_budget();
+    let on_card = card_weights(model, &["model.dfly."]);
+    1 + (budget.saturating_sub(on_card + on_card / 40) / talk).min(most.max(1) as u64 - 1) as usize
+}
+
+/// Bytes of the weights that go on a card, without those of `not`.
+fn card_weights(model: &CmfModel, not: &[&str]) -> u64 {
+    let off = |n: &str| ["engram.table", "vit.", "embed_tokens"].iter().chain(not).any(|p| n.contains(p));
+    model.tensors.iter().filter(|e| !off(&e.name)).map(|e| e.nbytes as u64).sum()
+}
+
+/// The same on CUDA. With every weight on the card: what is left for them, whatever was asked for. Where the experts take turns
+/// there, each conversation costs places of theirs: two from 40 GiB on, one on a smaller card, and the plan keeps the room.
+#[cfg(feature = "cuda")]
+fn cuda_slots(model: &CmfModel, most: usize, asked: bool) -> usize {
+    let Some(caches) = Caches::of(model) else { return most };
+    let (talk, budget) = (caches.cuda(crate::gpu::context_cap(model)), crate::gpu::vram_budget());
+    // (a hundredth less than in the file: `gpu::note_packed_codes`)
+    let weights = card_weights(model, &[]) / 100 * 99;
+    let room = budget.saturating_sub(weights + CUDA_WORK);
+    tracing::info!(
+        "{ARCH_NAME}: {:.1} GB of weights, {:.1} GB left for conversations of up to {:.1} GB each",
+        weights as f64 / 1e9,
+        room as f64 / 1e9,
+        talk as f64 / 1e9
+    );
+    match (room / talk) as usize {
+        0 => {
+            let slots = if asked { most } else { most.min(if budget >= 40 << 30 { 2 } else { 1 }) };
+            crate::gpu::plan_extra_reserve(model.uid(), (slots.max(1) as u64 - 1) * talk);
+            slots
+        }
+        fit => fit.min(most.max(1)),
+    }
+}
+
+/// What the plans' tables and rows, the drafter's buffers and a prompt's small calls take on a CUDA card.
+#[cfg(feature = "cuda")]
+const CUDA_WORK: u64 = 4 << 30;
+
+/// `serve` runs the model: the host never takes a conversation over from a card that has answered (`SERVED`), it would take
+/// minutes and every core from the others.
+static SERVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SERVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The card has turned a conversation down: the request ends with an error, if it is not for the host (`false`).
+fn turned_down(state: &mut State, n_layers: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !SERVER.load(Relaxed) || !SERVED.load(Relaxed) {
+        return false;
+    }
+    #[cfg(feature = "cuda")]
+    if crate::gpu::cuda_active() {
+        tracing::info!("{ARCH_NAME}: {}", crate::gpu_cuda::room_told(state.kv_id()));
+    }
+    tracing::error!("{ARCH_NAME}: the card has no room for the conversation (`CMF_SERVE_SLOTS` sets how many at once); the request ends");
+    state.reset(n_layers);
+    state.failed = true;
+    true
+}
+
+/// An answer has left the sparse layers' dense range since `before`: their K/V rows on the card are read no more.
+fn past_dense(state: &State, cfg: &Cfg, before: usize) {
+    #[cfg(feature = "cuda")]
+    if before < cfg.candidate && state.pos >= cfg.candidate && crate::gpu::cuda_active() {
+        crate::gpu_cuda::kv_trim(state.kv_id(), cfg.candidate);
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = (state, cfg, before);
+}
+
+/// From here on a card takes a prompt in long calls.
+const BIG_CARD: u64 = 32 << 30;
+
+/// Rows of the next call of a prompt with `left` rows to go on CUDA (`room::Room::rows`), `most` at most; None: the request has
+/// been stopped while it waited for room.
+#[cfg(feature = "cuda")]
+fn cuda_chunk(g: &Globals, cfg: &Cfg, state: &State, most: usize, left: usize) -> Option<usize> {
+    // a smaller card's plan has kept the room of such a call (the reserve of `HybPlan`), and its slots take the rest: what is
+    // free says nothing there, and calls of half the rows brought the experts over the bus twice as often
+    if crate::gpu::vram_budget() < BIG_CARD {
+        return Some(most);
+    }
+    let (id, new) = (state.kv_id(), state.graph != Some(true));
+    let Some(caches) = Caches::of(&g.model).filter(|_| crate::gpu_cuda::talks_room(id).is_some()) else { return Some(most) };
+    // (an answer behind it, what one of 4,096 tokens needs)
+    let to = state.pos + left;
+    let base = caches.cuda((to + 4096).min(crate::gpu::context_cap(&g.model)).max(to)) as usize;
+    let total = || crate::gpu_cuda::talks_room(id).unwrap_or(usize::MAX);
+    let shrink = || crate::gpu_cuda::kv_trim(id, cfg.candidate);
+    let work = |bytes: usize| crate::gpu_cuda::work_room(id, bytes);
+    room::ROOM.rows(id, base, new, most.min(left.max(room::SMALL)), 2 * caches.sliding, total, shrink, work, crate::glm_loop_talks::stopped)
+}
+
+/// While it lives a prompt is being read (`room::Room`).
+struct Reading(u64);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        room::ROOM.read(self.0);
+    }
+}
+
 fn graph_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_HY4_GRAPH").as_deref() != Ok("0"))
@@ -1133,7 +2147,8 @@ fn gf(d: &[f32]) -> crate::gpu::GraphW<'_> {
 }
 
 /// The call's Engram memory rows of every Engram layer (the host's hash and
-/// table read), for the tokens at `positions` of `tokens`.
+/// table read), for the tokens at `positions` of `tokens`. None too when the
+/// client has left meanwhile: off a slow disk a chunk's rows take long.
 fn engram_rows(globals: &Globals, layers: &[Layer], cfg: &Cfg, tokens: &[u32], positions: std::ops::Range<usize>) -> Option<Vec<(Vec<f32>, Vec<bool>)>> {
     // the tables' rows are reads of a large mapping, a page each: they fault
     // in in parallel (`CMF_HY4_ENGRAM_THREADS`, 32; on a pod whose page cache
@@ -1141,7 +2156,22 @@ fn engram_rows(globals: &Globals, layers: &[Layer], cfg: &Cfg, tokens: &[u32], p
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let threads = *THREADS.get_or_init(|| std::env::var("CMF_HY4_ENGRAM_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).max(1));
     let pos: Vec<usize> = positions.collect();
+    let stop = crate::glm_loop_talks::stop_flag();
+    ROWS_ASKED.store(SINCE.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    let left = || stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
     let mut out = Vec::new();
+    // a token's 64 rows (and their scales) lie on pages of their own: asked for one after another, on a host that does not
+    // hold the tables they were half the token's time
+    if pos.len() < threads {
+        for e in layers.iter().filter_map(|l| l.engram.as_ref()) {
+            let (Ok(tab), Ok(sc)) = (globals.model.tensor_bytes(&e.table), globals.model.tensor_bytes(&e.table_scale)) else { return None };
+            for &p in &pos {
+                let rows = e.rows(tokens, p, cfg);
+                let parts = rows.iter().map(|&r| r as usize).flat_map(|r| [&tab[r * e.hd..(r + 1) * e.hd], &sc[2 * r..2 * r + 2]]);
+                crate::expert_store::rows_will_need(&globals.model, parts);
+            }
+        }
+    }
     for l in layers {
         let Some(e) = &l.engram else { continue };
         let width = e.hd * e.moduli.len();
@@ -1150,9 +2180,13 @@ fn engram_rows(globals: &Globals, layers: &[Layer], cfg: &Cfg, tokens: &[u32], p
             let hs: Vec<_> = pos
                 .chunks(per)
                 .map(|ch| {
+                    let left = &left;
                     sc.spawn(move || {
                         let mut mem = Vec::with_capacity(ch.len() * width);
                         for &p in ch {
+                            if ch.len() > 1 && left() {
+                                return None;
+                            }
                             let rows = e.rows(tokens, p, cfg);
                             mem.extend(e.memory(&globals.model, &rows).ok()?);
                         }
@@ -1179,8 +2213,8 @@ fn engram_rows(globals: &Globals, layers: &[Layer], cfg: &Cfg, tokens: &[u32], p
 }
 
 /// The stack as graph layers for a call ending at `end` positions (None: a
-/// weight the graphs cannot address, or a sparse layer past its dense range,
-/// whose indexer has no device arm yet).
+/// weight the graphs cannot address, or `CMF_HY4_DEVICE_INDEXER=0` past the
+/// sparse layers' dense range).
 fn graph_layers<'a>(globals: &'a Globals, layers: &'a [Layer], cfg: &'a Cfg, eng: &'a [(Vec<f32>, Vec<bool>)], end: usize) -> Option<Vec<crate::gpu::GraphLayer<'a>>> {
     use crate::gpu::{GraphAct, GraphAttn, GraphEngram, GraphFfn, GraphHyIndexer, GraphLayer, GraphMhc, GraphMhcDsv4, GraphMhcHead, GraphMlaHy, GraphMoeDetachedShared, GraphMoeLatent};
     // `CMF_HY4_DEVICE_INDEXER=0`: the card stops at the dense range of the sparse layers
@@ -1359,9 +2393,24 @@ fn graph_geom(layers: &[Layer], cfg: &Cfg) -> (usize, usize, f32, usize) {
     (nh, cfg.rope + cfg.nope, cfg.scale, inter)
 }
 
+/// The tokens the host reads again when the card gives a sequence up.
+const HOST_REPLAY: usize = 512;
+
 /// The host takes the sequence over from the card: its tokens replayed
 /// through the host stack.
+///
+/// A longer conversation than `HOST_REPLAY` is not read again: `failed`, and
+/// the request ends with an error.
 fn host_replay(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, pool: Option<&Pool>) {
+    if turned_down(state, layers.len()) {
+        return;
+    }
+    if state.tokens.len() > HOST_REPLAY {
+        tracing::error!("hy_v4_flash: the card cannot go on after {} tokens; the request ends", state.tokens.len());
+        state.reset(layers.len());
+        state.failed = true;
+        return;
+    }
     let toks = std::mem::take(&mut state.tokens);
     tracing::warn!("hy_v4_flash: the host replays {} tokens the card held", toks.len());
     state.reset(layers.len());
@@ -1399,7 +2448,8 @@ pub fn forward_prompt(
 }
 
 /// `ids` from `start` on through the card's prompt graph, a chunk a call
-/// (`CMF_HY4_PROMPT_CHUNK`, 512); with `keep`, every row's hidden state
+/// (`CMF_HY4_PROMPT_CHUNK`: 2048 on a CUDA card of 32 GB and more, 512 under
+/// it; `hy4_wgpu_rows` on the others); with `keep`, every row's hidden state
 /// after the stack (the head's fold, before the final norm) appended to it.
 /// Returns the rows the card took.
 #[allow(clippy::too_many_arguments)]
@@ -1429,23 +2479,37 @@ fn prompt_rows(
     // long calls: a streamed layer's experts cross the bus once a call (the
     // CUDA hybrid runs a long prompt a layer at a time), and the Engram rows
     // of a call fault in together — 2048 rows on a card of 32 GB and more
-    // (wgpu: chunks of 16 rows, `gpu_wgpu::hy4_wgpu_rows`)
-    let big = crate::gpu::vram_budget() >= 32 << 30;
+    // (wgpu: its own chunk, `gpu_wgpu::hy4_wgpu_rows`)
+    let big = crate::gpu::vram_budget() >= BIG_CARD;
     #[cfg(feature = "gpu")]
     let small = if crate::gpu::wgpu_active() { Some(crate::gpu_wgpu::hy4_wgpu_rows()) } else { None };
     #[cfg(not(feature = "gpu"))]
     let small: Option<usize> = None;
-    let chunk = std::env::var("CMF_HY4_PROMPT_CHUNK")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(small.unwrap_or(if big { 2048 } else { 512 }))
+    let named = std::env::var("CMF_HY4_PROMPT_CHUNK").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let most = named
+        .unwrap_or(if big { 2048 } else { 512 })
+        .min(small.unwrap_or(usize::MAX))
         .max(1);
     let body = ids.len();
     let mut done = 0usize;
+    #[cfg(feature = "cuda")]
+    let mut most = most;
+    #[cfg(feature = "cuda")]
+    let (cuda, _reading) = (crate::gpu::cuda_active(), Reading(state.kv_id()));
     let mut all: Vec<u32> = state.tokens.clone();
     all.extend_from_slice(ids);
     let timing = std::env::var_os("CMF_CUDA_PROF").is_some();
-    while done < body {
+    while done < body && !crate::glm_loop_talks::stopped() {
+        #[cfg(feature = "cuda")]
+        let chunk = match cuda && named.is_none() {
+            true => match cuda_chunk(globals, cfg, state, most, body - done) {
+                Some(rows) => rows,
+                None => return done,
+            },
+            false => most,
+        };
+        #[cfg(not(feature = "cuda"))]
+        let chunk = most;
         let end = (done + chunk).min(body);
         let k = end - done;
         let t0 = std::time::Instant::now();
@@ -1455,11 +2519,8 @@ fn prompt_rows(
         let t2 = std::time::Instant::now();
         let o1: Vec<Option<Vec<crate::nystrom::O1DeviceView<'_>>>> = (0..gl.len()).map(|_| None).collect();
         let mut h = vec![0.0f32; k * dim];
-        for (j, &t) in ids[done..end].iter().enumerate() {
-            if (t as usize) < globals.embed.rows() {
-                globals.embed.row_f32(t as usize, &mut h[j * dim..(j + 1) * dim]);
-            }
-        }
+        state.embed(globals, &ids[done..end], start + done, &mut h);
+        let _turned = Turned::by(&state.pics);
         let positions: Vec<usize> = (start + done..start + end).collect();
         let outcome = crate::gpu::forward_batch_graph_at(
             &model, state.kv_id(), 0, &gl, &cfg.invf_swa, &mut h, nh, nh, hd, cfg.rope, dim, inter, &positions, GRAPH_CAP, false, cfg.eps as f32, scale, k, &o1, 0, None, None,
@@ -1477,22 +2538,131 @@ fn prompt_rows(
                 if state.graph.is_none() {
                     tracing::info!("hy_v4_flash: the prompt runs on the card's batch graph");
                 }
-                state.graph = Some(true);
+                state.on_card();
+                warm_tables(globals, layers);
                 state.tokens.extend_from_slice(&ids[done..end]);
                 state.pos = start + end;
+                past_dense(state, cfg, start + done);
                 done = end;
                 if let Some(kp) = keep.as_deref_mut() {
                     kp.extend_from_slice(&h);
                 }
             }
-            BatchGraphOutcome::Declined => return done,
+            BatchGraphOutcome::Declined => {
+                // nothing has run yet: a card that had less room than the others said goes on in shorter calls
+                #[cfg(feature = "cuda")]
+                if cuda && k > room::SMALL && (state.graph == Some(true) || SERVED.load(std::sync::atomic::Ordering::Relaxed)) {
+                    let id = state.kv_id();
+                    tracing::info!("{ARCH_NAME}: no room for a call of {k} rows at {}, on in shorter ones: {}", start + done, crate::gpu_cuda::room_told(id));
+                    state.no_caches();
+                    crate::gpu_cuda::work_room(id, 0);
+                    if state.graph == Some(true) {
+                        crate::gpu_cuda::kv_trim(id, cfg.candidate);
+                    }
+                    most = (k / 2).max(room::SMALL);
+                    continue;
+                }
+                state.no_caches();
+                turned_down(state, layers.len());
+                return done;
+            }
             BatchGraphOutcome::Failed => {
                 host_replay(globals, layers, cfg, state, pool);
                 return done;
             }
         }
     }
+    #[cfg(feature = "cuda")]
+    if cuda && body > cfg.window / 2 {
+        crate::gpu_cuda::kv_trim(state.kv_id(), cfg.candidate);
+    }
     done
+}
+
+/// When a call last read Engram rows, in ms of `SINCE`.
+static ROWS_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SINCE: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
+/// Read `names`' bytes into the page cache by four threads, a piece at a
+/// time; their size, None once the model is unloaded. While an answer reads
+/// rows of its own, one thread goes on: a row behind 32 MB of others waits.
+fn read_ahead(model: &std::sync::Weak<CmfModel>, names: &[String]) -> Option<usize> {
+    use std::sync::atomic::Ordering::Relaxed;
+    const PIECE: usize = 2 << 20;
+    let sizes: Vec<usize> = names.iter().map(|n| Some(model.upgrade()?.tensor_bytes(n).ok()?.len())).collect::<Option<_>>()?;
+    let pieces: Vec<(usize, usize)> = sizes.iter().enumerate().flat_map(|(i, &n)| (0..n.div_ceil(PIECE)).map(move |p| (i, p * PIECE))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let busy = || SINCE.elapsed().as_millis() as u64 <= ROWS_ASKED.load(Relaxed) + 300;
+    let (next, pieces, busy) = (&next, &pieces, &busy);
+    std::thread::scope(|sc| {
+        for t in 0..4 {
+            sc.spawn(move || {
+                let file = model.upgrade().and_then(|m| std::fs::File::open(&m.path).ok());
+                let mut buf = vec![0u8; 256 << 10];
+                while let Some(&(i, at)) = {
+                    while t > 0 && busy() && next.load(Relaxed) < pieces.len() {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    pieces.get(next.fetch_add(1, Relaxed))
+                } {
+                    let Some(m) = model.upgrade() else { return };
+                    let Ok(b) = m.tensor_bytes(&names[i]) else { return };
+                    let b = &b[at..(at + PIECE).min(b.len())];
+                    crate::expert_store::read_piece(&m, b);
+                    if let Some(f) = &file {
+                        crate::expert_store::keep_piece(f, &m, b, &mut buf);
+                    }
+                }
+            });
+        }
+    });
+    model.upgrade().map(|_| sizes.iter().sum())
+}
+
+/// A row of the Engram tables the page cache lacks is a read of its own and
+/// its scale another, 128 a token: a disk of ten thousand reads a second
+/// gives a prompt of 4,000 tokens in a minute. So the scales (1.3 GB) are
+/// read when the model loads, and again after the first prompt (the experts
+/// have their places by then), with the tables where the memory nothing else
+/// needs holds them (`CMF_HY4_ENGRAM_WARM=0`: neither).
+fn warm_engram(model: &Arc<CmfModel>, layers: &[Layer], tables: bool) {
+    if !cfg!(target_os = "linux") || !graph_on() || std::env::var("CMF_HY4_ENGRAM_WARM").as_deref() == Ok("0") {
+        return;
+    }
+    let names: Vec<String> = layers.iter().filter_map(|l| l.engram.as_ref()).map(|e| if tables { e.table.clone() } else { e.table_scale.clone() }).collect();
+    // the drafter goes on the card at the first answer: before the tables, or it waits behind them
+    let drafter: Vec<String> = model.tensors.iter().filter(|e| tables && e.name.starts_with("model.dfly.")).map(|e| e.name.clone()).collect();
+    // the scales read at the load, and the words' rows, are gone from the cache once the experts went through it: 124 MB of a
+    // page each beside a first prompt of 1,084 tokens, 14 to 22 s where it takes 2 to 6
+    let small: Vec<String> = layers
+        .iter()
+        .filter_map(|l| l.engram.as_ref())
+        .map(|e| e.table_scale.clone())
+        .chain(["model.embed_tokens.weight".to_string()].into_iter().filter(|n| model.tensor(n).is_some()))
+        .collect();
+    let model = Arc::downgrade(model);
+    let _ = std::thread::Builder::new().name("hy4-engram-warm".into()).spawn(move || {
+        if !tables {
+            let _ = read_ahead(&model, &names);
+            return;
+        }
+        let _ = read_ahead(&model, &drafter);
+        let _ = read_ahead(&model, &small);
+        let t0 = std::time::Instant::now();
+        let size: usize = names.iter().filter_map(|n| Some(model.upgrade()?.tensor_bytes(n).ok()?.len())).sum();
+        let room = crate::fcd::available_ram_bytes().unwrap_or(0) as usize;
+        if room < size + size / 8 + (8 << 30) {
+            tracing::info!("hy_v4_flash: the Engram tables ({:.0} GB) stay on the disk, {:.0} GB of memory free", size as f64 / 1e9, room as f64 / 1e9);
+        } else if read_ahead(&model, &names).is_some() && read_ahead(&model, &small).is_some() {
+            tracing::info!("hy_v4_flash: the Engram tables ({:.0} GB) are in memory after {:.0} s", size as f64 / 1e9, t0.elapsed().as_secs_f64());
+        }
+    });
+}
+
+/// `warm_engram`'s tables, once a process.
+fn warm_tables(globals: &Globals, layers: &[Layer]) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| warm_engram(&globals.model, layers, true));
 }
 
 /// Perplexity on the card's prompt graph (`CMF_HY4_NLL_BATCH=0`: the token
@@ -1549,7 +2719,7 @@ pub fn nll(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, id
 
 /// One token through the card's graph: the embedding in, the logits out.
 #[allow(clippy::too_many_arguments)]
-fn graph_token(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &State, token_id: u32, position: usize, logits: &mut Vec<f32>, want_logits: bool) -> crate::gpu::TokenGraphOutcome {
+fn graph_token(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &State, token_id: u32, position: usize, pool: Option<&Pool>, logits: &mut Vec<f32>, want_logits: bool) -> crate::gpu::TokenGraphOutcome {
     use crate::gpu::TokenGraphOutcome;
     if !graph_on() || !(crate::gpu::cuda_active() || crate::gpu::wgpu_active()) {
         return TokenGraphOutcome::Declined;
@@ -1561,15 +2731,20 @@ fn graph_token(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &State, to
     let Some(gl) = graph_layers(globals, layers, cfg, &eng, position + 1) else { return TokenGraphOutcome::Declined };
     let (nh, hd, scale, inter) = graph_geom(layers, cfg);
     let mut h = vec![0.0f32; cfg.dim];
-    if (token_id as usize) < globals.embed.rows() {
-        globals.embed.row_f32(token_id as usize, &mut h);
-    }
+    state.embed(globals, &[token_id], position, &mut h);
+    let _turned = Turned::by(&state.pics);
     let o1: Vec<Option<Vec<crate::nystrom::O1DeviceView<'_>>>> = (0..gl.len()).map(|_| None).collect();
     let vocab = globals.lm_head.rows();
-    crate::gpu::forward_token_graph(
+    logits.clear();
+    let out = crate::gpu::forward_token_graph(
         &globals.model, state.kv_id(), &gl, &o1, 0, &cfg.invf_swa, &mut h, nh, nh, hd, scale, cfg.rope, cfg.dim, inter, position, GRAPH_CAP, false, cfg.eps as f32,
         want_logits.then_some((&head, vocab)), &globals.norm, logits, &[], 1, None, None, None, 0, false,
-    )
+    );
+    if matches!(out, TokenGraphOutcome::Completed) && want_logits && logits.is_empty() {
+        // the card had no room for the head: the hidden is back instead
+        host_head(globals, cfg, &h, logits, pool);
+    }
+    out
 }
 
 /// One token: on the card's graph while the card holds the sequence (or it
@@ -1599,22 +2774,33 @@ pub fn forward_token(
         Some(false) => false,
     };
     if try_graph {
-        match graph_token(globals, layers, cfg, state, token_id, position, logits, want_logits) {
+        match graph_token(globals, layers, cfg, state, token_id, position, pool, logits, want_logits) {
             TokenGraphOutcome::Completed => {
                 if state.graph.is_none() {
                     tracing::info!("hy_v4_flash: decode runs on the card's token graph");
                 }
-                state.graph = Some(true);
+                state.on_card();
+                warm_tables(globals, layers);
                 state.tokens.push(token_id);
                 state.pos = position + 1;
+                past_dense(state, cfg, position);
                 return;
             }
-            TokenGraphOutcome::Declined if state.graph == Some(true) => {
-                // the card held the sequence and cannot go on: the host replays it
-                host_replay(globals, layers, cfg, state, pool);
+            // the card held the sequence and cannot go on: the host replays it
+            TokenGraphOutcome::Declined if state.graph == Some(true) => host_replay(globals, layers, cfg, state, pool),
+            TokenGraphOutcome::Declined => {
+                state.no_caches();
+                if !turned_down(state, layers.len()) {
+                    state.graph = Some(false);
+                }
             }
-            TokenGraphOutcome::Declined => state.graph = Some(false),
             TokenGraphOutcome::Failed => host_replay(globals, layers, cfg, state, pool),
+        }
+        if state.failed {
+            // whoever looks at them sees that they are none
+            logits.clear();
+            logits.resize(if want_logits { globals.lm_head.rows() } else { 0 }, f32::NAN);
+            return;
         }
     }
     host_token(globals, layers, cfg, state, token_id, position, pool, logits, want_logits);
@@ -1641,9 +2827,7 @@ fn host_token(
     let dim = cfg.dim;
     let hc = cfg.hc;
     let mut h = vec![0f32; dim];
-    if (token_id as usize) < globals.embed.rows() {
-        globals.embed.row_f32(token_id as usize, &mut h);
-    }
+    state.embed(globals, &[token_id], position, &mut h);
     let mut streams: Vec<f32> = (0..hc).flat_map(|_| h.iter().copied()).collect();
     let engram_on = token_id != cfg.image_id && token_id != cfg.video_id && token_id != cfg.pad_id;
     for (li, l) in layers.iter().enumerate() {
@@ -1662,7 +2846,7 @@ fn host_token(
         }
         let (pre, post) = l.attn_hc.split(&streams, hc, cfg.eps, cfg.hc_eps, cfg.mag, pool);
         let x = rms_w(&fold(&streams, &pre, dim), &l.input_norm, cfg.eps);
-        let y = l.attn.forward(&x, &mut state.layers[li], position, cfg, pool);
+        let y = l.attn.forward(&x, &mut state.layers[li], position, state.pics.as_deref(), cfg, pool);
         dump(li, position, "attn", &y);
         expand(&mut streams, &post, &y, dim);
         let (pre, post) = l.ffn_hc.split(&streams, hc, cfg.eps, cfg.hc_eps, cfg.mag, pool);
@@ -1688,14 +2872,58 @@ fn host_token(
             sigmoid(m * globals.head_scale + globals.head_base[j]) + cfg.hc_eps
         })
         .collect();
-    let x = rms_w(&fold(&streams, &pre, dim), &globals.norm, cfg.eps);
+    host_head(globals, cfg, &fold(&streams, &pre, dim), logits, pool);
+}
+
+/// The logits of a stack's last row, its streams folded.
+fn host_head(globals: &Globals, cfg: &Cfg, h: &[f32], logits: &mut Vec<f32>, pool: Option<&Pool>) {
+    logits.clear();
     logits.resize(globals.lm_head.rows(), 0.0);
-    globals.lm_head.matvec(&x, logits, pool);
+    globals.lm_head.matvec(&rms_w(h, &globals.norm, cfg.eps), logits, pool);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeats_are_drafted_where_they_pay() {
+        // a text that says the same again: the chance grows by itself, without a pass
+        let text: Vec<u32> = (0..60).chain(0..60).collect();
+        let mut r = Repeats::default();
+        for n in 62..90 {
+            r.look(&text[..n], 7);
+        }
+        assert!(r.chance > 0.95 && r.guess == text[90 - 1..96]);
+        assert_eq!((r.worth(0.15), r.worth(0.7)), (7, 7));
+        // two tokens that come back with another one after them each time
+        let text: Vec<u32> = (0..60).flat_map(|i| [1, 2, 100 + i]).collect();
+        let mut r = Repeats::default();
+        for n in 3..text.len() {
+            r.look(&text[..n], 7);
+        }
+        assert!(r.worth(0.7) == 0, "{}", r.chance);
+    }
+
+    #[test]
+    fn a_drafter_that_costs_more_than_it_brings_sits_out() {
+        let mut p = Pace::default();
+        for _ in 0..Pace::LOOK {
+            assert!(!p.sits_out());
+            p.add(20.0, 1, 14.0);
+        }
+        assert_eq!((0..100).take_while(|_| p.sits_out()).count(), 32);
+        for _ in 0..Pace::LOOK {
+            p.add(20.0, 1, 14.0);
+        }
+        assert_eq!((0..100).take_while(|_| p.sits_out()).count(), 64);
+        // where it pays it goes on, and the stretches start anew
+        for _ in 0..200 {
+            p.add(24.0, 3, 14.0);
+            assert!(!p.sits_out());
+        }
+        assert_eq!(p.stretch, 0);
+    }
 
     #[test]
     fn half_split_rotation_matches_the_interleaved_reference() {
@@ -1712,7 +2940,7 @@ mod tests {
             want[2 * i + 1] = y * a.cos() + x * a.sin();
         }
         let mut half = [inter[0], inter[2], inter[1], inter[3]];
-        rope_half(&mut half, &invf, pos);
+        rope_half(&mut half, &invf, [pos as i32; 3]);
         let got = [half[0], half[2], half[1], half[3]];
         for (a, b) in want.iter().zip(&got) {
             assert!((a - b).abs() < 1e-5, "{want:?} vs {got:?}");

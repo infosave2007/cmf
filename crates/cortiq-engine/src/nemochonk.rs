@@ -28,7 +28,9 @@ fn softmax(xs: &mut [f32]) {
         *v *= inv;
     }
 }
+use crate::glm_loop::No;
 use crate::loader::{load_f32, load_matrix, Overlay};
+use crate::nemochonk_talks as talks;
 use crate::pool::Pool;
 use crate::qtensor::QTensor;
 use cortiq_core::{CmfError, CmfModel, ModelArch, NormStyle};
@@ -433,6 +435,10 @@ pub struct State {
     pub sequence_id: u64,
     /// The host's caches hold `tokens`: this conversation runs on the processor until its next start.
     pub on_host: bool,
+    /// The card has not run the last call and the processor may not: the request ends.
+    pub failed: bool,
+    /// The card can go back to behind so many of `tokens`: where the last prompt ended.
+    pub mark: usize,
     pub graph: Option<bool>,
     pub spec_wide: bool,
     pub spec_gain: f32,
@@ -447,6 +453,8 @@ impl State {
             layers: Vec::new(),
             sequence_id: SEQ_ID_SEQ.fetch_add(1, Ordering::Relaxed),
             on_host: false,
+            failed: false,
+            mark: 0,
             graph: None,
             spec_wide: false,
             spec_gain: 1.5,
@@ -465,7 +473,17 @@ impl State {
     }
 
     pub fn reset(&mut self, layers: &[Layer], cfg: &Cfg) {
+        let id = self.sequence_id;
+        // a conversation that is still on the card may go on there; a question or two are read again sooner than looked for
+        if talks::talks() > 1 && self.tokens.len() >= 64 && !self.on_host && crate::gpu::nemochonk_holds(id) {
+            crate::glm_loop_talks::park(id, self.tokens.drain(..).collect());
+            MARKS.lock().unwrap().insert(id, self.mark);
+        } else {
+            crate::glm_loop_talks::over(id);
+        }
+        self.sequence_id = SEQ_ID_SEQ.fetch_add(1, Ordering::Relaxed);
         self.pos = 0;
+        self.mark = 0;
         self.tokens.clear();
         self.on_host = false;
         self.graph = None;
@@ -473,8 +491,7 @@ impl State {
         self.spec_gain = 1.5;
         self.spec_rest = 0;
         #[cfg(feature = "gpu")]
-        crate::gpu::graph_kv_reset(self.sequence_id);
-        crate::gpu::nemochonk_reset(self.sequence_id);
+        crate::gpu::graph_kv_reset(id);
         let q_dim = cfg.gdp_qk_heads * cfg.gdp_qk_hd;
         let k_dim = cfg.gdp_qk_heads * cfg.gdp_nh * cfg.gdp_qk_hd;
         let v_dim = cfg.gdp_v_heads * cfg.gdp_nh * cfg.gdp_v_hd;
@@ -493,6 +510,51 @@ impl State {
             })
             .collect();
     }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        crate::glm_loop_talks::over(self.sequence_id);
+    }
+}
+
+/// Where the conversations that wait on the card (`glm_loop_talks::park`) can go back to.
+static MARKS: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// How much of `ids`, all but the last token at most, a conversation with `tokens` has read already: the recurrent state stands
+/// behind the last of them, and the card keeps it as it was behind the first `mark`, the last prompt. A chat that leaves its
+/// reasoning out when it sends the conversation again goes on from there.
+fn reach(tokens: &[u32], mark: usize, ids: &[u32]) -> usize {
+    let ids = &ids[..ids.len().saturating_sub(1)];
+    let same = tokens.iter().zip(ids).take_while(|(a, b)| a == b).count();
+    if same == tokens.len() { same } else if mark <= same { mark } else { 0 }
+}
+
+/// Go on with what the card holds of `ids`, of this conversation or of one that waits there; how much of them that is.
+pub fn cached_prefix(st: &mut State, ids: &[u32]) -> usize {
+    if st.on_host || !crate::gpu::enabled() {
+        return 0;
+    }
+    let mut own = if crate::gpu::nemochonk_holds(st.sequence_id) { reach(&st.tokens, st.mark, ids) } else { 0 };
+    let mut marks = MARKS.lock().unwrap();
+    if let Some((seq, tokens, n)) = crate::glm_loop_talks::unpark_by(own, |seq, t| reach(t, marks.get(&seq).copied().unwrap_or(0), ids)) {
+        // the one that was here waits in its place
+        if st.tokens.len() >= 64 && crate::gpu::nemochonk_holds(st.sequence_id) {
+            marks.insert(st.sequence_id, st.mark);
+            crate::glm_loop_talks::park(st.sequence_id, std::mem::take(&mut st.tokens));
+        } else {
+            crate::glm_loop_talks::over(st.sequence_id);
+        }
+        st.mark = marks.remove(&seq).unwrap_or(0);
+        (st.sequence_id, st.tokens, own) = (seq, tokens, n);
+    }
+    marks.retain(|&s, _| crate::glm_loop_talks::holds(s));
+    drop(marks);
+    if own > 0 {
+        st.tokens.truncate(own);
+        st.pos = own;
+    }
+    own
 }
 
 pub fn load(
@@ -1556,8 +1618,10 @@ pub fn context() -> usize {
     })
 }
 
-/// Run `ids` at `start` on the card; `false` leaves them to the host. The card keeps the caches of one conversation:
-/// when another one has taken them, or a failed call has left them half-written, this one's tokens are read again first.
+/// Run `ids` at `start` on the card. It keeps the caches of some conversations: when others have taken this one's place, or a
+/// failed call has left it half-written, its tokens are read again first. [`No::Card`] alone leaves them to the host: the card
+/// does not take this model at all. Once it has, a failure ends the request ([`State::failed`]), for the processor would read
+/// the conversation again for hours, in memory the machine may not have.
 #[allow(clippy::too_many_arguments)]
 fn card_run(
     globals: &Globals,
@@ -1569,29 +1633,52 @@ fn card_run(
     want_logits: bool,
     logits: &mut Vec<f32>,
     media: Option<&crate::nemochonk_vision::Media>,
-) -> bool {
+) -> Result<(), No> {
     if start == 0 {
         state.on_host = false;
         state.tokens.clear();
+        state.mark = 0;
+    }
+    if crate::gpu::cuda_poisoned().is_some() {
+        state.failed = true;
+        return Err(No::Failed);
     }
     if state.on_host || state.tokens.len() < start || !crate::gpu::enabled() {
-        return false;
+        return Err(No::Card);
     }
     let id = state.sequence_id;
-    if start > 0 && !(state.pos == start && crate::gpu::nemochonk_holds(id)) {
-        state.tokens.truncate(start);
-        tracing::debug!("mistral_large5: the card has lost this conversation, its {start} tokens are read again");
-        if !crate::gpu::nemochonk_forward(globals, layers, cfg, id, &state.tokens, 0, false, logits, media) {
-            return false;
+    state.tokens.truncate(start);
+    let (mut again, mut lost) = (true, 0);
+    let ran = loop {
+        let mut ran = Ok(());
+        if start > 0 && !crate::gpu::nemochonk_holds(id) {
+            tracing::debug!("mistral_large5: the card has lost this conversation, its {start} tokens are read again");
+            ran = crate::gpu::nemochonk_run(globals, layers, cfg, id, &state.tokens, 0, false, logits, media);
+        }
+        match ran.and_then(|()| crate::gpu::nemochonk_run(globals, layers, cfg, id, ids, start, want_logits, logits, media)) {
+            // another one has taken its place since
+            Err(No::Seat) if lost < 8 => lost += 1,
+            Err(No::Failed) if again && start + ids.len() <= context() && crate::gpu::cuda_poisoned().is_none() => again = false,
+            r => break r,
+        }
+    };
+    match ran {
+        Ok(()) => {
+            state.tokens.extend_from_slice(ids);
+            state.pos = start + ids.len();
+            if want_logits && ids.len() > 1 {
+                state.mark = state.pos;
+            }
+        }
+        // the host reads them again
+        Err(No::Card) => {}
+        Err(e) => {
+            state.failed = matches!(e, No::Seat | No::Failed);
+            state.tokens.clear();
+            state.mark = 0;
         }
     }
-    if !crate::gpu::nemochonk_forward(globals, layers, cfg, id, ids, start, want_logits, logits, media) {
-        return false;
-    }
-    state.tokens.truncate(start);
-    state.tokens.extend_from_slice(ids);
-    state.pos = start + ids.len();
-    true
+    ran
 }
 
 /// Fill the host's caches up to `start`: they are empty when the card has run this conversation so far.
@@ -1625,10 +1712,7 @@ pub fn forward_token(
     want_logits: bool,
     media: Option<&crate::nemochonk_vision::Media>,
 ) {
-    if card_run(globals, layers, cfg, state, &[token_id], position, want_logits, logits, media) {
-        return;
-    }
-    if crate::gpu::cuda_poisoned().is_some() {
+    if card_run(globals, layers, cfg, state, &[token_id], position, want_logits, logits, media) != Err(No::Card) {
         return;
     }
     host_catch_up(globals, layers, cfg, state, position, pool, media);
@@ -1650,11 +1734,10 @@ pub fn forward_prompt(
     if ids.len() < 2 {
         return 0;
     }
-    if card_run(globals, layers, cfg, state, ids, start, true, logits, media) {
-        return ids.len();
-    }
-    if crate::gpu::cuda_poisoned().is_some() {
-        return 0;
+    match card_run(globals, layers, cfg, state, ids, start, true, logits, media) {
+        Ok(()) => return ids.len(),
+        Err(No::Card) => {}
+        Err(_) => return 0,
     }
     host_catch_up(globals, layers, cfg, state, start, pool, media);
     host_prompt(globals, layers, cfg, state, ids, start, pool, logits, media)
@@ -1677,6 +1760,8 @@ pub(crate) struct DraftCost {
     /// Checks of more rows, and what they took beyond the others' line.
     wide: f32,
     wide_ms: f32,
+    /// Checks of several conversations: their rows never fit in one window, and the line runs through all of them.
+    many: bool,
 }
 
 /// Rows the cards' products take in one window: a fifth row costs a second one everywhere.
@@ -1688,8 +1773,20 @@ pub enum LogitRows {
     #[default]
     None,
     Own(Vec<f32>),
-    /// The first so many numbers of memory the device writes by itself; the next check takes other memory while this is held.
-    Held(std::sync::Arc<dyn HostRows>, usize),
+    /// So many numbers, from the first of these on, of memory the device writes by itself; the next check takes other memory
+    /// while this is held.
+    Held(std::sync::Arc<dyn HostRows>, usize, usize),
+}
+
+impl LogitRows {
+    /// The `n` numbers from `from` on.
+    pub(crate) fn part(&self, from: usize, n: usize) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::Own(v) => Self::Own(v[from..from + n].to_vec()),
+            Self::Held(m, at, _) => Self::Held(m.clone(), at + from, n),
+        }
+    }
 }
 
 /// Memory of the host a device writes to.
@@ -1703,22 +1800,58 @@ impl std::ops::Deref for LogitRows {
         match self {
             Self::None => &[],
             Self::Own(v) => v,
-            Self::Held(m, n) => m.floats(*n),
+            Self::Held(m, from, n) => &m.floats(from + n)[*from..],
         }
     }
 }
 
-static DRAFT_COST: std::sync::Mutex<DraftCost> = std::sync::Mutex::new(DraftCost::NONE);
+/// What a conversation goes on with: the token at hand at `pos`, and drafts its text has given.
+pub struct Round {
+    pub seq: u64,
+    pub pos: usize,
+    pub ids: Vec<u32>,
+    /// Up to so many drafts of the model's own draft layer, when the text has given none.
+    pub own: usize,
+    /// So many whatever they cost.
+    pub fixed: bool,
+    /// The tokens the card picks, and no logits.
+    pub greedy: bool,
+}
+
+/// A round's rows as the model sees them.
+pub struct Check {
+    /// The token at hand, and the drafts after it.
+    pub ids: Vec<u32>,
+    /// The pick after each, or the logits.
+    pub picks: Vec<u32>,
+    pub logits: LogitRows,
+    /// The draft layer's chances of its drafts.
+    pub chances: Vec<f32>,
+}
+
 
 impl DraftCost {
-    pub(crate) const NONE: Self =
-        Self { rounds: 0.0, rows: 0.0, rows2: 0.0, ms: 0.0, rows_ms: 0.0, drafts: 0.0, draft_ms: 0.0, tokens: 0.0, all_ms: 0.0, wide: 0.0, wide_ms: 0.0 };
+    pub(crate) const NONE: Self = Self {
+        rounds: 0.0,
+        rows: 0.0,
+        rows2: 0.0,
+        ms: 0.0,
+        rows_ms: 0.0,
+        drafts: 0.0,
+        draft_ms: 0.0,
+        tokens: 0.0,
+        all_ms: 0.0,
+        wide: 0.0,
+        wide_ms: 0.0,
+        many: false,
+    };
+    pub(crate) const MANY: Self = Self { many: true, ..Self::NONE };
 
     pub(crate) fn add(&mut self, rows: usize, ms: f32, drafts: usize, draft_ms: f32, tokens: usize) {
         let mean = self.ms / self.rounds.max(1.0);
         if ms * 4.0 < mean {
             // the rounds so far waited for the disk
-            *self = Self::default();
+            *self = Self { many: self.many, ..Self::NONE };
         } else if self.rounds > 4.0 && ms > 4.0 * mean {
             return;
         }
@@ -1736,7 +1869,7 @@ impl DraftCost {
             *v *= 0.98;
         }
         let n = rows as f32;
-        if rows > WINDOW {
+        if rows > WINDOW && !self.many {
             let k = self.rounds.max(1.0);
             let line = self.ms / k + self.row_ms() * (n - self.rows / k);
             (self.wide, self.wide_ms) = (0.9 * self.wide + 1.0, 0.9 * self.wide_ms + ms - line);
@@ -1905,7 +2038,6 @@ pub fn spec_round(
     next_pos: usize,
     all_ids: &[u32],
     budget: usize,
-    media: Option<&crate::nemochonk_vision::Media>,
     is_stop: &dyn Fn(u32) -> bool,
     mut pick: Option<SpecPick<'_>>,
 ) -> Option<SpecRound> {
@@ -1920,106 +2052,44 @@ pub fn spec_round(
         return None;
     }
     let has_mtp = crate::gpu::nemochonk_has_mtp(globals);
-    let min_len = std::env::var("CMF_NC_SPEC_MIN")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map_or(
-            if has_mtp {
-                3
-            } else if state.spec_rest > 0 {
-                3
-            } else {
-                2
-            },
-            |m| m.max(1),
-        );
-    let want_lookup = std::env::var("CMF_NC_SPEC_K")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map_or(if state.spec_wide { 7 } else { 3 }, |k| k.clamp(1, 7))
-        .min(budget)
-        .min(7);
+    let several = talks::talks() > 1;
+    let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
+    let min_len = env("CMF_NC_SPEC_MIN").map_or(if has_mtp || state.spec_rest > 0 { 3 } else { 2 }, |m| m.max(1));
+    // beside other conversations a round has room for a few drafts of each
+    let wide = if state.spec_wide && !several { 7 } else { 3 };
+    let want_lookup = env("CMF_NC_SPEC_K").map_or(wide, |k| k.clamp(1, 7)).min(budget).min(7);
     let t_round0 = std::time::Instant::now();
-    let mut drafts = nc_lookup_continuation(all_ids, min_len, want_lookup);
-    let fixed_mtp_k = std::env::var("CMF_NC_MTP_K")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|k| k.clamp(1, 7));
+    let mut ids = vec![all_ids[next_pos]];
+    ids.extend(nc_lookup_continuation(all_ids, min_len, want_lookup));
+    let fixed_mtp_k = env("CMF_NC_MTP_K").map(|k| k.clamp(1, 7));
     // the depth goes by the layer's own chances and by what a row costs here; `CMF_NC_MTP_ADAPT=0`: always the file's depth
-    let by_chance = fixed_mtp_k.is_none()
-        && std::env::var("CMF_NC_MTP_ADAPT").as_deref() != Ok("0");
-    let max_k = std::env::var("CMF_NC_MTP_MAX_K")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map_or(5, |k| k.clamp(1, 7));
-    if has_mtp && drafts.len() == 1 && !state.spec_wide && fixed_mtp_k != Some(1) {
-        drafts.clear();
+    let by_chance = fixed_mtp_k.is_none() && std::env::var("CMF_NC_MTP_ADAPT").as_deref() != Ok("0");
+    if has_mtp && ids.len() == 2 && !state.spec_wide && fixed_mtp_k != Some(1) {
+        ids.truncate(1);
     }
-    let (mut drafted_by_mtp, mut drafted) = (false, 0);
-    let mut told = Vec::new();
-    if drafts.is_empty()
-        && has_mtp
-        && let Some(mtp) = &globals.mtp
-    {
-        let k_mtp = fixed_mtp_k.unwrap_or(if by_chance { max_k } else { mtp.depth }).min(budget).min(7);
-        let (row, draft, step) = DRAFT_COST.lock().unwrap().shares();
-        // a further draft holds in about three cases of four when those before it did; 0.6 in its place was 4 % slower on Vulkan
-        let (go_on, keep) = if by_chance { ((row + draft) / 0.75, row) } else { (0.0, 0.0) };
-        let mut chances = Vec::new();
-        if crate::gpu::nemochonk_mtp_draft(
-            globals,
-            cfg,
-            state.sequence_id,
-            all_ids[next_pos],
-            next_pos,
-            k_mtp,
-            go_on,
-            &mut chances,
-        ) && !chances.is_empty()
-        {
-            (drafted_by_mtp, drafted) = (true, chances.len());
-            let all: Vec<f32> = chances.iter().map(|c| c.1).collect();
-            let n = if by_chance { DraftCost::worth(&all, keep, step) } else { all.len() };
-            drafts.extend(chances[..n].iter().map(|&(t, _)| t));
-            told.extend(chances[..n].iter().map(|c| c.1));
+    let own = match &globals.mtp {
+        Some(mtp) if has_mtp => {
+            let most = env("CMF_NC_MTP_MAX_K").map_or(5, |k| k.clamp(1, 7));
+            fixed_mtp_k.unwrap_or(if by_chance { most } else { mtp.depth }).min(budget).min(7)
         }
-    }
-    if drafts.is_empty() {
+        _ => 0,
+    };
+    if ids.len() == 1 && own == 0 {
         return None;
     }
-    let t_draft_ms = t_round0.elapsed().as_secs_f64() * 1e3;
-    let k = drafts.len();
-    let mut ids = Vec::with_capacity(k + 1);
-    ids.push(all_ids[next_pos]);
-    ids.extend_from_slice(&drafts);
-
-    let greedy_only = pick.is_none();
-    let mut dev_ids = Vec::new();
-    let mut all_logits = LogitRows::default();
-    let t_ver0 = std::time::Instant::now();
-    if !crate::gpu::nemochonk_spec_verify(
-        globals,
-        layers,
-        cfg,
-        state.sequence_id,
-        &ids,
-        next_pos,
-        greedy_only,
-        &mut dev_ids,
-        &mut all_logits,
-        media,
-    ) {
-        return None;
-    }
-    let t_step_ms = t_ver0.elapsed().as_secs_f64() * 1e3;
+    let greedy = pick.is_none();
+    let round = Round { seq: state.sequence_id, pos: next_pos, ids, own, fixed: !by_chance, greedy };
+    // whoever fails here is read again by the plain step that follows
+    let check = crate::gpu::nemochonk_round(globals, layers, cfg, round).ok()?;
+    let t_step_ms = t_round0.elapsed().as_secs_f64() * 1e3;
     let vocab = globals.lm_head.rows();
+    let (drafts, k) = (&check.ids[1..], check.ids.len() - 1);
     let mut accepted = Vec::with_capacity(k);
     let mut bonus = 0u32;
     for i in 0..=k {
-        let tok = if let Some(draw) = pick.as_mut() {
-            draw(&all_logits[i * vocab..(i + 1) * vocab], &accepted)
-        } else {
-            dev_ids[i]
+        let tok = match pick.as_mut() {
+            Some(draw) => draw(&check.logits[i * vocab..(i + 1) * vocab], &accepted),
+            None => check.picks[i],
         };
         if i < k && tok == drafts[i] && !is_stop(tok) {
             accepted.push(tok);
@@ -2028,35 +2098,16 @@ pub fn spec_round(
             break;
         }
     }
-    let t_drawn_ms = t_ver0.elapsed().as_secs_f64() * 1e3;
-    let a = accepted.len();
-    if a < k && !crate::gpu::nemochonk_spec_restore(cfg, state.sequence_id, a + 1) {
-        tracing::error!("mistral_large5 spec_restore failed at keep={}", a + 1);
-        return None;
-    }
-    if has_mtp
-        && !crate::gpu::nemochonk_mtp_commit(
-            globals,
-            cfg,
-            state.sequence_id,
-            next_pos,
-            &ids,
-            a,
-            drafted_by_mtp,
-            media,
-        )
-    {
-        tracing::error!("mistral_large5 mtp_commit failed at pos={next_pos} a={a}");
-        return None;
-    }
+    let t_drawn_ms = t_round0.elapsed().as_secs_f64() * 1e3;
+    let (a, told) = (accepted.len(), check.chances);
+    // the next check takes the memory of these again
+    drop(check.logits);
+    crate::gpu::nemochonk_drew(globals, layers, cfg, state.sequence_id, a + 1);
     state.pos = next_pos + a + 1;
     state.tokens.push(all_ids[next_pos]);
     state.tokens.extend_from_slice(&accepted);
 
-    if drafted_by_mtp {
-        let check_ms = t_ver0.elapsed().as_secs_f32() * 1e3;
-        DRAFT_COST.lock().unwrap().add(k + 1, check_ms, drafted, t_draft_ms as f32, a + 1);
-    } else {
+    if told.is_empty() && k > 0 {
         state.spec_wide = a == k && k >= 3;
         state.spec_gain = 0.8 * state.spec_gain + 0.2 * (a as f32);
         if a == 0 && state.spec_gain < 0.35 {
@@ -2070,13 +2121,12 @@ pub fn spec_round(
 
     if std::env::var("CMF_NC_SPEC_PROF").as_deref() == Ok("1") {
         let tot_ms = t_round0.elapsed().as_secs_f64() * 1e3;
-        let ver_ms = t_ver0.elapsed().as_secs_f64() * 1e3;
         eprintln!(
-            "[nc-spec] src={} pos={next_pos} k={k} accepted={a} chances={told:.3?} (draft={t_draft_ms:.1} ms, ver={ver_ms:.1} ms, tot={tot_ms:.1} ms, eff={:.1} tok/s; step={t_step_ms:.2}, draw={:.2}, keep={:.2} ms, since the last round {:.2} ms)",
-            if drafted_by_mtp { "mtp" } else { "lookup" },
+            "[nc-spec] src={} pos={next_pos} k={k} accepted={a} chances={told:.3?} (tot={tot_ms:.1} ms, eff={:.1} tok/s; round={t_step_ms:.2}, draw={:.2}, keep={:.2} ms, since the last round {:.2} ms)",
+            if told.is_empty() { "lookup" } else { "mtp" },
             1e3 * (a + 1) as f64 / tot_ms.max(1e-3),
             t_drawn_ms - t_step_ms,
-            ver_ms - t_drawn_ms,
+            tot_ms - t_drawn_ms,
             {
                 static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
                 let last = LAST.lock().unwrap().replace(std::time::Instant::now());

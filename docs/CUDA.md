@@ -96,7 +96,7 @@ see [Hybrids](#hybrids-the-qwen35-family). The Fast Code stack (`qwen4_exp`) has
 (`gpu_cuda/qwen4.rs`), and so does DeepSeek-V4.1-Flash (`gpu_cuda/hyb/dsv41.rs`, see
 [DeepSeek-V4.1-Flash](#deepseek-v41-flash-on-a-card-smaller-than-the-file)). Nemotron Labs Dory (`dory`, a looped nGPT) runs on the hybrid arm's kernels, its
 turbo files included, see [Dory](#dory-the-looped-ngpt). Dory 2.0 (`dory2`, a looped hybrid of Gated DeltaProduct and
-attention) runs there too, several conversations in common passes: [DORY2.md](DORY2.md). Muse Glimmer 1.5 30B (`muse_glimmer`: sandwich norms, an
+attention) runs there too, several conversations in common passes: [DORY2.md](DORY2.md). Tencent Hy4-flash and Hy4.1-flash (`hy_v4_flash`) do as well: [HY4.md](HY4.md). Muse Glimmer 1.5 30B (`muse_glimmer`: sandwich norms, an
 output gate, three sliding layers to a full one) runs there too, its DFlash-2 drafter beside the file. Anything else (other MoE stacks, sandwich norms, output gates other than these) is
 declined before any state changes, and the model runs on the CPU path; `CMF_CUDA_DEBUG=1` prints the
 reason.
@@ -1141,11 +1141,16 @@ Four prompts the profile had never seen gave 38.1 tok/s in their third round. Th
 experts from the disk: 13–15 tok/s. The profile is worth keeping between starts: give `CMF_NC_PROFILE` and
 `CMF_NC_PROFILE_SAVE` the same file.
 
-- **One conversation at a time.** The card keeps the caches of one, so `serve` takes one slot for this model whatever
-  `CMF_SERVE_SLOTS` or `--gpus` ask for; the other requests wait their turn.
+- **Several conversations at once, on CUDA.** `CMF_SERVE_SLOTS` (8 at most) conversations share the passes: the next
+  tokens of all of them come out of one round. Where the processor has a part of the experts, the round goes through the
+  layers in two groups, and the cards work on one while the processor is at the experts of the other. On the four V100
+  above (compact Flash `q4tp`, sampled answers of 300 tokens, all asked at the same moment) four conversations get
+  91 tok/s together (82–99), two 84 (71–91), one 70 (55–87). The conversations share the window's memory. A prompt of up to
+  1,024 tokens goes before the answers beside it, a longer one takes turns with them. On Vulkan one conversation is
+  answered at a time, the other requests wait their turn.
 - **The window is 16 384 positions.** The card's caches and the server's window are both this long; `CMF_NC_CTX` or
   `CMF_MAX_SEQ` changes both, and a longer one leaves less room for experts. An answer on a card ends there with
-  `finish_reason: "length"`. A longer prompt is read by the processor, which is slow.
+  `finish_reason: "length"`. A longer prompt is refused at once: HTTP 400, `context_length_exceeded`.
 
 ### NemoChonk on one 96 GB card, CUDA and Vulkan
 
@@ -1195,6 +1200,11 @@ tokens of all of them go through the stack in one pass, and prompts that wait at
 ones first. While a long prompt is read, the others go on between its layers. What holds the sum back is the processor: each
 conversation asks for experts of its own, and those that are not on the card are computed from RAM.
 
+On CUDA the bus does not wait for a layer to ask. While the processor computes the experts of one layer, the card runs the next
+layer's router on the rows it has, and the likely experts are on their way before the layer begins. Of 987 steps of the coding
+file this router names 62 % of the experts the next layer will miss, and 86 % of what it names is asked for; no training is
+involved. An expert in passing is computed from the bytes of the file, without being laid out for the card first.
+
 A prompt that does not fit into the context is refused at once (HTTP 400, `context_length_exceeded`), and a request the card
 fails on ends with an error: the processor does not start such a conversation again.
 
@@ -1207,6 +1217,31 @@ fails on ends with an error: the processor does not start such a conversation ag
 
 The first picture after a start waits another 40–50 s (measured on this stand), while the vision part is loaded; after that the first word
 of an answer about a 448×448 picture comes in 2.7 s on CUDA and 5.8 s on Vulkan.
+
+### GLM-5.4 over several cards, and a file larger than cards and memory
+
+With `CMF_CUDA_SPREAD=all` each card gets a run of the layers, cut so that the experts the profile calls the busiest find a
+place on their own card. The stream goes from card to card directly (NVLink or the bus).
+
+When the experts without a place on a card do not fit into the memory either (Linux), they have three homes, and each is in one
+of them: the cards, a shelf in memory that the bus reads by itself, and the file on the disk.
+
+- The shelf keeps the experts asked for most of late; an expert from the disk takes the place of the coldest one there. The reads
+  go past the page cache, and those a step waits for go first.
+- An expert on a card that has gone cold trades places with a warmer one of the shelf: the card lays it back out byte for byte
+  as the file has it, so nothing is read again.
+- The next layer's router names the likely experts one layer ahead, and their reads begin then.
+- While a prompt is read, the experts of the layers it has passed leave the shelf first.
+
+`glm54-q4tp.cmf` (395 GB) on four Tesla V100 SXM2 32 GB (bus x8 a card), Xeon E5-2690 v4, 184 GB RAM, one NVMe disk of 2.9 GB/s, window 32,768,
+CUDA: 5,235 experts on the cards, 6,572 in memory, 7,600 on the disk alone. An answer of 256 tokens comes at 1.7 tok/s, its last
+quarter at 2.0; the first word of a question of 38 tokens after 20 s. A token reads about 1 GB, so the disk sets the pace: every 100 experts
+more in memory save some 4 % of it. A prompt asks for nearly every expert once, whatever its length: 368 tokens are read in 56 s,
+1,246 in 73 s, 2,437 in 80 s.
+
+```bash
+CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF_GLM_GUESTS=16 cortiq serve glm54-q4tp.cmf
+```
 
 ## Options
 
@@ -1271,16 +1306,22 @@ of an answer about a 448×448 picture comes in 2.7 s on CUDA and 5.8 s on Vulkan
 | `CMF_NC_ROUTE_FIRST=0` | NemoChonk chooses a layer's experts after its attention projection, as before |
 | `CMF_NC_PROJ_PEERS=0` | every card has its part of NemoChonk's mixer projection; by default, with three cards or more under 40 GB, the others do it while the first one chooses the experts |
 | `CMF_NC_SPLIT_SHARED=0` | NemoChonk's shared experts stay on the first card; by default, with three cards or more, the others hold them, a part of the rows each |
+| `CMF_NC_TALKS=N`, `CMF_NC_LANES=0` | CUDA: how many conversations NemoChonk answers at once (8 at most): 1 by default, `cortiq serve` sets it to its slots; every round in one pass instead of two groups |
 | `CMF_NC_STAT=1` | prints where NemoChonk's decode steps spend their time, every 64 steps |
 | `CMF_NC_KT=N` | times every kernel of every Nth draft round of NemoChonk; with `CMF_KT_LINE=1` a line for each launch: card, kernel, start and length in us |
 | `CMF_GLM_CTX=N` | GLM-5.4's window, on the card (CUDA and Vulkan) and in the server: else `CMF_MAX_SEQ`, 32 768 by default. A longer one takes room from the experts |
 | `CMF_GLM_PROFILE=<path>` | how often GLM-5.4's router picks each expert: lines of layer, expert and count, the layers with experts numbered from 0, the draft layer last. By default `<model>.profile` beside the file; the most used experts go to the card first |
 | `CMF_GLM_SLOTS=N` | places for GLM-5.4's experts on the card: at most N, by default as many as fit |
-| `CMF_GLM_MOVES=N` | GLM-5.4's experts on their way to the card at once: after a step those it missed take the places of colder ones. 16 by default, 0 keeps the first placement |
+| `CMF_GLM_MOVES=N` | GLM-5.4's experts on their way to the card at once: after a step those it missed take the places of colder ones. 32 by default on CUDA, 0 keeps the first placement |
 | `CMF_GLM_TALKS=N` | how many conversations GLM-5.4 answers at once (8 at most), each with its own caches on the card; the next token of every one of them comes out of one common pass. 1 by default, `cortiq serve` sets it to its slots |
 | `CMF_GLM_POOL=N` | positions of all those conversations together: one window by default, so a prompt that does not fit beside those being answered waits for them. On Vulkan the caches are one buffer of 4 GB, 16,640 positions with the draft layer, which is also the longest window there. A larger pool takes room from the experts |
 | `CMF_GLM_ROWS=N` | rows of a GLM-5.4 prompt that go through a layer at once: 8192 on CUDA (the most there), 256 on Vulkan (the most there). The experts without a place are brought in anew for every pass, so fewer rows read a prompt slower; 2048 give the experts some 100 places more |
 | `CMF_GLM_GUESTS=N` | CUDA: places for GLM-5.4's experts in passing, 64 by default. Of the experts without a place a pass asks for, some come over the bus into these and are computed on the card, the others are computed by the processor meanwhile; the split follows the measured pace of both |
+| `CMF_GLM_SHELF=0\|1` | CUDA, Linux: GLM-5.4's experts that are on no card lie on a shelf in memory and the others come from the disk (1: also when the memory could hold them all; 0: the page cache serves). By default when the memory cannot hold them. `CMF_NC_HOST_GB` sets its size, less when that would leave the machine under a seventh of its memory (26 GB at most), `CMF_SHELF_THREADS` (16) and `CMF_SHELF_BLOCK_KB` (1024) how the disk is read |
+| `CMF_GLM_KEEP=fit\|N` | CUDA: GLM-5.4's routers choose only among the experts that have a place on the cards or on the shelf (`fit`), or among the N most used ones (`N`), so that hardly anything comes from the disk. The file stays as it is. One of the others is still asked for when a router wants it by `CMF_GLM_KEEP_COST` hundredths of a score more than the next (30 by default; less: closer to the whole model and slower; 100: never). Who stays is decided by `CMF_GLM_PROFILE`: make the profile from texts of the work the machine is for, other subjects lose more. By default all experts take part |
+| `CMF_GLM_SURE=N` | CUDA: while the processor computes a visit's experts, the bus brings those the next visit will most likely ask for: its router runs on this visit's rows, and a guess counts when such guesses were right in N percent of the cases, 60 by default, 70 when experts come from the disk, whose reads begin the same way. Above 100 nothing is brought ahead |
+| `CMF_GLM_RAW=0` | CUDA, compute capability 8 and up: experts in passing are laid out for the card's matrix units first instead of being computed from the bytes of the file |
+| `CMF_GLM_PDL=0` | CUDA, compute capability 9 and up: GLM-5.4's kernels do not start while the one before them ends |
 | `CMF_GLM_DENSE=N` | CUDA: up to N positions a prompt's rows are scored against all keys, and what the index did not pick is masked; beyond that against the union of the picks of 128 rows. 12288 by default; 0: every row reads its own picks, as an answer's token does |
 | `CMF_GLM_SCORES_MB=N` | CUDA: the size of a piece of those scores, 64 by default (what the card's cache holds) |
 | `CMF_GLM_MANY=N` | rows of a prompt from which an expert is unpacked for whole matrix products: 32 on CUDA, 16 on Vulkan |

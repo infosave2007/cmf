@@ -526,7 +526,7 @@ fn norm_heads(x: &mut [f32], w: &[f32], hd: usize, eps: f64) {
 
 fn rope_heads(x: &mut [f32], invf: &[f32], hd: usize, pos: usize) {
     for h in x.chunks_mut(hd) {
-        crate::hy4::rope_half(h, invf, pos);
+        crate::hy4::rope_half(h, invf, [pos as i32; 3]);
     }
 }
 

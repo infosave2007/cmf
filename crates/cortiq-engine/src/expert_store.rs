@@ -1294,6 +1294,107 @@ pub(crate) fn advise_random(model: &CmfModel, pred: impl Fn(&str) -> bool) -> us
     }
 }
 
+/// Ask the system to read the pages under `parts` of `model`'s mapping now,
+/// all of them at once: rows picked out of a table larger than the memory
+/// then cost one wait for the disk together, not one each. Unix only;
+/// advisory.
+pub(crate) fn rows_will_need<'a>(model: &CmfModel, parts: impl Iterator<Item = &'a [u8]>) {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        let map = model.primary_bytes().as_ptr_range();
+        let page = sys_page_size();
+        for b in parts {
+            let r = b.as_ptr_range();
+            if b.is_empty() || r.start < map.start || r.end > map.end {
+                continue;
+            }
+            let s = r.start as usize / page * page;
+            // SAFETY: pages of our read-only mapping; WILLNEED only starts reads.
+            unsafe { libc::madvise(s as *mut libc::c_void, r.end as usize - s, libc::MADV_WILLNEED) };
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        let _ = (model, parts.count());
+    }
+}
+
+/// A stretch of `model`'s mapping into the page cache, at the disk's pace.
+pub(crate) fn read_piece(model: &CmfModel, b: &[u8]) {
+    // the kernel takes one read-ahead's worth of each request
+    rows_will_need(model, b.chunks(128 << 10));
+    std::hint::black_box(b.iter().step_by(4096).fold(0u8, |a, &v| a ^ v));
+}
+
+/// A stretch the page cache has just taken in (`read_piece`), asked for twice
+/// more: a page used once waits in the short queue Linux empties first, and on
+/// a host whose cache is full of pages in use 63 GB of tables were gone as
+/// soon as they were read. `buf` is the caller's, any size.
+pub(crate) fn keep_piece(file: &std::fs::File, model: &CmfModel, b: &[u8], buf: &mut [u8]) {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(at) = (b.as_ptr() as usize).checked_sub(model.primary_bytes().as_ptr() as usize) else { return };
+        for _ in 0..2 {
+            for o in (0..b.len()).step_by(buf.len().max(1)) {
+                let n = buf.len().min(b.len() - o);
+                if std::os::unix::fs::FileExt::read_exact_at(file, &mut buf[..n], (at + o) as u64).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, model, b, buf);
+    }
+}
+
+/// The tensors at `at` (start, length) of `model`'s mapping into the page
+/// cache, front to back in long stretches by four threads: a copy that takes
+/// them in another order waits for the disk at every 128 KB. A look at 64
+/// pages tells whether they are there already. Linux only.
+pub(crate) fn read_cold(model: &CmfModel, mut at: Vec<(usize, usize)>) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const PIECE: usize = 8 << 20;
+        let (bytes, page) = (model.primary_bytes(), sys_page_size());
+        at.retain(|&(a, n)| n > 0 && a.checked_add(n).is_some_and(|e| e <= bytes.len()));
+        at.sort_unstable();
+        let here = |&(a, _): &(usize, usize)| {
+            let mut v = 0u8;
+            // SAFETY: one page of our own mapping, one byte for the answer.
+            let r = unsafe { libc::mincore(((bytes.as_ptr() as usize + a) / page * page) as *mut libc::c_void, 1, &mut v) };
+            r != 0 || v & 1 == 1
+        };
+        if at.iter().step_by((at.len() / 64).max(1)).all(here) {
+            return;
+        }
+        // neighbours in one stretch
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (a, n) in at {
+            match runs.last_mut() {
+                Some(r) if a <= r.0 + r.1 + (64 << 10) => r.1 = r.1.max(a + n - r.0),
+                _ => runs.push((a, n)),
+            }
+        }
+        let pieces: Vec<&[u8]> = runs.iter().flat_map(|&(a, n)| bytes[a..a + n].chunks(PIECE)).collect();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..4 {
+                sc.spawn(|| while let Some(b) = pieces.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    read_piece(model, b);
+                });
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = model;
+        at.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

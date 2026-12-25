@@ -761,6 +761,21 @@ impl Tokenizer {
                 id_to_token[id as usize] = token.clone();
             }
         }
+        // Hy4 writes the common reasoning and call tags with a suffix, the calls in a wrapper of their own: they are read back
+        // as the common ones, which every client-side parser and the server's own know. The prompt keeps the model's.
+        if vocab.contains_key("<think:opensource>") {
+            let mut spell = |own: String, common: String| {
+                if let Some(t) = vocab.get(&own).and_then(|&id| id_to_token.get_mut(id as usize)) {
+                    *t = common;
+                }
+            };
+            for slash in ["", "/"] {
+                for tag in ["think", "tool_call", "arg_key", "arg_value"] {
+                    spell(format!("<{slash}{tag}:opensource>"), format!("<{slash}{tag}>"));
+                }
+                spell(format!("<{slash}tool_calls:opensource>"), String::new());
+            }
+        }
 
         let (byte_to_char, char_to_byte) = bytes_to_unicode();
 
@@ -2762,6 +2777,21 @@ mod tests {
               ]
             }}"#
         )
+    }
+
+    /// Hy4's own tags are read back as the common ones, its wrapper around the calls as nothing; the prompt keeps the model's.
+    #[test]
+    fn hy4_tags_read_back_as_the_common_ones() {
+        let own = ["<think:opensource>", "</think:opensource>", "<tool_calls:opensource>", "<tool_call:opensource>", "</tool_call:opensource>", "</tool_calls:opensource>"];
+        let added: String = own.iter().enumerate().map(|(i, t)| format!(r#", {{"id": {}, "content": "{t}", "special": false}}"#, 11 + i)).collect();
+        let json = mini_json().replacen(r#""special": true}"#, &format!(r#""special": true}}{added}"#), 1);
+        let tok = Tokenizer::from_json(&json).unwrap();
+        let ids = tok.encode(&own.concat());
+        assert_eq!(ids, (11..17).collect::<Vec<u32>>());
+        assert_eq!(tok.decode(&ids), "<think></think><tool_call></tool_call>");
+        assert_eq!(tok.decode_for_protocol(&ids), "<think></think><tool_call></tool_call>");
+        assert_eq!(tok.token_to_id("</think:opensource>"), Some(12));
+        assert_eq!(tok.token_to_id("</think>"), None);
     }
 
     /// The id-level SentencePiece BPE gives the string form's ids on every

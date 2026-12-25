@@ -193,6 +193,7 @@ print(r.output_text)
 | `GET /v1/models` | 模型、上下文窗口和推荐的回复上限 |
 | `GET /health` | 状态：模型、设备、运行时间、正在处理的请求 |
 | `GET /healthz` | 服务器运行时返回 200 |
+| `GET /props` | llama-server 客户端所需的信息：上下文窗口、槽位数、对话模板 |
 | `GET /v1/cortiq/overview` | 概览页面的数据 |
 | `GET /v1/cortiq/requests` | API 监控的数据 |
 | `GET /v1/cortiq/settings` | 设置、可选项、文件夹中的模型 |

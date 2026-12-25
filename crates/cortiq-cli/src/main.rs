@@ -9203,6 +9203,7 @@ fn clamp_serve_slots(
     arch: &str,
     replica_mode: bool,
     peer: bool,
+    cuda: bool,
     cuda_devices_env: Option<&str>,
 ) -> (usize, Option<&'static str>) {
     if peer && slots != 1 {
@@ -9240,13 +9241,18 @@ fn clamp_serve_slots(
         // one device frame per model holds one sequence's Mamba-2 states and KV rows
         return (1, Some("note: nemotron_h serves with 1 slot (the card holds one sequence)"));
     }
+    if arch == cortiq_engine::glm_loop::ARCH_NAME && cuda && !replica_mode {
+        // over several cards as well: the conversations of all slots share the passes and the caches
+        return (slots, None);
+    }
     if arch == "mistral_large5" {
-        // One set of caches per process: two conversations at a time would take it from each other and read
-        // everything again at every token.
-        return (
-            1,
-            Some("note: mistral_large5 serves with 1 slot (the card keeps one conversation's caches)"),
-        );
+        // On CUDA the conversations of all slots share the passes and the caches. The Vulkan path keeps one conversation's:
+        // two would take them from each other and read everything again at every token.
+        return if cuda && !replica_mode {
+            (slots.min(8), (slots > 8).then_some("note: mistral_large5 serves with 8 slots at most"))
+        } else {
+            (1, Some("note: mistral_large5 serves with 1 slot here (the card keeps one conversation's caches)"))
+        };
     }
     if !replica_mode && arch == "qwen4_moe" {
         // Qwen4 CUDA backend places one shared GPU pipeline stack per model;
@@ -9412,20 +9418,30 @@ async fn cmd_serve(
         &model.arch().arch_name,
         !devices.is_empty(),
         peer.is_some(),
+        ["mistral_large5", cortiq_engine::glm_loop::ARCH_NAME].contains(&model.arch().arch_name.as_str()) && cortiq_engine::gpu::cuda_active(),
         cuda_devices_env.as_deref(),
     );
     if let Some(note) = slot_note {
         println!("    {note}");
     }
     slots = clamped_slots;
+    if devices.is_empty() && model.arch().arch_name == cortiq_engine::hy4::ARCH_NAME {
+        let asked = std::env::var("CMF_SERVE_SLOTS").is_ok_and(|v| v.trim().parse::<usize>().is_ok());
+        let fit = cortiq_engine::hy4::serve_slots(&model, slots, asked);
+        if fit < slots {
+            println!("    note: the card has room for {fit} conversation(s) at a time beside the weights, the others wait their turn");
+            slots = fit;
+        }
+    }
     // One device per slot: a model that takes one slot takes one of the cards asked for.
     devices.truncate(slots);
-    if slots > 1 && model.arch().arch_name == cortiq_engine::glm_loop::ARCH_NAME {
+    let common = [(cortiq_engine::glm_loop::ARCH_NAME, "CMF_GLM_TALKS"), ("mistral_large5", "CMF_NC_TALKS")];
+    if let Some((_, talks)) = common.iter().find(|c| slots > 1 && c.0 == model.arch().arch_name) {
         // The card answers the conversations of all slots in common passes, and the processor's share of a pass is one
         // job for all the cores: nothing is split.
-        if std::env::var("CMF_GLM_TALKS").is_err() {
+        if std::env::var(talks).is_err() {
             // SAFETY: single-threaded startup, before any pipeline/pool spawn.
-            unsafe { std::env::set_var("CMF_GLM_TALKS", slots.to_string()) };
+            unsafe { std::env::set_var(talks, slots.to_string()) };
         }
     } else if slots > 1 && std::env::var("CMF_THREADS").is_err() {
         // Split the cores between slots instead of oversubscribing
@@ -11596,7 +11612,7 @@ async fn cmd_run(
     let q4_media = cortiq_engine::qwen4_vision::has_vision(&model) && !images.is_empty();
     // Mistral 5 / NemoChonk: images through its Pixtral `.vision.cmf` sidecar.
     let nc_media = cortiq_engine::nemochonk_vision::has_vision(&model) && !images.is_empty();
-    // GLM-5.4: images through the file's own tower.
+    // GLM-5.4 and Hy4-flash: images through the file's own tower.
     let glm_media = cortiq_engine::glm_loop_vision::has_vision(&model) && !images.is_empty();
     // Muse Glimmer 1.5: images through the tower of its `.vision.cmf` sidecar.
     let mg_media = cortiq_engine::muse_vision::has_vision(&model) && !images.is_empty();
@@ -15575,32 +15591,34 @@ mod tests {
     #[test]
     fn clamp_serve_slots_guards_shared_gpu_and_pipeline_splits() {
         assert_eq!(
-            clamp_serve_slots(4, "qwen4_moe", false, false, None),
+            clamp_serve_slots(4, "qwen4_moe", false, false, false, None),
             (
                 1,
                 Some("note: qwen4_moe serves with 1 slot (one GPU stack per model; use --gpus N for replicas)")
             )
         );
-        assert_eq!(clamp_serve_slots(4, "qwen4_moe", true, false, None), (4, None));
+        assert_eq!(clamp_serve_slots(4, "qwen4_moe", true, false, false, None), (4, None));
         assert_eq!(
-            clamp_serve_slots(4, "qwen3", false, false, Some("0,1,2,3")),
+            clamp_serve_slots(4, "qwen3", false, false, false, Some("0,1,2,3")),
             (1, Some("note: multi-GPU pipeline split (CMF_CUDA_DEVICES) serves with 1 slot"))
         );
-        assert_eq!(clamp_serve_slots(4, "qwen3", true, false, Some("0,1,2,3")), (4, None));
-        assert_eq!(clamp_serve_slots(4, "qwen3", false, false, Some("0")), (4, None));
+        assert_eq!(clamp_serve_slots(4, "qwen3", true, false, false, Some("0,1,2,3")), (4, None));
+        assert_eq!(clamp_serve_slots(4, "qwen3", false, false, false, Some("0")), (4, None));
         assert_eq!(
-            clamp_serve_slots(4, "deepseek_v41", false, false, None),
+            clamp_serve_slots(4, "deepseek_v41", false, false, false, None),
             (1, Some("note: deepseek_v41 serves with 1 slot (one GPU expert bank per model)"))
         );
-        for (replicas, cards) in [(false, None), (false, Some("0")), (false, Some("all")), (true, None)] {
-            assert_eq!(
-                clamp_serve_slots(4, "mistral_large5", replicas, false, cards),
-                (1, Some("note: mistral_large5 serves with 1 slot (the card keeps one conversation's caches)"))
-            );
+        let one = (1, Some("note: mistral_large5 serves with 1 slot here (the card keeps one conversation's caches)"));
+        for (replicas, cuda, cards) in [(false, false, None), (false, false, Some("0")), (true, false, None), (true, true, None)] {
+            assert_eq!(clamp_serve_slots(4, "mistral_large5", replicas, false, cuda, cards), one);
         }
-        assert_eq!(clamp_serve_slots(4, "glm_loop", false, false, None), (4, None));
+        for cards in [None, Some("0"), Some("all"), Some("0,1,2,3")] {
+            assert_eq!(clamp_serve_slots(4, "mistral_large5", false, false, true, cards), (4, None));
+        }
+        assert_eq!(clamp_serve_slots(4, "glm_loop", false, false, false, None), (4, None));
+        assert_eq!(clamp_serve_slots(4, "glm_loop", false, false, true, Some("0,1,2,3")), (4, None));
         assert_eq!(
-            clamp_serve_slots(4, "qwen3", false, true, None),
+            clamp_serve_slots(4, "qwen3", false, true, false, None),
             (1, Some("note: --peer forces 1 slot (the worker holds one KV session)"))
         );
     }
