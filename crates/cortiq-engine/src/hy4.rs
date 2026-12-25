@@ -2451,7 +2451,7 @@ pub fn nll(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, id
 
 /// One token through the card's graph: the embedding in, the logits out.
 #[allow(clippy::too_many_arguments)]
-fn graph_token(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &State, token_id: u32, position: usize, logits: &mut Vec<f32>, want_logits: bool) -> crate::gpu::TokenGraphOutcome {
+fn graph_token(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &State, token_id: u32, position: usize, pool: Option<&Pool>, logits: &mut Vec<f32>, want_logits: bool) -> crate::gpu::TokenGraphOutcome {
     use crate::gpu::TokenGraphOutcome;
     if !graph_on() || !(crate::gpu::cuda_active() || crate::gpu::wgpu_active()) {
         return TokenGraphOutcome::Declined;
@@ -2467,10 +2467,16 @@ fn graph_token(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &State, to
     let _turned = Turned::by(&state.pics);
     let o1: Vec<Option<Vec<crate::nystrom::O1DeviceView<'_>>>> = (0..gl.len()).map(|_| None).collect();
     let vocab = globals.lm_head.rows();
-    crate::gpu::forward_token_graph(
+    logits.clear();
+    let out = crate::gpu::forward_token_graph(
         &globals.model, state.kv_id(), &gl, &o1, 0, &cfg.invf_swa, &mut h, nh, nh, hd, scale, cfg.rope, cfg.dim, inter, position, GRAPH_CAP, false, cfg.eps as f32,
         want_logits.then_some((&head, vocab)), &globals.norm, logits, &[], 1, None, None, None, 0, false,
-    )
+    );
+    if matches!(out, TokenGraphOutcome::Completed) && want_logits && logits.is_empty() {
+        // the card had no room for the head: the hidden is back instead
+        host_head(globals, cfg, &h, logits, pool);
+    }
+    out
 }
 
 /// One token: on the card's graph while the card holds the sequence (or it
@@ -2500,7 +2506,7 @@ pub fn forward_token(
         Some(false) => false,
     };
     if try_graph {
-        match graph_token(globals, layers, cfg, state, token_id, position, logits, want_logits) {
+        match graph_token(globals, layers, cfg, state, token_id, position, pool, logits, want_logits) {
             TokenGraphOutcome::Completed => {
                 if state.graph.is_none() {
                     tracing::info!("hy_v4_flash: decode runs on the card's token graph");
@@ -2592,9 +2598,14 @@ fn host_token(
             sigmoid(m * globals.head_scale + globals.head_base[j]) + cfg.hc_eps
         })
         .collect();
-    let x = rms_w(&fold(&streams, &pre, dim), &globals.norm, cfg.eps);
+    host_head(globals, cfg, &fold(&streams, &pre, dim), logits, pool);
+}
+
+/// The logits of a stack's last row, its streams folded.
+fn host_head(globals: &Globals, cfg: &Cfg, h: &[f32], logits: &mut Vec<f32>, pool: Option<&Pool>) {
+    logits.clear();
     logits.resize(globals.lm_head.rows(), 0.0);
-    globals.lm_head.matvec(&x, logits, pool);
+    globals.lm_head.matvec(&rms_w(h, &globals.norm, cfg.eps), logits, pool);
 }
 
 #[cfg(test)]

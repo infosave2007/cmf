@@ -646,11 +646,16 @@ impl Weights {
 /// A layer's small weights on the card, made once a tensor set (kv_b in f32
 /// is 29 MB a layer: never per token).
 pub(crate) fn weights(c: &Ctx, d: &crate::gpu::GraphHyIndexer<'_>, sinks: &[f32]) -> Arc<Weights> {
-    static M: OnceLock<Mutex<HashMap<(usize, usize), Arc<Weights>>>> = OnceLock::new();
+    static M: OnceLock<Mutex<HashMap<(usize, usize), (u64, Arc<Weights>)>>> = OnceLock::new();
     let key = (d.kv_b.as_ptr() as usize, d.tk.as_ptr() as usize);
+    // an address is no identity: another model's tables can land on it
+    let all = [d.hw, d.tk, d.tk_norm, d.kv, d.kg, d.k_norm, d.ape, d.kv_b, sinks];
+    let fp = all.iter().fold(0u64, |h, v| h.rotate_left(7) ^ crate::gpu::fp_f32(v));
     let m = M.get_or_init(Default::default);
-    if let Some(w) = m.lock().unwrap().get(&key) {
-        return w.clone();
+    if let Some((f, w)) = m.lock().unwrap().get(&key) {
+        if *f == fp {
+            return w.clone();
+        }
     }
     let stor = |v: &[f32], label: &'static str| {
         c.resident.fetch_add((v.len() * 4) as u64, std::sync::atomic::Ordering::Relaxed);
@@ -671,7 +676,10 @@ pub(crate) fn weights(c: &Ctx, d: &crate::gpu::GraphHyIndexer<'_>, sinks: &[f32]
         ratio: d.ratio,
         group_topk: d.group_topk,
     });
-    m.lock().unwrap().insert(key, w.clone());
+    if m.lock().unwrap().insert(key, (fp, w.clone())).is_some() {
+        let bytes = all.iter().map(|v| v.len() * 4).sum::<usize>() as u64;
+        c.resident.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
     w
 }
 

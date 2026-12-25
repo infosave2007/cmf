@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worse: `q2tp` of Hy4.1-flash solves 143 problems of HumanEval's 164 without them and 153 with them.
 - Hy4-flash on CUDA kept two f32 matrices of its sparse layers' index in 8 bits and chose other positions past 2,048 than the
   model does.
+- Hy4-flash on Vulkan with experts in system memory read a prompt expert by expert over the bus: 1,084 tokens took 71 s with 24 GB
+  of the card. A layer's experts now go to the card whole for a prompt (`CMF_HY4_WGPU_STAGE=0`: as before).
+- Hy4-flash on Vulkan answered `!!!!` when the card had no room left for the output matrix: the processor computes it then. The
+  placement of the layers now counts all of the model's matrices.
+- A second Hy4-flash model opened in the same process on Vulkan could be computed with the first one's index tables.
 - Hy4-flash's conversations each had a copy of the layers' small tables, and CUDA built its plan anew at every turn between them.
 - Hy4-flash's reasoning and tool calls came out of `cortiq serve` as plain text: its tags carry a suffix the server did not know.
 - `"enable_thinking": false` kept a model whose `<think>` is not one token from writing `<`, `>` and the word `think`.

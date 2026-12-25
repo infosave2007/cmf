@@ -27920,6 +27920,10 @@ fn expert_plan(
 /// them on the host and its matrices fill the card past the plan's budget.
 static EXPERTS_PAST_CARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub(crate) fn sys_expert_bytes() -> u64 {
+    SYS_EXPERT_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn experts_past_card() -> bool {
     EXPERTS_PAST_CARD.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -29622,7 +29626,7 @@ fn graph_layer_payload_bytes(
             }
         }
         crate::gpu::GraphAttn::Mla {
-            q_a, q, kv_a, kv_b, o, ..
+            q_a, q, kv_a, kv_b, o, hy, ..
         } => {
             if let Some(g) = q_a {
                 add(g)?;
@@ -29630,6 +29634,19 @@ fn graph_layer_payload_bytes(
             for w in [q, kv_a, kv_b, o] {
                 add(w)?;
             }
+            // Hy4-flash: the output gate and the index's query matrix
+            if let Some(hy) = hy {
+                add(&hy.gate)?;
+                if let Some(ix) = &hy.indexer {
+                    add(&ix.q)?;
+                }
+            }
+        }
+    }
+    if let Some(e) = &layer.engram {
+        add(&e.value)?;
+        for k in &e.keys {
+            add(k)?;
         }
     }
     match &layer.ffn {
@@ -29650,6 +29667,7 @@ fn graph_layer_payload_bytes(
             experts,
             has_shared,
             detached_shared,
+            latent,
             ..
         } => {
             add(router)?;
@@ -29660,6 +29678,10 @@ fn graph_layer_payload_bytes(
                 add(&shared.gate)?;
                 add(&shared.up)?;
                 add(&shared.down)?;
+            }
+            if let Some(lt) = latent {
+                add(&lt.down)?;
+                add(&lt.up)?;
             }
             // Expert tensors are their own: none of them is an attention,
             // router or shared-gate tensor counted above.
@@ -42649,10 +42671,8 @@ pub fn forward_batch_graph_at(
                 // A batch whose picks outnumber the bank's experts reads the
                 // system-memory bank once: copied whole to the card's staging
                 // bank, the kernels then run on that.
-                // (not Hy4-flash's latent banks: a staged batch of 32 rows and
-                // more left the decode after it emitting "!!!!" on an A40 —
-                // 31 rows, read in place, were right)
-                let stage = if *sys && hy_lat.is_none() && k * (*top_k + usize::from(*has_shared)) >= *n_exp {
+                let staged = || hy_lat.is_none() || std::env::var("CMF_HY4_WGPU_STAGE").as_deref() != Ok("0");
+                let stage = if *sys && staged() && k * (*top_k + usize::from(*has_shared)) >= *n_exp {
                     moe_cache::staging(c, [gate_all.size(), up_all.size(), down_all.size()])
                 } else {
                     None

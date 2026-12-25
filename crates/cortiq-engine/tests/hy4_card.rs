@@ -366,6 +366,34 @@ fn the_card_answers_as_the_host() {
         }
         check(&mut bad, &tag("the first of two"), &ga, rows(0, 100, 200), false);
         check(&mut bad, &tag("the second of two"), &gb, rows(1, 40, 140), false);
+        // room for half of the experts: Vulkan and DX12 keep them in system memory, a part under slots on the card, and a
+        // prompt copies each layer's to the card whole
+        if std::env::var("CMF_GPU").as_deref() == Ok("wgpu") && !cfg!(target_os = "macos") {
+            let before = gpu::experts_in_system_memory();
+            let mut mb = card.g.model.tensors.iter().map(|t| t.nbytes as u64).sum::<u64>() >> 20;
+            let card = loop {
+                // SAFETY: as above
+                unsafe { std::env::set_var("CMF_GRAPH_LIVE_MB", mb.to_string()) };
+                let [card, _] = build(rest, up);
+                Talk { s: &card, st: card.state(), pos: 0 }.read(&ids, 3);
+                if gpu::experts_in_system_memory() > before {
+                    break card;
+                }
+                mb = mb.checked_sub(1).filter(|&m| m > 0).expect("a budget that sends experts to system memory");
+            };
+            println!("hy4 [{up:?}: {} KB of experts in system memory, {mb} MB for the weights]", (gpu::experts_in_system_memory() - before) >> 10);
+            let fresh = || Talk { s: &card, st: card.state(), pos: 0 };
+            for n in [3, 60, 250] {
+                let mut t = fresh();
+                check(&mut bad, &tag(&format!("experts past the card, a prompt of {n}")), &t.read(&ids, n), rows(0, n - 1, n), false);
+                check(&mut bad, &tag("experts past the card, tokens after it"), &t.step(&ids, n + 6), rows(0, n, n + 6), false);
+            }
+            let mut t = fresh();
+            check(&mut bad, &tag("experts past the card, a prompt of 640"), &t.read(&ids, 640), rows(0, 639, 640), true);
+            check(&mut bad, &tag("experts past the card, tokens after it"), &t.step(&ids, 680), rows(0, 640, 680), true);
+            // SAFETY: as above
+            unsafe { std::env::remove_var("CMF_GRAPH_LIVE_MB") };
+        }
         // four at once, a few rows a step: a CUDA card takes them in common passes, each at its own place in its own text,
         // one past the dense range before the others
         if std::env::var("CMF_GPU").as_deref() != Ok("cuda") {

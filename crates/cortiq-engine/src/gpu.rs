@@ -1685,6 +1685,15 @@ mod pause_gate_tests {
     }
 }
 
+/// Bytes of routed experts in system memory the card reads (Vulkan, DX12), since the start; for the tests.
+#[doc(hidden)]
+pub fn experts_in_system_memory() -> u64 {
+    #[cfg(feature = "gpu")]
+    return crate::gpu_wgpu::sys_expert_bytes();
+    #[cfg(not(feature = "gpu"))]
+    0
+}
+
 /// Default-on condition for the wgpu whole-token graph: the wgpu
 /// backend on a DISCRETE adapter. NOT plain `enabled()` (macOS/Metal
 /// must not pay a per-token layer scan for a graph its backend
