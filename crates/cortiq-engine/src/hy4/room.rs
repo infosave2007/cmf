@@ -11,8 +11,6 @@ const SLACK: usize = 3 << 27;
 
 struct Seat {
     id: u64,
-    /// Positions its prompt ends at.
-    to: usize,
     /// Bytes its caches come to between calls.
     base: usize,
     /// Rows of its calls while its prompt is read, 0 after that.
@@ -26,10 +24,10 @@ pub struct Room {
 
 pub static ROOM: Room = Room { seats: Mutex::new(Vec::new()), changed: Condvar::new() };
 
-/// Bytes of the buffers calls of `rows` work in, up to position `to`: four fifths of what the rows take in the sliding layers
-/// (`row` each), and the sparse layers' scores and shares, a tile of 640 MB at most.
-fn work(rows: usize, to: usize, row: usize) -> usize {
-    row * rows / 5 * 4 + (24 * rows * to).min(640 << 20)
+/// Bytes of the buffers calls of `rows` work in: nine sixteenths of what the rows take in the sliding layers (`row` each) and
+/// what does not grow with them (measured with 256, 512, 1,174 and 2,048 rows).
+fn work(rows: usize, row: usize) -> usize {
+    row * rows / 16 * 9 + (448 << 20)
 }
 
 /// The rows of the next call of `me`, `most` or a half, a quarter.. of them, and the bytes that leaves the buffers calls work in;
@@ -37,17 +35,15 @@ fn work(rows: usize, to: usize, row: usize) -> usize {
 /// conversation's caches. The buffers are there once, as large as the largest call.
 fn fit(seats: &[Seat], me: &Seat, most: usize, row: usize, total: usize) -> Option<(usize, usize)> {
     let more = |rows: usize| row * rows.saturating_sub(SMALL);
-    let (mut held, mut wide, mut to) = (me.base + SLACK, SMALL, me.to);
+    let (mut held, mut wide) = (me.base + SLACK, SMALL);
     for s in seats.iter().filter(|s| s.id != me.id) {
         held += s.base + more(s.rows);
-        if s.rows > 0 {
-            (wide, to) = (wide.max(s.rows), to.max(s.to));
-        }
+        wide = wide.max(s.rows);
     }
     let mut rows = most;
     loop {
         let left = total.saturating_sub(held + more(rows));
-        if work(wide.max(rows), to, row) <= left {
+        if work(wide.max(rows), row) <= left {
             return Some((rows, left));
         }
         if rows <= SMALL {
@@ -62,17 +58,17 @@ impl Room {
         self.seats.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Rows of the next call of `id`'s prompt, which ends at position `to` and whose caches come to `base` bytes, on a card with
-    /// `total` bytes for all the conversations. `shrink` gives back what its own longer calls took, `work` hears how large the
+    /// Rows of the next call of `id`'s prompt, whose caches come to `base` bytes, on a card with `total` bytes for all the
+    /// conversations. `shrink` gives back what its own longer calls took, `work` hears how large the
     /// buffers calls work in may be from now on. A conversation that is `new` on the card and finds no room waits while another
     /// prompt can still go on in shorter calls; None: `stopped` meanwhile.
     #[allow(clippy::too_many_arguments)]
-    pub fn rows(&self, id: u64, to: usize, base: usize, new: bool, most: usize, row: usize, total: impl Fn() -> usize, shrink: impl Fn(), work: impl Fn(usize), stopped: impl Fn() -> bool) -> Option<usize> {
+    pub fn rows(&self, id: u64, base: usize, new: bool, most: usize, row: usize, total: impl Fn() -> usize, shrink: impl Fn(), work: impl Fn(usize), stopped: impl Fn() -> bool) -> Option<usize> {
         let mut seats = self.seats();
         if !seats.iter().any(|s| s.id == id) {
-            seats.push(Seat { id, to, base, rows: 0 });
+            seats.push(Seat { id, base, rows: 0 });
         }
-        let me = |rows: usize| Seat { id, to, base, rows };
+        let me = |rows: usize| Seat { id, base, rows };
         loop {
             let found = fit(&seats, &me(0), most, row, total());
             let others = seats.iter().any(|s| s.id != id && s.rows > SMALL);
@@ -125,7 +121,7 @@ mod tests {
     const TALK: usize = 2_666_000_000;
 
     fn seat(id: u64, rows: usize) -> Seat {
-        Seat { id, to: 25_000, base: TALK, rows }
+        Seat { id, base: TALK, rows }
     }
 
     #[test]
@@ -143,17 +139,17 @@ mod tests {
         assert_eq!(rows(&[seat(2, 0), seat(3, 0), seat(4, 0)], packed), Some(512));
         // four short prompts at once leave no room for the buffers of the long one before them
         let four = fit(&[seat(2, 256), seat(3, 256), seat(4, 256)], &seat(1, 0), 256, ROW, packed).unwrap();
-        assert!(four.0 == 256 && four.1 >= work(256, 25_000, ROW) && four.1 < work(2048, 25_000, ROW), "{four:?}");
+        assert!(four.0 == 256 && four.1 >= work(256, ROW) && four.1 < work(2048, ROW), "{four:?}");
     }
 
     #[test]
     fn a_new_conversation_waits_for_a_shorter_call() {
         let room = Room { seats: Mutex::new(Vec::new()), changed: Condvar::new() };
-        let ask = |id: u64, new: bool, shrink: &dyn Fn(), stop: bool| room.rows(id, 25_000, TALK, new, 2048, ROW, || 11_490_000_000, shrink, |_| (), || stop);
+        let ask = |id: u64, new: bool, shrink: &dyn Fn(), stop: bool| room.rows(id, TALK, new, 2048, ROW, || 11_490_000_000, shrink, |_| (), || stop);
         assert_eq!(ask(1, true, &|| (), false), Some(2048));
         let gave = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|sc| {
-            let new = sc.spawn(|| room.rows(2, 25_000, TALK, true, 2048, ROW, || 11_490_000_000, || (), |_| (), || false));
+            let new = sc.spawn(|| room.rows(2, TALK, true, 2048, ROW, || 11_490_000_000, || (), |_| (), || false));
             while room.seats().len() < 2 {
                 std::thread::yield_now();
             }

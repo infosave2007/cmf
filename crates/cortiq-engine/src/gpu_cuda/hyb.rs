@@ -7970,7 +7970,8 @@ fn dsa_ensure(c: &Ctx, st: &mut State, key: (u64, usize), d: &DsaL, lora: usize,
     } else if pos0 > 0 {
         return Err(soft("DSA caches missing for a nonzero position".into()));
     }
-    let old = st.hyb.dsa.remove(&key);
+    // (it stays until the larger ones are there: a card without the room keeps the conversation)
+    let old = st.hyb.dsa.get(&key);
     let cap = need.max(old.as_ref().map_or(0, |o| 2 * o.cap)).max(4096).next_multiple_of(d.kp * 64);
     let np = cap / d.kp;
     // Hy4-flash: [latent | rotated shared key] rows and no gate cache
@@ -7980,9 +7981,16 @@ fn dsa_ensure(c: &Ctx, st: &mut State, key: (u64, usize), d: &DsaL, lora: usize,
     };
     let sizes = [cap * lora, cap * d.id, gw, np * d.id, np];
     let bufs: Vec<Buf> = sizes.iter().map(|&k| Buf::new(k * 4)).collect::<Res<Vec<_>>>().map_err(soft)?;
+    let fresh = match &d.hy {
+        Some(h) if old.is_none_or(|o| o.kept.is_none()) => {
+            let width = d.topk + d.kp;
+            Some(Kept { sel: Buf::new(NMAX * width * 4).map_err(soft)?, nsel: Buf::new(NMAX * 4).map_err(soft)?, width, keep: h.keep, kp: d.kp, pos0: 0, n: 0, chose: false })
+        }
+        _ => None,
+    };
     let bytes = sizes.iter().map(|&k| (k * 4) as u64).sum::<u64>();
     let at = old.as_ref().map_or(0, |o| o.next_pos);
-    if let Some(o) = &old {
+    if let Some(o) = old {
         let rows = [at * lora, at * d.id, if d.hy.is_some() { 0 } else { at * d.id }, (at / d.kp) * d.id];
         let src = [o.lat.ptr, o.ikc.ptr, o.gtc.ptr, o.pooled.ptr];
         for k in 0..4 {
@@ -7991,20 +7999,14 @@ fn dsa_ensure(c: &Ctx, st: &mut State, key: (u64, usize), d: &DsaL, lora: usize,
             }
         }
         c.sync().map_err(soft)?;
-        c.kv_bytes.fetch_sub(o.bytes, Ordering::Relaxed);
     }
+    let old = st.hyb.dsa.remove(&key);
+    c.kv_bytes.fetch_sub(old.as_ref().map_or(0, |o| o.bytes), Ordering::Relaxed);
     c.kv_bytes.fetch_add(bytes, Ordering::Relaxed);
     let mut it = bufs.into_iter();
     let mut next = || it.next().ok_or_else(|| soft("DSA buffers".into()));
     let (lat, ikc, gtc, pooled, sc) = (next()?, next()?, next()?, next()?, next()?);
-    let kept = match (old.and_then(|o| o.kept), &d.hy) {
-        (Some(k), _) => Some(k),
-        (None, Some(h)) => {
-            let width = d.topk + d.kp;
-            Some(Kept { sel: Buf::new(NMAX * width * 4).map_err(soft)?, nsel: Buf::new(NMAX * 4).map_err(soft)?, width, keep: h.keep, kp: d.kp, pos0: 0, n: 0, chose: false })
-        }
-        _ => None,
-    };
+    let kept = old.and_then(|o| o.kept).or(fresh);
     st.hyb.dsa.insert(key, DsaState { lat, ikc, gtc, pooled, sc, cap, next_pos: if pos0 == 0 { 0 } else { at }, bytes, kept });
     Ok(())
 }
@@ -12018,6 +12020,12 @@ unsafe fn big(
                 let mut b0 = 0usize;
                 // a sliding window: the block's keys start where its first row's window does
                 let win = a.window.unwrap_or(0);
+                // the most keys a block of this prompt reads: a window's, an indexed layer's before its index takes over
+                let reach = match a.mla.as_ref().and_then(|m| m.dsa.as_ref()) {
+                    _ if win > 0 => win + b.min(att_rows()),
+                    Some(d) => d.topk.max(pos0 + b),
+                    None => usize::MAX,
+                };
                 while b0 < b {
                     let p0 = pos0 + b0;
                     let col_base = if win > 0 { m_base.max((p0 + 1).saturating_sub(win)) } else { m_base };
@@ -12029,7 +12037,7 @@ unsafe fn big(
                     }
                     let l_rows = p0 + bn - col_base;
                     let cols = bn * hpk;
-                    let whole = (hint.max(pos0 + b) * b.min(att_rows()) * nh * 4).min(400 << 20);
+                    let whole = (hint.max(pos0 + b).min(reach) * b.min(att_rows()) * nh * 4).min(400 << 20);
                     let bs = st.scr(c, "hb_s", (nkv * l_rows * cols * 4).max(whole))?;
                     let bp = st.scr(c, "hb_p", (nkv * l_rows * cols * 2).max(whole / 2))?;
                     let (l_i, p0_i, cb_i, hpk_i) = (l_rows as i32, p0 as i32, col_base as i32, hpk as i32);
@@ -12412,6 +12420,11 @@ pub(super) fn gdn_state_read(c: &Ctx, st: &State, kv_id: u64, layer: usize) -> O
     }
     c.sync().ok()?;
     Some(out)
+}
+
+/// Every sequence's index caches, a layer at a time, in bytes.
+pub(super) fn index_bytes(st: &State) -> Vec<(u64, usize)> {
+    st.hyb.dsa.iter().map(|(k, d)| (k.0, d.bytes as usize)).collect()
 }
 
 /// Drop a sequence's recurrent states.

@@ -815,7 +815,7 @@ impl KvMirror {
     /// A sliding layer's buffer back to its window and the rows an answer adds, once a prompt's long calls are over.
     fn trim(&mut self, c: &Ctx) -> Res<()> {
         let cap = (self.window + 255).max(1);
-        if self.window == 0 || self.cap <= cap + 256 {
+        if self.window == 0 || self.cap <= cap {
             return Ok(());
         }
         let from = self.base.max((self.stored + 1).saturating_sub(self.window));
@@ -4950,6 +4950,25 @@ pub(crate) fn talks_room(kv_id: u64) -> Option<usize> {
         let st = c.st.lock().unwrap();
         card_free() + st.prompt_scratch() + c.kv_bytes.load(Ordering::Relaxed) as usize
     }))
+}
+
+/// Where the card's bytes are, for the log of a call it had no room for.
+pub(crate) fn room_told(kv_id: u64) -> String {
+    let mb = |b: usize| b >> 20;
+    let told = |c: &Ctx| {
+        let st = c.st.lock().unwrap();
+        let mut each: std::collections::BTreeMap<u64, (usize, usize, usize)> = Default::default();
+        for (k, m) in &st.kv {
+            let e = each.entry(k.0).or_default();
+            (e.0, e.1) = (e.0 + m.cap * m.row * 8, e.1.max(m.cap));
+        }
+        for (id, bytes) in hyb::index_bytes(&st) {
+            each.entry(id).or_default().2 += bytes;
+        }
+        let each = each.iter().map(|(id, e)| format!("{id}: {} of {} rows at most + {}", mb(e.0), e.1, mb(e.2))).collect::<Vec<_>>().join(", ");
+        format!("{} MB free, {} MB in caches ({each}), {} MB in prompts' buffers", mb(card_free()), mb(c.kv_bytes.load(Ordering::Relaxed) as usize), mb(st.prompt_scratch()))
+    };
+    cards_of(kv_id).iter().map(|c| on_card(c, || told(c))).collect::<Vec<_>>().join("; ")
 }
 
 /// Those buffers may take `most` bytes of the card from now on: larger ones go.

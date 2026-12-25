@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Several Hy4-flash conversations at once on CUDA could run the card out of memory: a prompt left a conversation's caches up to
   6 GB large, and the one the card refused went on at the processor for minutes. The caches shrink after the prompt, every
   conversation says beforehand what it may come to hold, and a long prompt goes on in shorter calls while another waits for room.
+  A call the card still has no room for is repeated with fewer rows.
 - CUDA read a cold file's experts from the disk again for the second plan of a session, with all of them on the card already:
   the first answer of Hy4.1-flash's `q4tp` waited 4 minutes for it.
 - A conversation the CUDA card refused left the caches it had begun there, and every later one was refused too.

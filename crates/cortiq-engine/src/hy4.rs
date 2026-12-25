@@ -2076,6 +2076,10 @@ fn turned_down(state: &mut State, n_layers: usize) -> bool {
     if !SERVER.load(Relaxed) || !SERVED.load(Relaxed) {
         return false;
     }
+    #[cfg(feature = "cuda")]
+    if crate::gpu::cuda_active() {
+        tracing::info!("{ARCH_NAME}: {}", crate::gpu_cuda::room_told(state.kv_id()));
+    }
     tracing::error!("{ARCH_NAME}: the card has no room for the conversation (`CMF_SERVE_SLOTS` sets how many at once); the request ends");
     state.reset(n_layers);
     state.failed = true;
@@ -2104,7 +2108,7 @@ fn cuda_chunk(g: &Globals, cfg: &Cfg, state: &State, most: usize, left: usize) -
     let total = || crate::gpu_cuda::talks_room(id).unwrap_or(usize::MAX);
     let shrink = || crate::gpu_cuda::kv_trim(id, cfg.candidate);
     let work = |bytes: usize| crate::gpu_cuda::work_room(id, bytes);
-    room::ROOM.rows(id, to, base, new, most.min(left.max(room::SMALL)), 2 * caches.sliding, total, shrink, work, crate::glm_loop_talks::stopped)
+    room::ROOM.rows(id, base, new, most.min(left.max(room::SMALL)), 2 * caches.sliding, total, shrink, work, crate::glm_loop_talks::stopped)
 }
 
 /// While it lives a prompt is being read (`room::Room`).
@@ -2479,6 +2483,8 @@ fn prompt_rows(
     let body = ids.len();
     let mut done = 0usize;
     #[cfg(feature = "cuda")]
+    let mut most = most;
+    #[cfg(feature = "cuda")]
     let (cuda, _reading) = (crate::gpu::cuda_active(), Reading(state.kv_id()));
     let mut all: Vec<u32> = state.tokens.clone();
     all.extend_from_slice(ids);
@@ -2533,6 +2539,19 @@ fn prompt_rows(
                 }
             }
             BatchGraphOutcome::Declined => {
+                // nothing has run yet: a card that had less room than the others said goes on in shorter calls
+                #[cfg(feature = "cuda")]
+                if cuda && k > room::SMALL && (state.graph == Some(true) || SERVED.load(std::sync::atomic::Ordering::Relaxed)) {
+                    let id = state.kv_id();
+                    tracing::info!("{ARCH_NAME}: no room for a call of {k} rows at {}, on in shorter ones: {}", start + done, crate::gpu_cuda::room_told(id));
+                    state.no_caches();
+                    crate::gpu_cuda::work_room(id, 0);
+                    if state.graph == Some(true) {
+                        crate::gpu_cuda::kv_trim(id, cfg.candidate);
+                    }
+                    most = (k / 2).max(room::SMALL);
+                    continue;
+                }
                 state.no_caches();
                 turned_down(state, layers.len());
                 return done;
