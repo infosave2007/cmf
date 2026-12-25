@@ -546,9 +546,15 @@ impl Shelf {
         }
     }
 
-    /// Pins the shelf for the cards, piece after piece, in the background, as `nemochonk_host::pin_experts`.
+    /// Pins the shelf for the cards, piece after piece, in the background, as `nemochonk_host::pin_experts`; `may`: whether up to
+    /// that many bytes of so many.
     #[cfg_attr(not(all(target_os = "linux", feature = "cuda")), allow(dead_code))]
-    pub(crate) fn pin(self: &Arc<Self>, pin: impl Fn(*mut u8, usize) -> bool + Send + 'static, unpin: fn(*mut u8)) {
+    pub(crate) fn pin(
+        self: &Arc<Self>,
+        pin: impl Fn(*mut u8, usize) -> bool + Send + 'static,
+        unpin: fn(*mut u8),
+        may: impl Fn(usize, usize) -> bool + Send + 'static,
+    ) {
         let _ = self.unpin.set(unpin);
         let s = self.clone();
         let run = move || {
@@ -562,7 +568,7 @@ impl Shelf {
                 while !s.stop.load(Ordering::Relaxed) && s.left[p0..p1].iter().any(|l| l.load(Ordering::Acquire) > 0) {
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
-                if s.stop.load(Ordering::Relaxed) {
+                if s.stop.load(Ordering::Relaxed) || !may(at + len, s.bytes) {
                     break;
                 }
                 let mut ok = false;
@@ -718,6 +724,8 @@ pub(crate) fn whose(loan: &Loan) -> usize {
 pub(crate) enum Keep {
     /// `fit`: those the cards and the memory hold.
     Fit,
+    /// `card`: as many as have a place on the cards, the warmest, so that the processor and the bus have little to do.
+    Card,
     /// `N`: these and the next warmest, N in all.
     Most(usize),
 }
@@ -732,7 +740,8 @@ impl Keep {
         match std::env::var("CMF_GLM_KEEP").as_deref().map(str::trim) {
             Err(_) | Ok("" | "all") => Ok(None),
             Ok("fit") => Ok(Some(Self::Fit)),
-            Ok(n) => n.parse().map(|n| Some(Self::Most(n))).map_err(|_| format!("CMF_GLM_KEEP={n}: fit, all or a number of experts")),
+            Ok("card") => Ok(Some(Self::Card)),
+            Ok(n) => n.parse().map(|n| Some(Self::Most(n))).map_err(|_| format!("CMF_GLM_KEEP={n}: card, fit, all or a number of experts")),
         }
     }
 }
@@ -777,6 +786,16 @@ mod tests {
         assert!((129_000_000_000..130_000_000_000).contains(&most), "{most}");
         assert_eq!(crate::nemochonk_host::most_pinned(1 << 40, 900 << 30), 874 << 30);
         assert_eq!(crate::nemochonk_host::most_pinned(64 << 30, 4 << 30), 0);
+    }
+
+    /// A store a little too large to be pinned whole keeps most of it pinned; a machine short of memory pins no more of it.
+    #[test]
+    fn a_large_store_is_pinned_as_far_as_it_goes() {
+        let may = |ends: u64, all: u64, avail: u64| crate::nemochonk_host::may_pin(ends << 30, all << 30, 176 << 30, || avail << 30);
+        assert!(may(130, 130, 0) && may(132, 132, 0));
+        assert!(may(1, 135, 35) && may(132, 135, 35) && !may(133, 135, 35));
+        assert!(!may(1, 135, 20));
+        assert!(!crate::nemochonk_host::may_pin(1, 1, 0, || u64::MAX));
     }
 
     /// A file of `n` experts, matrix `j` of expert `e` full of its own number, and where they are.

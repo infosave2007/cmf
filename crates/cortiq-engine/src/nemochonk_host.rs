@@ -622,6 +622,16 @@ pub(crate) fn most_pinned(total: u64, avail: u64) -> u64 {
     avail.saturating_sub((total / 7).min(26 << 30))
 }
 
+/// Whether a memory of `all` bytes may be pinned up to `ends`: whole when it leaves a quarter of the machine to everything else,
+/// otherwise as far as that goes, while a seventh of the machine is `avail`able, 26 GB at most. An expert out of memory that is
+/// not pinned takes twice as long to the card and holds up the thread that sends it: a store 2 % too large for the whole of it
+/// to be pinned must not lose the rest.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn may_pin(ends: u64, all: u64, total: u64, avail: impl Fn() -> u64) -> bool {
+    let most = total / 4 * 3;
+    all <= most || ends <= most && avail() >= (total / 7).min(26 << 30)
+}
+
 /// Memory a model may take: what is available, less a fifth of the machine, 16 GB at least.
 #[cfg(target_os = "linux")]
 fn memory_room() -> u64 {
@@ -736,24 +746,23 @@ pub(crate) fn hold_tensors(model: &Arc<CmfModel>, missed: &[usize], spare: &[usi
 
 /// Pins the memory of [`hold_experts`] for the cards, piece after piece as they are read, in the background: `pin` takes an
 /// address and a length and says whether it did, `unpin` an address. Pinned pages stay in memory for good, so a quarter of
-/// the machine is left to everything else. `CMF_NC_DMA=0` turns it off.
+/// the machine is left to everything else: of a larger memory the first pieces are pinned, the most used experts
+/// ([`may_pin`]). `CMF_NC_DMA=0` turns it off.
 #[cfg_attr(not(all(target_os = "linux", feature = "cuda")), allow(dead_code, unused_variables))]
 pub(crate) fn pin_experts(uid: u64, pin: impl Fn(*mut u8, usize) -> bool + Send + 'static, unpin: fn(*mut u8)) {
     #[cfg(target_os = "linux")]
     {
+        if std::env::var("CMF_NC_DMA").as_deref() == Ok("0") {
+            return;
+        }
         let total = crate::fcd::physical_total_bytes().unwrap_or(0);
-        let off = |bytes: usize| std::env::var("CMF_NC_DMA").as_deref() == Ok("0") || bytes as u64 > total / 4 * 3;
+        let may = move |ends: usize, all: usize| may_pin(ends as u64, all as u64, total, || crate::fcd::available_ram_bytes().unwrap_or(0));
         if let Some(k) = expert_shelf::of(uid) {
-            if !off(k.shelf.bytes()) {
-                k.shelf.pin(pin, unpin);
-            }
+            k.shelf.pin(pin, unpin, may);
             return;
         }
         let store = STORE.read().unwrap().as_ref().filter(|(u, _)| *u == uid).map(|(_, s)| s.clone());
         let Some(store) = store else { return };
-        if off(store.len) {
-            return;
-        }
         let _ = store.unpin.set(unpin);
         let run = move || {
             let (mut done, mut bytes) = (0usize, 0usize);
@@ -767,7 +776,7 @@ pub(crate) fn pin_experts(uid: u64, pin: impl Fn(*mut u8, usize) -> bool + Send 
                     return;
                 }
                 // SAFETY: inside the mapping, whole pages.
-                if !pin(unsafe { store.base.add(p.at) }, p.len) {
+                if !may(p.at + p.len, store.len) || !pin(unsafe { store.base.add(p.at) }, p.len) {
                     break;
                 }
                 p.pinned.store(true, Ordering::Release);

@@ -1308,8 +1308,13 @@ const PROMPT_USE: [f32; 2] = [0.3, 0.1];
 /// `CMF_GLM_KEEP_COST` hundredths of a score (from 100 on out of reach), so that one a router wants by that much more than the next
 /// still comes from the disk. On six texts of 256 tokens of code, CAD and Russian with 60 % of the experts of `glm54-q4tp.cmf` the
 /// perplexity was 10.02 without any of the others, 8.23 at 30, 7.95 at 15, 7.86 at 5 and 7.56 with all; read were 0, 5, 13, 37
-/// experts a row.
+/// experts a row. With [`Keep::Card`] the others are in memory and cost less: 10 there. `glm54-code-q2tp.cmf` on a 96 GB card then
+/// answers questions about code at 38 tok/s for 28, and the perplexity of 8 texts of 512 tokens of code is 4.59 for 4.57.
 fn keep_to(devs: &mut [Dev], g: &Globals, layers: &[Layer], cfg: &Cfg, keep: Keep) -> Res<()> {
+    let (keep, cost) = match keep {
+        Keep::Card => (Keep::Most(devs.iter().map(|d| d.places.slots().min(d.places.count())).sum()), 0.1),
+        k => (k, 0.3),
+    };
     let heat: Vec<f32> = devs.iter().flat_map(|d| (0..d.places.ids.len()).map(|e| d.places.heat_of(e))).collect();
     let mut home: Vec<bool> = devs.iter().flat_map(|d| d.places.permanent_placed()).collect();
     if let Some(kept) = crate::expert_shelf::of(g.model.uid()) {
@@ -1325,7 +1330,7 @@ fn keep_to(devs: &mut [Dev], g: &Globals, layers: &[Layer], cfg: &Cfg, keep: Kee
     {
         kept.shelf.protect(&stays);
     }
-    let cost = env("CMF_GLM_KEEP_COST").map_or(0.3, |c| if c < 100 { c as f32 / 100.0 } else { 1e9 });
+    let cost = env("CMF_GLM_KEEP_COST").map_or(cost, |c| if c < 100 { c as f32 / 100.0 } else { 1e9 });
     let mut first = 0;
     for d in devs.iter() {
         let _on = CardGuard::enter(d.c);
