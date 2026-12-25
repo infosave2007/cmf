@@ -186,8 +186,8 @@ impl Loan {
 
 impl Shelf {
     /// Room for experts whose matrices (offset, bytes) are `mats`, `budget` bytes of it; `heat`: how warm each is, `on_card`: who
-    /// needs no place for now. The warmest of the others start on their way. None: not a machine for it.
-    pub(crate) fn new(path: &std::path::Path, mats: &[[(usize, usize); 3]], heat: Vec<f32>, on_card: Vec<bool>, budget: u64) -> Option<Arc<Self>> {
+    /// needs no place for now. The warmest of the others start on their way, but for `spare` places. None: not a machine for it.
+    pub(crate) fn new(path: &std::path::Path, mats: &[[(usize, usize); 3]], heat: Vec<f32>, on_card: Vec<bool>, budget: u64, spare: usize) -> Option<Arc<Self>> {
         let laid: Vec<([Part; 3], usize)> = mats.iter().map(|&m| lay_out(m)).collect();
         let size = laid.iter().map(|l| l.1).max().filter(|&s| s > 0)?;
         let n = ((budget / size as u64) as usize).min(mats.len());
@@ -219,7 +219,7 @@ impl Shelf {
             block: (env("CMF_SHELF_BLOCK_KB", 1024) << 10).next_multiple_of(PAGE),
             files: (direct(path), plain),
         });
-        shelf.first_fill();
+        shelf.first_fill(spare);
         for _ in 0..env("CMF_SHELF_THREADS", 16).clamp(1, 64) {
             let s = shelf.clone();
             std::thread::Builder::new().name("shelf-read".into()).spawn(move || s.serve()).ok()?;
@@ -228,11 +228,11 @@ impl Shelf {
     }
 
     /// The warmest without a place on a card, in the file's order.
-    fn first_fill(&self) {
+    fn first_fill(&self, spare: usize) {
         let mut b = self.book();
         let mut first: Vec<usize> = (0..self.experts.len()).filter(|&e| !b.on_card[e] && self.experts[e][0].len > 0).collect();
         first.sort_by(|&x, &y| b.heat[y].total_cmp(&b.heat[x]).then(x.cmp(&y)));
-        first.truncate(b.owner.len());
+        first.truncate(b.owner.len().saturating_sub(spare));
         first.sort_by_key(|&e| self.experts[e][0].abs);
         let mut q = self.queue.lock().unwrap();
         for (p, &e) in first.iter().enumerate() {
@@ -245,6 +245,12 @@ impl Shelf {
 
     fn book(&self) -> MutexGuard<'_, Book> {
         self.book.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// By expert: whether it has a place here, or will have once it is read.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn holds(&self) -> Vec<bool> {
+        self.book().at.iter().map(|&p| p != NONE).collect()
     }
 
     pub(crate) fn places(&self) -> usize {
@@ -641,8 +647,9 @@ pub(crate) fn release(uid: u64) {
     }
 }
 
-/// A shelf of `budget` bytes for the experts of `model`: their matrices' numbers, how warm they are, whether a card has them.
-pub(crate) fn set_up(model: &cortiq_core::CmfModel, experts: &[[usize; 3]], heat: Vec<f32>, on_card: Vec<bool>, budget: u64) -> Option<Arc<Kept>> {
+/// A shelf of `budget` bytes for the experts of `model`: their matrices' numbers, how warm they are, whether a card has them;
+/// `spare` places stay free at first.
+pub(crate) fn set_up(model: &cortiq_core::CmfModel, experts: &[[usize; 3]], heat: Vec<f32>, on_card: Vec<bool>, budget: u64, spare: usize) -> Option<Arc<Kept>> {
     let mut of = vec![NONE; model.tensors.len()];
     let mut mats = Vec::with_capacity(experts.len());
     for (e, ids) in experts.iter().enumerate() {
@@ -655,7 +662,7 @@ pub(crate) fn set_up(model: &cortiq_core::CmfModel, experts: &[[usize; 3]], heat
         }
         mats.push(m);
     }
-    let shelf = Shelf::new(&model.path, &mats, heat, on_card, budget)?;
+    let shelf = Shelf::new(&model.path, &mats, heat, on_card, budget, spare)?;
     let kept = Arc::new(Kept { uid: model.uid(), shelf, of });
     *SHELF.write().unwrap() = Some(kept.clone());
     Some(kept)
@@ -674,15 +681,70 @@ pub(crate) fn whose(loan: &Loan) -> usize {
     loan.expert as usize
 }
 
+/// `CMF_GLM_KEEP`: the experts the routers choose among. A file larger than cards and memory waits for the disk at every token;
+/// without the coldest of its experts, by the profile, it does not.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Keep {
+    /// `fit`: those the cards and the memory hold.
+    Fit,
+    /// `N`: these and the next warmest, N in all.
+    Most(usize),
+}
+
+/// Places the shelf keeps free for experts that change places with the cards', so that nobody goes to the disk for it.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) const FREE: usize = 64;
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl Keep {
+    pub(crate) fn asked() -> Result<Option<Self>, String> {
+        match std::env::var("CMF_GLM_KEEP").as_deref().map(str::trim) {
+            Err(_) | Ok("" | "all") => Ok(None),
+            Ok("fit") => Ok(Some(Self::Fit)),
+            Ok(n) => n.parse().map(|n| Some(Self::Most(n))).map_err(|_| format!("CMF_GLM_KEEP={n}: fit, all or a number of experts")),
+        }
+    }
+}
+
+/// Who stays of experts with these `heat`s, `each` a layer, of whom `home` have a place on a card or in the memory. An error when
+/// a layer keeps fewer than twice the `k` its router chooses.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn stay(keep: Keep, heat: &[f32], home: &[bool], each: usize, k: usize) -> Result<Vec<bool>, String> {
+    let mut stays = home.to_vec();
+    if let Keep::Most(n) = keep {
+        let mut by: Vec<usize> = (0..heat.len()).collect();
+        by.sort_by(|&a, &b| home[b].cmp(&home[a]).then(heat[b].total_cmp(&heat[a])).then(a.cmp(&b)));
+        stays = vec![false; heat.len()];
+        by.iter().take(n).for_each(|&e| stays[e] = true);
+    }
+    match stays.chunks(each).position(|l| l.iter().filter(|&&s| s).count() < 2 * k) {
+        Some(l) => Err(format!("CMF_GLM_KEEP leaves layer {l} of those with experts fewer than {}", 2 * k)),
+        None => Ok(stays),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A size given by hand leaves the machine what it needs: the server that stood still with 136 GB runs with 131.
+    #[test]
+    fn the_routers_keep_the_warmest() {
+        // two layers of eight; the first three of each at home
+        let heat: Vec<f32> = (0..16).map(|e| if e < 8 { 80.0 - e as f32 } else { 20.0 - e as f32 }).collect();
+        let home: Vec<bool> = (0..16).map(|e| e % 8 < 3).collect();
+        assert_eq!(stay(Keep::Fit, &heat, &home, 8, 1).unwrap(), home);
+        let more = stay(Keep::Most(8), &heat, &home, 8, 1).unwrap();
+        assert_eq!(more.iter().filter(|&&s| s).count(), 8);
+        assert!(more[3] && more[4] && !more[11], "the next ones by warmth");
+        assert!(stay(Keep::Fit, &heat, &home, 8, 2).is_err(), "a layer needs four");
+    }
+
+    /// A size given by hand leaves the machine what it needs: the server that stood still with 136 GB gets 129.
     #[test]
     fn a_shelf_leaves_the_machine_its_memory() {
-        let most = crate::nemochonk_host::most_pinned(188_774 << 20, 153_190 << 20);
-        assert!((131_000_000_000..133_000_000_000).contains(&most), "{most}");
+        let most = crate::nemochonk_host::most_pinned(188_774 << 20, 149_811 << 20);
+        assert!((129_000_000_000..130_000_000_000).contains(&most), "{most}");
         assert_eq!(crate::nemochonk_host::most_pinned(1 << 40, 900 << 30), 874 << 30);
         assert_eq!(crate::nemochonk_host::most_pinned(64 << 30, 4 << 30), 0);
     }
@@ -724,7 +786,7 @@ mod tests {
         let heat = vec![8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0];
         // the first two have a place on a card, three places here: 2, 3 and 4 begin
         let size = lay_out(mats[0]).1.max(mats.iter().map(|&m| lay_out(m).1).max().unwrap());
-        let s = Shelf::new(&path, &mats, heat, (0..8).map(|e| e < 2).collect(), 3 * size as u64).unwrap();
+        let s = Shelf::new(&path, &mats, heat, (0..8).map(|e| e < 2).collect(), 3 * size as u64, 0).unwrap();
         for e in 2..5 {
             right(&get(&s, e));
         }
@@ -757,7 +819,7 @@ mod tests {
         let (path, mats) = file("back", 6);
         let size = mats.iter().map(|&m| lay_out(m).1).max().unwrap();
         // 0 and 1 are on a card, 2, 3 and 4 here
-        let s = Shelf::new(&path, &mats, vec![6.0, 5.0, 4.0, 3.0, 2.0, 1.0], (0..6).map(|e| e < 2).collect(), 3 * size as u64).unwrap();
+        let s = Shelf::new(&path, &mats, vec![6.0, 5.0, 4.0, 3.0, 2.0, 1.0], (0..6).map(|e| e < 2).collect(), 3 * size as u64, 0).unwrap();
         while s.filling() || (2..5).any(|e| s.lend(e).is_none()) {
             std::thread::yield_now();
         }
@@ -804,7 +866,7 @@ mod tests {
     fn many_at_once_read_what_is_theirs() {
         let (path, mats) = file("many", 40);
         let size = mats.iter().map(|&m| lay_out(m).1).max().unwrap();
-        let s = Shelf::new(&path, &mats, vec![1.0; 40], vec![false; 40], 20 * size as u64).unwrap();
+        let s = Shelf::new(&path, &mats, vec![1.0; 40], vec![false; 40], 20 * size as u64, 0).unwrap();
         std::thread::scope(|t| {
             for k in 0..4usize {
                 let s = &s;
@@ -844,7 +906,7 @@ mod tests {
         let (path, mut mats) = file("short", 3);
         mats[2][2].1 += 100_000;
         let size = mats.iter().map(|&m| lay_out(m).1).max().unwrap();
-        let s = Shelf::new(&path, &mats, vec![1.0; 3], vec![false, false, true], 2 * size as u64).unwrap();
+        let s = Shelf::new(&path, &mats, vec![1.0; 3], vec![false, false, true], 2 * size as u64, 0).unwrap();
         right(&get(&s, 0));
         let l = s.fetch(2, true).unwrap();
         assert!(loop {

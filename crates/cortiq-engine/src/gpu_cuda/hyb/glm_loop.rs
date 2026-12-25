@@ -18,7 +18,8 @@
 use super::super::{CardGuard, Ctx};
 use super::*;
 use crate::glm_loop::{Attn, Cfg, Ffn, Globals, Glu, Layer, Media, Moe, No};
-use crate::glm_loop_talks::{Card, HELD, Model, Move, SPARE, STEPS, Said, Seats, Stack, Step as Asked, holds as held, pass};
+use crate::expert_shelf::{FREE, Keep, stay};
+use crate::glm_loop_talks::{Card, HELD, LEFT, Model, Move, SPARE, STEPS, Said, Seats, Stack, Step as Asked, all_left, holds as held, pass};
 use crate::nemochonk_host::ExpertBytes;
 use crate::qtensor::QTensor;
 
@@ -1091,6 +1092,50 @@ const WARM: f32 = 1.0 / 6.0;
 /// What a prompt's row counts there, against a token of the answer; and where the memory holds them all.
 const PROMPT_USE: [f32; 2] = [0.3, 0.1];
 
+/// The routers of all cards choose among the experts [`Keep`] says from now on: the others' bias is lower by
+/// `CMF_GLM_KEEP_COST` hundredths of a score (from 100 on out of reach), so that one a router wants by that much more than the next
+/// still comes from the disk. On six texts of 256 tokens of code, CAD and Russian with 60 % of the experts of `glm54-q4tp.cmf` the
+/// perplexity was 10.02 without any of the others, 8.23 at 30, 7.95 at 15, 7.86 at 5 and 7.56 with all; read were 0, 5, 13, 37
+/// experts a row.
+fn keep_to(devs: &mut [Dev], g: &Globals, layers: &[Layer], cfg: &Cfg, keep: Keep) -> Res<()> {
+    let heat: Vec<f32> = devs.iter().flat_map(|d| (0..d.places.ids.len()).map(|e| d.places.heat_of(e))).collect();
+    let mut home: Vec<bool> = devs.iter().flat_map(|d| d.places.placed()).collect();
+    if let Some(kept) = crate::expert_shelf::of(g.model.uid()) {
+        home.iter_mut().zip(kept.shelf.holds()).for_each(|(h, s)| *h |= s);
+    } else if keep == Keep::Fit {
+        // the memory holds them all
+        return Ok(());
+    }
+    let each = devs.first().map_or(1, |d| d.places.each);
+    let stays = stay(keep, &heat, &home, each, cfg.top_k)?;
+    let cost = env("CMF_GLM_KEEP_COST").map_or(0.3, |c| if c < 100 { c as f32 / 100.0 } else { 1e9 });
+    let mut first = 0;
+    for d in devs.iter() {
+        let _on = CardGuard::enter(d.c);
+        let of = d.layers.iter().zip(layers).filter_map(|(l, host)| Some((l.as_ref()?, host))).chain(d.mtp.iter().map(|m| &m.layer).zip(g.mtp.iter().map(|m| &m.layer)));
+        for (l, host) in of {
+            let (FfnD::Moe(m), Ffn::Moe(h)) = (&l.ffn, &host.ffn) else { continue };
+            let at = first + m.at * each;
+            let bias: Vec<u8> = h.bias.iter().enumerate().flat_map(|(e, &b)| if stays[at + e] { b } else { b - cost }.to_le_bytes()).collect();
+            // SAFETY: as long as the buffer, and there until the card has them.
+            unsafe { put_async(m.bias.ptr, &bias, d.c.stream)? };
+            d.c.sync()?;
+        }
+        first += d.places.ids.len();
+    }
+    let a_layer = || stays.chunks(each).map(|l| l.iter().filter(|&&s| s).count());
+    let (warm, all) = heat.iter().zip(&stays).fold((0.0f64, 0.0f64), |n, (&h, &s)| (n.0 + if s { f64::from(h) } else { 0.0 }, n.1 + f64::from(h)));
+    tracing::info!(
+        "glm_loop on CUDA: the routers choose among {} of {} experts, {} to {} a layer, who had {:.1} % of the profile's picks (CMF_GLM_KEEP)",
+        stays.iter().filter(|&&s| s).count(),
+        stays.len(),
+        a_layer().min().unwrap_or(0),
+        a_layer().max().unwrap_or(0),
+        100.0 * warm / all.max(1e-30)
+    );
+    Ok(())
+}
+
 /// The memory cannot hold all the experts the cards do not: a shelf of `budget` bytes for the warmest of these `need` bytes, and
 /// the disk behind it.
 fn on_shelf(model: &Arc<CmfModel>, devs: &mut [Dev], budget: u64, need: u64) -> Res<()> {
@@ -1098,7 +1143,8 @@ fn on_shelf(model: &Arc<CmfModel>, devs: &mut [Dev], budget: u64, need: u64) -> 
     devs.iter_mut().for_each(|d| d.places.cool(env("CMF_GLM_WARM").map_or(WARM, |p| p as f32 / 100.0)));
     let heat = devs.iter().flat_map(|d| (0..d.places.ids.len()).map(|k| d.places.heat_of(k))).collect();
     let on_card = devs.iter().flat_map(|d| d.places.placed()).collect();
-    let Some(kept) = crate::expert_shelf::set_up(model, &ids, heat, on_card, budget) else {
+    let spare = if matches!(Keep::asked()?, Some(Keep::Fit)) { FREE } else { 0 };
+    let Some(kept) = crate::expert_shelf::set_up(model, &ids, heat, on_card, budget, spare) else {
         tracing::warn!("glm_loop on CUDA: no room for a shelf of experts, the page cache serves");
         return Ok(());
     };
@@ -1152,6 +1198,9 @@ fn build_all(g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Cards> {
         match crate::nemochonk_host::shelf_budget(need) {
             Some(budget) => on_shelf(&g.model, &mut devs, budget, need)?,
             None => crate::nemochonk_host::hold_tensors(&g.model, &flat(&away), &flat(&spare), true),
+        }
+        if let Some(keep) = Keep::asked()? {
+            keep_to(&mut devs, g, layers, cfg, keep)?;
         }
         super::nemochonk::pin_held(&g.model);
         for d in &mut devs {
@@ -2336,12 +2385,15 @@ fn lap(t: &mut std::time::Instant, into: &mut f32) {
 
 /// The rows of prompts, already in the first card's `h`, through the whole stack: their normed hidden rows are left in the last
 /// one's `x`. `b`, `at`: by card.
-unsafe fn large(k: &mut Cards, b: &mut [Big], m: &Model, at: &[Pass], parts: &[Part], on: &mut On) -> Res<()> {
+unsafe fn large(k: &mut Cards, b: &mut [Big], m: &Model, batch: &[(u64, Asked)], at: &[Pass], parts: &[Part], on: &mut On) -> Res<()> {
     let (cfg, none) = (m.cfg, [0u64; 2]);
     let (mut kept, mut spent) = (0usize, Spent::default());
     k.devs.iter().for_each(|d| d.places.due(None, true));
     unsafe {
         for (vi, &(li, cy)) in cfg.visits.iter().enumerate() {
+            if all_left(batch) {
+                return Err(LEFT.into());
+            }
             let (i, was) = (k.of[vi], vi.checked_sub(1).map(|v| k.of[v]));
             let at = &at[i];
             let (c, n) = (k.devs[i].c, at.n);
@@ -2653,8 +2705,16 @@ fn read(k: &mut Cards, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<Said>> {
         let mut on = On(None);
         let at = lay(k, Some(&big), cfg, &parts, batch, &whose, &mut on)?;
         let (mut r, mut told) = (0, 0);
-        let went = unsafe { large(k, &mut big, m, &at, &parts, &mut on) };
+        let went = unsafe { large(k, &mut big, m, batch, &at, &parts, &mut on) };
         k.devs.iter().for_each(|d| d.places.due(None, false));
+        if went.as_ref().is_err_and(|e| e == LEFT) {
+            // what the layers before have begun runs out, and the cards are as after a whole pass
+            for d in &mut k.devs {
+                on.go(d.c);
+                d.c.sync()?;
+                d.places.turn(d.c, &m.g.model, 0, &mut Vec::new())?;
+            }
+        }
         went?;
         let (d, at) = (k.devs.last().ok_or("no card")?, at.last().ok_or("no card")?);
         unsafe {

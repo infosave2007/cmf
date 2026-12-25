@@ -209,6 +209,16 @@ pub(crate) struct Step {
     pub want: usize,
     pub rows: Vec<f32>,
     pub cs: Vec<f32>,
+    /// Set once nobody waits for it.
+    pub stop: Option<Arc<AtomicBool>>,
+}
+
+/// Why a pass has ended before its last layer: nobody waits for any of its prompts any more.
+pub(crate) const LEFT: &str = "nobody waits for it any more";
+
+/// Whether that is so: a pass that reads experts from the disk takes minutes.
+pub(crate) fn all_left(batch: &[(u64, Step)]) -> bool {
+    batch.iter().all(|(_, s)| s.stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)))
 }
 
 /// The logits of the rows that have them.
@@ -247,6 +257,11 @@ pub(crate) fn until<T>(stop: &Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
     let out = f();
     STOP.set(None);
     out
+}
+
+/// The flag of [`until`], for whoever runs this thread's step.
+fn stop() -> Option<Arc<AtomicBool>> {
+    STOP.with_borrow(|s| s.clone())
 }
 
 pub(crate) fn stopped() -> bool {
@@ -600,6 +615,11 @@ fn go<S: Stack>(d: &mut S, m: &Model, q: &Queue, batch: Vec<(u64, Step)>) {
     let (t0, before) = (Instant::now(), d.uses());
     let said = if q.prompts { d.read(m, &batch) } else { d.steps(m, &batch) };
     let said = said.unwrap_or_else(|e| {
+        if e == LEFT {
+            batch.iter().for_each(|b| d.seats().leave(b.1.seq));
+            *HELD.lock().unwrap() = d.seats().held();
+            return batch.iter().map(|_| Err(No::Left)).collect();
+        }
         failed(d, &e, batch.iter().map(|b| b.1.seq));
         batch.iter().map(|_| Err(No::Failed)).collect()
     });
@@ -723,7 +743,7 @@ impl<S: Stack> Card<S> {
         let cfg = m.cfg;
         let step = |ids: &[u32], pos0: usize, end: usize, want: usize| {
             let n = ids.len();
-            let mut s = Step { seq, pos0, n, first: ids[0], end, want, rows: vec![0.0; n * cfg.dim], cs: vec![0.0; n * cfg.rope] };
+            let mut s = Step { seq, pos0, n, first: ids[0], end, want, rows: vec![0.0; n * cfg.dim], cs: vec![0.0; n * cfg.rope], stop: stop() };
             crate::glm_loop::enter(m.g, cfg, ids, pos0, m.pics, &mut s.rows, &mut s.cs);
             s
         };
@@ -963,9 +983,22 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_goes_on_while_somebody_waits_for_it() {
+        let [a, b] = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
+        let step = |seq, stop: Option<&Arc<AtomicBool>>| (seq, Step { seq, pos0: 0, n: 9, first: 0, end: 9, want: 1, rows: Vec::new(), cs: Vec::new(), stop: stop.cloned() });
+        let two = [step(1, Some(&a)), step(2, Some(&b))];
+        a.store(true, Ordering::Relaxed);
+        assert!(!all_left(&two), "the second one still waits");
+        b.store(true, Ordering::Relaxed);
+        assert!(all_left(&two));
+        assert!(!all_left(&[step(1, Some(&a)), step(3, None)]), "a call nobody can end");
+        assert!(until(&a, || stop().is_some_and(|s| Arc::ptr_eq(&s, &a))) && stop().is_none());
+    }
+
+    #[test]
     fn short_prompts_go_first_and_together() {
         let q: Queue = Queue::new(true, || 4);
-        let ask = |seq: u64, n: usize| q.put(Step { seq, pos0: 0, n, first: 0, end: n, want: 1, rows: Vec::new(), cs: Vec::new() }, 2048);
+        let ask = |seq: u64, n: usize| q.put(Step { seq, pos0: 0, n, first: 0, end: n, want: 1, rows: Vec::new(), cs: Vec::new(), stop: None }, 2048);
         let long = ask(1, 2048);
         let short = [ask(2, 60), ask(3, 900), ask(4, 30)];
         let who = |b: &[(u64, Step)]| b.iter().map(|b| b.0).collect::<Vec<_>>();
@@ -983,7 +1016,7 @@ mod tests {
     /// One conversation waits while the card runs the other's step: at the end of that pass it waits a little for the other one.
     #[test]
     fn a_step_waits_for_those_of_the_last_pass() {
-        let step = |seq| Step { seq, pos0: 0, n: 1, first: 0, end: 1, want: 1, rows: Vec::new(), cs: Vec::new() };
+        let step = |seq| Step { seq, pos0: 0, n: 1, first: 0, end: 1, want: 1, rows: Vec::new(), cs: Vec::new(), stop: None };
         let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms)).unwrap();
         let q = |ended: u64| Inner::<Step, Vec<f32>> {
             waiting: vec![(1, ago(90), step(1))],
@@ -1008,7 +1041,7 @@ mod tests {
         static CARD: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         let one = |seq: u64| {
             for p in 0..20usize {
-                let t = Q.put(Step { seq, pos0: p, n: 1, first: 0, end: p + 1, want: 1, rows: Vec::new(), cs: Vec::new() }, 8);
+                let t = Q.put(Step { seq, pos0: p, n: 1, first: 0, end: p + 1, want: 1, rows: Vec::new(), cs: Vec::new(), stop: None }, 8);
                 loop {
                     if let Turn::Done(s) = Q.turn(t) {
                         assert_eq!(s, Ok(Vec::new()));
@@ -1042,7 +1075,7 @@ mod tests {
         static CARD: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         let one = |seq: u64| {
             for p in 0..60usize {
-                let t = Q.put(Step { seq, pos0: p, n: 1 + (seq as usize + p) % 2, first: 0, end: p + 2, want: 1, rows: vec![seq as f32], cs: Vec::new() }, 8);
+                let t = Q.put(Step { seq, pos0: p, n: 1 + (seq as usize + p) % 2, first: 0, end: p + 2, want: 1, rows: vec![seq as f32], cs: Vec::new(), stop: None }, 8);
                 let said = loop {
                     match Q.turn(t) {
                         Turn::Done(s) => break s,

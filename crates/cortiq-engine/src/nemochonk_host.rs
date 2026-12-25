@@ -615,8 +615,8 @@ fn store_budget(need: u64, beside: u64, file: u64) -> u64 {
 }
 
 /// The most memory a shelf may pin when its size is given by hand: a seventh of the machine, 26 GB at most, stays. The kernel
-/// cannot take pinned pages back, and it counts pages as available that it cannot free either: with 23 of 184 GB left a
-/// server stood still for 85 minutes, with 28 GB it ran for hours.
+/// cannot take pinned pages back, and it counts pages as available that it cannot free either: with 20 of 184 GB left a
+/// server stood still for 85 minutes, with 24 GB it ran for hours.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn most_pinned(total: u64, avail: u64) -> u64 {
     avail.saturating_sub((total / 7).min(26 << 30))

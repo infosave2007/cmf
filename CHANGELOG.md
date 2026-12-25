@@ -15,7 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GLM-5.4 on CUDA over several cards (`CMF_CUDA_SPREAD=all`), and files larger than cards and memory together on Linux: the
   experts that fit nowhere come from the disk, and those on the cards and in memory follow the conversation. `glm54-q4tp.cmf`
   (395 GB) on four Tesla V100 32 GB with 184 GB of memory: 1.7 tok/s over an answer of 256 tokens, 2.0 in its last quarter; one
-  NVMe disk sets the pace. `CMF_GLM_SHELF`, `CMF_NC_HOST_GB`.
+  NVMe disk sets the pace. `CMF_GLM_SHELF`, `CMF_NC_HOST_GB`. Several conversations at once work over several cards too.
+- `CMF_GLM_KEEP=fit`: GLM-5.4 on CUDA uses the experts that fit on the cards and in memory, chosen by a profile of the texts the
+  machine is for, and asks the disk only for one a router wants much more than the next (`CMF_GLM_KEEP_COST`). The file stays as
+  it is. On the same four V100, with 60 % of the experts of `glm54-q4tp.cmf` kept for coding, CAD and Russian: 4.6 tok/s.
 - `GET /props`, as llama-server has it: the context window, the number of slots, the chat template.
 - `timings.queue_ms`: how long a request waited for a slot.
 
@@ -41,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it names a function the request offers.
 - A short GLM-5.4 question that came while a long prompt was read could wait for the end of that prompt's part.
 - A NemoChonk request the cards could not take was moved to the processor in the middle of an answer. It ends with an error now.
+- The prompt of a client that has left ends between two layers on CUDA (GLM-5.4), not after the whole pass, which takes minutes
+  when experts come from the disk.
+- `CMF_NC_HOST_GB` no longer takes so much memory for GLM-5.4's experts that the machine stands still: a seventh of it, 26 GB at
+  most, stays, and the log says so.
 - A client that left while a long prompt was read made the request panic (`index out of bounds` in the shared batch graph) for
   the models with a layer stack of their own: seen on GLM-5.4, the same path was open for NemoChonk, Maxwell, Hy4, Inkling, Qwen4
   and DeepSeek-V4. The request now ends as cancelled. The other requests were not affected.

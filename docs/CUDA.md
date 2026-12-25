@@ -1234,13 +1234,13 @@ of them: the cards, a shelf in memory that the bus reads by itself, and the file
 - While a prompt is read, the experts of the layers it has passed leave the shelf first.
 
 `glm54-q4tp.cmf` (395 GB) on four Tesla V100 SXM2 32 GB (bus x8 a card), Xeon E5-2690 v4, 184 GB RAM, one NVMe disk of 2.9 GB/s, window 32,768,
-CUDA: 5,235 experts on the cards, 6,665 in memory, 7,500 on the disk alone. An answer of 256 tokens comes at 1.7 tok/s, its last
+CUDA: 5,235 experts on the cards, 6,572 in memory, 7,600 on the disk alone. An answer of 256 tokens comes at 1.7 tok/s, its last
 quarter at 2.0; the first word of a question of 38 tokens after 20 s. A token reads about 1 GB, so the disk sets the pace: every 100 experts
 more in memory save some 4 % of it. A prompt asks for nearly every expert once, whatever its length: 368 tokens are read in 56 s,
 1,246 in 73 s, 2,437 in 80 s.
 
 ```bash
-CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=131 CMF_GLM_GUESTS=16 cortiq serve glm54-q4tp.cmf
+CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF_GLM_GUESTS=16 cortiq serve glm54-q4tp.cmf
 ```
 
 ## Options
@@ -1318,6 +1318,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=131 CMF
 | `CMF_GLM_ROWS=N` | rows of a GLM-5.4 prompt that go through a layer at once: 8192 on CUDA (the most there), 256 on Vulkan (the most there). The experts without a place are brought in anew for every pass, so fewer rows read a prompt slower; 2048 give the experts some 100 places more |
 | `CMF_GLM_GUESTS=N` | CUDA: places for GLM-5.4's experts in passing, 64 by default. Of the experts without a place a pass asks for, some come over the bus into these and are computed on the card, the others are computed by the processor meanwhile; the split follows the measured pace of both |
 | `CMF_GLM_SHELF=0\|1` | CUDA, Linux: GLM-5.4's experts that are on no card lie on a shelf in memory and the others come from the disk (1: also when the memory could hold them all; 0: the page cache serves). By default when the memory cannot hold them. `CMF_NC_HOST_GB` sets its size, less when that would leave the machine under a seventh of its memory (26 GB at most), `CMF_SHELF_THREADS` (16) and `CMF_SHELF_BLOCK_KB` (1024) how the disk is read |
+| `CMF_GLM_KEEP=fit\|N` | CUDA: GLM-5.4's routers choose only among the experts that have a place on the cards or on the shelf (`fit`), or among the N most used ones (`N`), so that hardly anything comes from the disk. The file stays as it is. One of the others is still asked for when a router wants it by `CMF_GLM_KEEP_COST` hundredths of a score more than the next (30 by default; less: closer to the whole model and slower; 100: never). Who stays is decided by `CMF_GLM_PROFILE`: make the profile from texts of the work the machine is for, other subjects lose more. By default all experts take part |
 | `CMF_GLM_SURE=N` | CUDA: while the processor computes a visit's experts, the bus brings those the next visit will most likely ask for: its router runs on this visit's rows, and a guess counts when such guesses were right in N percent of the cases, 60 by default, 70 when experts come from the disk, whose reads begin the same way. Above 100 nothing is brought ahead |
 | `CMF_GLM_RAW=0` | CUDA, compute capability 8 and up: experts in passing are laid out for the card's matrix units first instead of being computed from the bytes of the file |
 | `CMF_GLM_PDL=0` | CUDA, compute capability 9 and up: GLM-5.4's kernels do not start while the one before them ends |
