@@ -212,7 +212,7 @@ pub(crate) fn until<T>(stop: &Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
     out
 }
 
-fn stopped() -> bool {
+pub(crate) fn stopped() -> bool {
     STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)))
 }
 

@@ -9418,6 +9418,14 @@ async fn cmd_serve(
         println!("    {note}");
     }
     slots = clamped_slots;
+    if slots > 1 && devices.is_empty() && model.arch().arch_name == cortiq_engine::hy4::ARCH_NAME {
+        let asked = std::env::var("CMF_SERVE_SLOTS").is_ok_and(|v| v.trim().parse::<usize>().is_ok());
+        let fit = cortiq_engine::hy4::serve_slots(&model, slots, asked);
+        if fit < slots {
+            println!("    note: the card has room for {fit} conversation(s) at a time beside the weights (CMF_SERVE_SLOTS overrides)");
+            slots = fit;
+        }
+    }
     // One device per slot: a model that takes one slot takes one of the cards asked for.
     devices.truncate(slots);
     if slots > 1 && model.arch().arch_name == cortiq_engine::glm_loop::ARCH_NAME {

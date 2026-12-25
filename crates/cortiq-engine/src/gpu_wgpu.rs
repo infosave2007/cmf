@@ -28107,6 +28107,10 @@ fn moe_expert_upload(
     let key = (model.uid() as usize, experts.first()?.0);
     let total = (experts.len() * (2 * gu_len + d_len)) as u64;
     let to_sys = SYS_EXPERTS_NEXT.with(|x| x.replace(false));
+    if crate::gpu::cold_banks(model.uid()) {
+        let at = |i: &usize| model.tensors.get(*i).and_then(|e| Some((model.entry_abs_offset(e)?, e.nbytes as usize)));
+        crate::expert_store::read_cold(model, experts.iter().flat_map(|(g, u, d)| [g, u, d]).filter_map(at).collect());
+    }
     if to_sys || c.resident.load(Ordering::Relaxed) + total > c.vram_budget {
         // Past the card: the layer's bank in GPU-visible system memory,
         // read over the bus (only the picked experts' rows travel).
@@ -31601,7 +31605,7 @@ pub fn forward_token_graph(
                     // V rows v wide, seeded from the host rows it lacks
                     let g = mla_geom(&l.attn).expect("an MLA layer");
                     let cap = hy_indexer(c, &l.attn).map_or(cap, |(ix, _)| cap.min(ix.group_topk * ix.ratio)); // past those: `hy_ix`
-                    let e = kv_mirror_ensure_x(c, &mut kvm, (kv_id, layer_base + li), g.nkv, g.hd, g.dv, cap, None);
+                    let e = kv_mirror_ensure_x(c, &mut kvm, (kv_id, layer_base + li), g.nkv, g.hd, g.dv, cap, g.window);
                     if e.synced > position {
                         graph_refused("KV mirror is ahead of token-graph position");
                         return token_graph_outcome(true, false);
@@ -32949,7 +32953,7 @@ pub fn forward_token_graph(
                 }
                 let (c1, c2) = (stor(bytemuck::cast_slice(&c1v)), stor(bytemuck::cast_slice(&c2v)));
                 flush_pass(&enc);
-                if mhc::encode_engram4(c, &mut enc, hidden, 1, e.eps, &vbuf, &kbuf, &c1, &c2).is_none() {
+                if mhc::encode_engram4(c, &mut enc, hidden, 1, e.eps, &vbuf, &kbuf, &c1, &c2, &[true]).is_none() {
                     graph_decline("Hy4-flash Engram kernel unavailable");
                     return token_graph_outcome(o1_started || state_started, false);
                 }
@@ -39111,7 +39115,7 @@ pub fn forward_batch_graph_at(
                 } => {
                     let g = mla_geom(&l.attn).expect("an MLA layer");
                     let cap = hy_indexer(c, &l.attn).map_or(cap, |(ix, _)| cap.min(ix.group_topk * ix.ratio)); // past those: `hy_ix`
-                    let e = kv_mirror_ensure_x(c, &mut kvm, (kv_id, layer_base + li), g.nkv, g.hd, g.dv, cap, None);
+                    let e = kv_mirror_ensure_x(c, &mut kvm, (kv_id, layer_base + li), g.nkv, g.hd, g.dv, cap, g.window);
                     if e.synced > pos0 {
                         bgraph_refused("KV mirror is ahead of batch position");
                         return batch_outcome(true, false);
@@ -39835,10 +39839,6 @@ pub fn forward_batch_graph_at(
         // into its hidden, norm the branches.
         // Hy4-flash's Engram onto every row's streams before the attention's route
         if let (Some(e), Some((ev, eks))) = (l.engram.as_ref(), hy_eng_bm.get(&li)) {
-            if e.on[..k].iter().any(|&o| !o) {
-                bgraph_refused("Hy4-flash Engram over an image or pad row");
-                return batch_outcome(o1_started || state_started, false);
-            }
             let md = e.mem_dim;
             let mem_b = stor(bytemuck::cast_slice(&e.mem[..k * md]));
             let vbuf = rwc(k * hidden);
@@ -39866,7 +39866,7 @@ pub fn forward_batch_graph_at(
             }
             let (c1, c2) = (stor(bytemuck::cast_slice(&c1v)), stor(bytemuck::cast_slice(&c2v)));
             flush_pass(&enc);
-            if mhc::encode_engram4(c, &mut enc, hidden, k, e.eps, &vbuf, &kbuf, &c1, &c2).is_none() {
+            if mhc::encode_engram4(c, &mut enc, hidden, k, e.eps, &vbuf, &kbuf, &c1, &c2, &e.on[..k]).is_none() {
                 bgraph_refused("Hy4-flash Engram kernel unavailable");
                 return batch_outcome(o1_started || state_started, false);
             }

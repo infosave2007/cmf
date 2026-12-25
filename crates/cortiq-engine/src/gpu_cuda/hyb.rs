@@ -6407,10 +6407,10 @@ fn build(
                 reserve += 3 << 30;
             } else {
                 // a 12 or 16 GB card: the prompt's chunks, the token plan and
-                // the head took ~2.5 GiB past the slots on an RTX PRO 6000
-                // under every limit (12 / 16 GB: 13.1 / 16.6 GB in use with
-                // the plain eighth of the card)
-                reserve = reserve.max(card_reserve().max(11 << 28) + dsa_mirror_bytes(layers));
+                // the head take ~3.5 GiB past the slots on an RTX PRO 6000
+                // under every limit (Hy4.1-flash; 11 << 28 put 12 / 16 / 24 GB
+                // up to 0.7 GB over)
+                reserve = reserve.max(card_reserve().max(15 << 28) + dsa_mirror_bytes(layers));
             }
         }
         // and its block drafter's (`dfly`), once a plan of the target is there

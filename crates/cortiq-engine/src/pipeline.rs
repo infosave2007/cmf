@@ -7369,10 +7369,10 @@ impl Pipeline {
             }
             return self.clover_generate(input_ids, max_tokens, on_token);
         }
-        // NemoChonk and GLM-5.4 on a card: the answer ends where the card's caches do. Past
+        // NemoChonk, GLM-5.4 and Hy4-flash on a card: the answer ends where the card's caches do. Past
         // them the host would read the whole conversation again, which takes all of its memory.
         let window = self.kv_cache.max_seq_len;
-        let max_tokens = if (self.nemochonk.is_some() || self.glm_loop.is_some()) && crate::gpu::enabled() {
+        let max_tokens = if (self.nemochonk.is_some() || self.glm_loop.is_some() || self.hy4.is_some()) && crate::gpu::enabled() {
             if input_ids.len() >= window {
                 return Err(format!("the prompt takes {} tokens, and the context is {window} long", input_ids.len()));
             }
@@ -7411,6 +7411,7 @@ impl Pipeline {
                 && prompt_rows.is_none()
                 && self.qwen4_media.is_none()
                 && self.nemochonk_media.is_none()
+                && self.glm_media.is_none()
                 && task_mask.is_none()
                 && self.mtp.is_none()
                 && !(self.mimo_mtp.is_some() && self.speculative)
@@ -8079,7 +8080,14 @@ impl Pipeline {
         if mtp.is_none() && pos + 1 < input_ids.len() {
             let mut lg = Vec::new();
             let taken = match &mut self.hy4 {
-                Some(b) => crate::hy4::forward_prompt(&b.0, &b.1, &b.2, &mut b.3, &input_ids[pos..], pos, self.pool.as_deref(), &mut lg),
+                Some(b) => {
+                    let (pool, st) = (self.pool.as_deref(), &mut b.3);
+                    let taken = crate::glm_loop_talks::until(&self.cancel, || crate::hy4::forward_prompt(&b.0, &b.1, &b.2, st, &input_ids[pos..], pos, pool, &mut lg));
+                    if std::mem::take(&mut b.3.failed) {
+                        self.graph_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    taken
+                }
                 None => 0,
             };
             if taken > 0 {
@@ -8094,12 +8102,16 @@ impl Pipeline {
             && mtp.is_none()
             && pos < input_ids.len()
             && !self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.graph_failed.load(std::sync::atomic::Ordering::Relaxed)
         {
             let token_id = input_ids[pos];
             let want_logits = pos + 1 == input_ids.len();
             let mut lg = Vec::new();
             if let Some(b) = &mut self.hy4 {
                 crate::hy4::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, pos, self.pool.as_deref(), &mut lg, want_logits);
+                if std::mem::take(&mut b.3.failed) {
+                    self.graph_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             if want_logits {
                 self.graph_logits = Some(lg);
@@ -8940,7 +8952,11 @@ impl Pipeline {
         // A hint a failed earlier prompt left behind must not size this one.
         #[cfg(not(target_os = "macos"))]
         crate::gpu::set_batch_kv_hint(0);
+        // A model with a stack of its own (GLM-5.4, NemoChonk, Maxwell, ...) has read its prompt above. What it left was
+        // left on purpose, the request was cancelled or the card failed: none of it is for the shared layers, which are empty.
+        let own_stack = self.weights.layers.is_empty();
         if batch_k > 0
+            && !own_stack
             && (graph_prefill || o1_batch_ready)
             && task_mask.is_none()
             && (!self.o1_active() || o1_batch_ready)
@@ -9255,7 +9271,10 @@ impl Pipeline {
                 pos = input_ids.len();
             }
         }
-        while pos < input_ids.len() && !self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        while pos < input_ids.len()
+            && !self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+            && !(own_stack && self.graph_failed.load(std::sync::atomic::Ordering::Relaxed))
+        {
             self.graph_want_logits = fuse_lm && pos + 1 == input_ids.len();
             hidden = self.forward_layers(&self.embed_single(input_ids[pos]), pos, task_mask);
             if mimo_spec {
@@ -22777,6 +22796,10 @@ impl Pipeline {
         spec: Option<crate::gpu::SpecTail<'_>>,
         layers_run: Option<&mut usize>,
     ) -> crate::gpu::BatchGraphOutcome {
+        // a model whose layers live in a stack of its own has none here to build a graph of
+        if self.weights.layers.is_empty() {
+            return crate::gpu::BatchGraphOutcome::Declined;
+        }
         crate::gpu::graph_kv16_note(self.graph_kv_id, self.kv16_allowed());
         // Muse Glimmer: its two-bit prompt GEMMs on the matrix units, a
         // verify's attention by the plain token's kernels.
@@ -25016,6 +25039,9 @@ impl Pipeline {
             let token_id = hidden.first().copied().unwrap_or(0.0) as u32;
             let mut logits = Vec::new();
             crate::hy4::forward_token(&b.0, &b.1, &b.2, &mut b.3, token_id, position, self.pool.as_deref(), &mut logits, true);
+            if std::mem::take(&mut b.3.failed) {
+                self.graph_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             self.graph_logits = Some(logits);
             return vec![0.0; self.hidden_size];
         }
@@ -30817,6 +30843,20 @@ mod tests {
         // Flag auto-cleared: the next call generates normally.
         let r2 = p.generate_from_ids(&[1, 2, 3], 4, None, None).unwrap();
         assert_ne!(r2.finish_reason, "cancelled");
+    }
+
+    /// GLM-5.4, NemoChonk, Maxwell and others keep their layers in a stack of their own and leave the shared ones empty. A
+    /// client who left while such a model read a long prompt sent the rest of it into the shared batch graph, which panicked
+    /// at its first layer.
+    #[test]
+    fn a_prompt_left_halfway_never_reaches_the_shared_layers() {
+        let mut p = create_test_pipeline(16, 32, 2, 2, 8, 2, 32);
+        p.weights.layers.clear();
+        let mut rows = vec![0f32; 2 * 16];
+        assert_eq!(p.try_batch_graph_wgpu(&mut rows, &[0, 1], 2, None), crate::gpu::BatchGraphOutcome::Declined);
+        p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let r = p.generate_from_ids(&[1, 2, 3, 4, 5], 8, None, None).unwrap();
+        assert_eq!((r.finish_reason.as_str(), r.token_ids.len()), ("cancelled", 0));
     }
     use super::*;
 

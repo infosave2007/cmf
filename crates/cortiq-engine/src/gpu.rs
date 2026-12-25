@@ -2891,6 +2891,21 @@ pub fn tight_card() -> bool {
     TIGHT_CARD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static COLD_BANKS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// A model whose expert banks are read into the page cache a layer at a time before they go on a wgpu card
+/// (`expert_store::read_cold`).
+pub fn read_cold_banks(model: u64) {
+    let mut g = COLD_BANKS.lock().unwrap();
+    if !g.contains(&model) {
+        g.push(model);
+    }
+}
+
+pub(crate) fn cold_banks(model: u64) -> bool {
+    COLD_BANKS.lock().unwrap().contains(&model)
+}
+
 static PACKED_CODES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The model's experts compete for the card's memory: CUDA's tiles pack their rung codes, unless this process has laid out

@@ -719,7 +719,7 @@ mod mhc4_tests {
 // the stream's key and query normed, their scaled dot through the signed
 // square root and a sigmoid, then stream += (gate + hc_scale) * value.
 const ENGRAM_SRC: &str = r#"
-struct EP { d: u32, eps: f32, rows: u32, _b: u32 }
+struct EP { d: u32, eps: f32, rows: u32, first: u32 }
 @group(0) @binding(0) var<storage, read_write> r: array<f32>;
 @group(0) @binding(1) var<storage, read> v: array<f32>;
 @group(0) @binding(2) var<storage, read> k: array<f32>;
@@ -744,7 +744,7 @@ fn wsum(t: u32, x: f32) -> f32 {
 @compute @workgroup_size(256)
 fn engram4(@builtin(local_invocation_index) t: u32, @builtin(workgroup_id) wid: vec3<u32>) {
     let j = wid.x;
-    let row = wid.y;
+    let row = p.first + wid.y;
     let d = p.d;
     let fd = f32(d);
     let rb = (row * 4u + j) * d;
@@ -798,6 +798,7 @@ pub(crate) fn encode_engram4(
     k: &wgpu::Buffer,
     c1: &wgpu::Buffer,
     c2: &wgpu::Buffer,
+    on: &[bool],
 ) -> Option<()> {
     let pipe = ENGRAM
         .get(c, || {
@@ -823,15 +824,25 @@ pub(crate) fn encode_engram4(
     use wgpu::util::DeviceExt;
     let rows = rows.max(1);
     let (r, _, _) = bufs4(c, d, rows);
-    let u = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("engram4-u"),
-        contents: bytemuck::cast_slice(&[d as u32, eps.to_bits(), rows as u32, 0]),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
-    let b = bind_at(c, pipe, &[(0, &r), (1, v), (2, k), (3, c1), (4, c2), (5, &u)]);
-    let mut pass = crate::gpu_wgpu::begin_pass(enc);
-    pass.set_pipeline(pipe);
-    pass.set_bind_group(0, &b, &[]);
-    pass.dispatch_workgroups(4, rows as u32, 1);
+    // a picture's rows keep their streams: a dispatch a run of the others
+    let mut at = 0;
+    while at < rows {
+        let off = |i: usize| on.get(i) == Some(&false);
+        let first = (at..rows).find(|&i| !off(i)).unwrap_or(rows);
+        at = (first..rows).find(|&i| off(i)).unwrap_or(rows);
+        if first == at {
+            break;
+        }
+        let u = c.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("engram4-u"),
+            contents: bytemuck::cast_slice(&[d as u32, eps.to_bits(), rows as u32, first as u32]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let b = bind_at(c, pipe, &[(0, &r), (1, v), (2, k), (3, c1), (4, c2), (5, &u)]);
+        let mut pass = crate::gpu_wgpu::begin_pass(enc);
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, &b, &[]);
+        pass.dispatch_workgroups(4, (at - first) as u32, 1);
+    }
     Some(())
 }

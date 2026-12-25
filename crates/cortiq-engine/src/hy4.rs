@@ -435,6 +435,8 @@ pub struct State {
     /// Where the drafter goes on from (`spec_round`).
     tail: Option<Tail>,
     spec: SpecState,
+    /// The card lost the sequence: the request ends with an error.
+    pub(crate) failed: bool,
 }
 
 static NEXT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -532,9 +534,16 @@ enum DflyCard {
 }
 
 impl Dfly {
-    /// None: a file without one, or `CMF_HY4_DFLY=0`.
+    /// None: a file without one, or `CMF_HY4_DFLY=0`. Under 20 GB of card
+    /// memory only with `CMF_HY4_DFLY=1`: every row of a check brings experts
+    /// of its own over the bus there, and the drafts cost more than they save
+    /// (28.7 tok/s without them, 26.4 with, at 16 GB).
     fn load(model: &Arc<CmfModel>, prov: &serde_json::Value, target_layers: usize) -> Result<Option<Self>, CmfError> {
-        if model.tensor("model.dfly.final_norm.weight").is_none() || !crate::gpu::cuda_active() || std::env::var("CMF_HY4_DFLY").as_deref() == Ok("0") {
+        let asked = std::env::var("CMF_HY4_DFLY");
+        if model.tensor("model.dfly.final_norm.weight").is_none() || !crate::gpu::cuda_active() || asked.as_deref() == Ok("0") {
+            return Ok(None);
+        }
+        if crate::gpu::vram_budget() < 20 << 30 && asked.as_deref() != Ok("1") {
             return Ok(None);
         }
         let c = prov.get("dfly").ok_or_else(|| err("no dfly record"))?;
@@ -1174,7 +1183,14 @@ pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Lay
         });
     }
     warm_engram(model, &layers, false);
-    let mut state = State { pos: 0, tokens: Vec::new(), layers: Vec::new(), sequence_id: 0, graph: None, pics: None, tail: None, spec: SpecState::default() };
+    if let (true, Some(talk)) = (crate::gpu::wgpu_active(), talk_bytes(model, crate::gpu::context_cap(model))) {
+        crate::gpu::wgpu_reserve_at_least(talk + WGPU_WORK);
+    }
+    // the card's banks are filled plane by plane, the file goes by expert
+    if std::env::var("CMF_HY4_READ_COLD").as_deref() != Ok("0") {
+        crate::gpu::read_cold_banks(model.uid());
+    }
+    let mut state = State { pos: 0, tokens: Vec::new(), layers: Vec::new(), sequence_id: 0, graph: None, pics: None, tail: None, spec: SpecState::default(), failed: false };
     state.reset(layers.len());
     Ok((globals, layers, cfg, state))
 }
@@ -1673,6 +1689,52 @@ fn expand(streams: &mut [f32], post: &[f32], y: &[f32], dim: usize) {
 
 const GRAPH_CAP: usize = 1 << 20;
 
+/// Bytes a conversation of `positions` keeps on a wgpu card, in f32: the
+/// sliding layers' rings of twice their window, the sparse layers' rows of
+/// their dense range, the indexer's caches of every position.
+pub fn talk_bytes(model: &CmfModel, positions: usize) -> Option<u64> {
+    let mla = model.header.arch.mla.as_ref()?;
+    let tc = &model.header.provenance.as_ref()?["hy4_flash"]["text_config"];
+    let u = |k: &str| tc[k].as_u64().map(|v| v as usize);
+    let (window, ratio) = (u("sliding_window")?, u("compressed_indexer_compress_ratio")?);
+    let dense = u("compressed_indexer_group_topk")? * ratio;
+    let id = u("compressed_indexer_head_dim")?;
+    let hd = mla.qk_rope_head_dim + mla.qk_nope_head_dim;
+    let mut words = 0;
+    for li in 0..model.header.arch.num_layers {
+        let a = format!("model.layers.{li}.self_attn.");
+        let nh = *model.tensor(&format!("{a}q_b_proj.weight"))?.shape.first()? / hd;
+        let row = nh * (hd + mla.v_head_dim);
+        words += match model.tensor(&format!("{a}indexer.token_key_norm.weight")) {
+            None => row * (2 * window).next_power_of_two(),
+            Some(_) => row * dense.min(positions.next_power_of_two()) + positions * (mla.kv_lora_rank + mla.qk_rope_head_dim + id + id.div_ceil(ratio)),
+        };
+    }
+    Some(4 * words as u64)
+}
+
+/// What the prompt's chunks work in beside the conversations.
+const WGPU_WORK: u64 = 3 << 29;
+
+/// The conversations `serve` takes at once: `asked` by name, else as many of
+/// `most` as find room beside the weights on a wgpu card (each takes
+/// `talk_bytes`, and a card that runs out of memory is lost to the whole
+/// process). Called before the card is set up: it leaves the first one's room.
+pub fn serve_slots(model: &CmfModel, most: usize, asked: bool) -> usize {
+    if !crate::gpu::wgpu_active() {
+        return most;
+    }
+    let Some(talk) = talk_bytes(model, crate::gpu::context_cap(model)) else { return most };
+    let first = if asked { most as u64 } else { 1 };
+    crate::gpu::wgpu_reserve_at_least(first * talk + WGPU_WORK);
+    if asked {
+        return most;
+    }
+    let budget = crate::gpu::vram_budget();
+    let on_card: u64 = model.tensors.iter().filter(|e| !["engram.table", "model.dfly.", "vit.", "embed_tokens"].iter().any(|n| e.name.contains(n))).map(|e| e.nbytes as u64).sum();
+    1 + (budget.saturating_sub(on_card + on_card / 40) / talk).min(most.max(1) as u64 - 1) as usize
+}
+
 fn graph_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_HY4_GRAPH").as_deref() != Ok("0"))
@@ -1748,8 +1810,8 @@ fn engram_rows(globals: &Globals, layers: &[Layer], cfg: &Cfg, tokens: &[u32], p
 }
 
 /// The stack as graph layers for a call ending at `end` positions (None: a
-/// weight the graphs cannot address, or a sparse layer past its dense range,
-/// whose indexer has no device arm yet).
+/// weight the graphs cannot address, or `CMF_HY4_DEVICE_INDEXER=0` past the
+/// sparse layers' dense range).
 fn graph_layers<'a>(globals: &'a Globals, layers: &'a [Layer], cfg: &'a Cfg, eng: &'a [(Vec<f32>, Vec<bool>)], end: usize) -> Option<Vec<crate::gpu::GraphLayer<'a>>> {
     use crate::gpu::{GraphAct, GraphAttn, GraphEngram, GraphFfn, GraphHyIndexer, GraphLayer, GraphMhc, GraphMhcDsv4, GraphMhcHead, GraphMlaHy, GraphMoeDetachedShared, GraphMoeLatent};
     // `CMF_HY4_DEVICE_INDEXER=0`: the card stops at the dense range of the sparse layers
@@ -1928,9 +1990,21 @@ fn graph_geom(layers: &[Layer], cfg: &Cfg) -> (usize, usize, f32, usize) {
     (nh, cfg.rope + cfg.nope, cfg.scale, inter)
 }
 
+/// The tokens the host reads again when the card gives a sequence up.
+const HOST_REPLAY: usize = 512;
+
 /// The host takes the sequence over from the card: its tokens replayed
 /// through the host stack.
+///
+/// A longer conversation than `HOST_REPLAY` is not read again: `failed`, and
+/// the request ends with an error.
 fn host_replay(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, pool: Option<&Pool>) {
+    if state.tokens.len() > HOST_REPLAY {
+        tracing::error!("hy_v4_flash: the card cannot go on after {} tokens; the request ends", state.tokens.len());
+        state.reset(layers.len());
+        state.failed = true;
+        return;
+    }
     let toks = std::mem::take(&mut state.tokens);
     tracing::warn!("hy_v4_flash: the host replays {} tokens the card held", toks.len());
     state.reset(layers.len());
@@ -1968,7 +2042,8 @@ pub fn forward_prompt(
 }
 
 /// `ids` from `start` on through the card's prompt graph, a chunk a call
-/// (`CMF_HY4_PROMPT_CHUNK`, 512); with `keep`, every row's hidden state
+/// (`CMF_HY4_PROMPT_CHUNK`: 2048 on a CUDA card of 32 GB and more, 512 under
+/// it; `hy4_wgpu_rows` on the others); with `keep`, every row's hidden state
 /// after the stack (the head's fold, before the final norm) appended to it.
 /// Returns the rows the card took.
 #[allow(clippy::too_many_arguments)]
@@ -2014,7 +2089,7 @@ fn prompt_rows(
     let mut all: Vec<u32> = state.tokens.clone();
     all.extend_from_slice(ids);
     let timing = std::env::var_os("CMF_CUDA_PROF").is_some();
-    while done < body {
+    while done < body && !crate::glm_loop_talks::stopped() {
         let end = (done + chunk).min(body);
         let k = end - done;
         let t0 = std::time::Instant::now();
@@ -2076,9 +2151,7 @@ fn read_ahead(model: &std::sync::Weak<CmfModel>, names: &[String]) -> Option<usi
                     let Some(m) = model.upgrade() else { return };
                     let Ok(b) = m.tensor_bytes(&names[i]) else { return };
                     let b = &b[at..(at + PIECE).min(b.len())];
-                    // the kernel takes one read-ahead's worth of each request
-                    crate::expert_store::rows_will_need(&m, b.chunks(128 << 10));
-                    std::hint::black_box(b.iter().step_by(4096).fold(0u8, |a, &v| a ^ v));
+                    crate::expert_store::read_piece(&m, b);
                 }
             });
         }
@@ -2234,12 +2307,16 @@ pub fn forward_token(
                 state.pos = position + 1;
                 return;
             }
-            TokenGraphOutcome::Declined if state.graph == Some(true) => {
-                // the card held the sequence and cannot go on: the host replays it
-                host_replay(globals, layers, cfg, state, pool);
-            }
+            // the card held the sequence and cannot go on: the host replays it
+            TokenGraphOutcome::Declined if state.graph == Some(true) => host_replay(globals, layers, cfg, state, pool),
             TokenGraphOutcome::Declined => state.graph = Some(false),
             TokenGraphOutcome::Failed => host_replay(globals, layers, cfg, state, pool),
+        }
+        if state.failed {
+            // whoever looks at them sees that they are none
+            logits.clear();
+            logits.resize(if want_logits { globals.lm_head.rows() } else { 0 }, f32::NAN);
+            return;
         }
     }
     host_token(globals, layers, cfg, state, token_id, position, pool, logits, want_logits);

@@ -1645,8 +1645,10 @@ pub(crate) async fn prepare_chat(
         Err(response) => bail_prep!(response),
     };
     if !minimax_m3 && req.thinking() == Some(false) {
+        // One token, or nothing: where the text is several ordinary ones, this took `<` and `>` from the whole answer.
         let think_tokens = state.tokenizer.encode("<think>");
-        sampler_config.suppress_tokens.extend(think_tokens);
+        sampler_config.suppress_tokens.extend(think_tokens.first().filter(|_| think_tokens.len() == 1));
+        sampler_config.suppress_tokens.extend(["<think:opensource>", "</think:opensource>"].iter().filter_map(|t| state.tokenizer.token_to_id(t)));
         // GLM-5.4's template closes the block itself. A second closer after a sentence of thought reached the stream as text.
         if state.runtime.model().arch().arch_name == "glm_loop" {
             sampler_config.suppress_tokens.extend(state.tokenizer.token_to_id("</think>"));
@@ -3139,14 +3141,16 @@ fn prompt_ends_in_think(tok: &cortiq_engine::tokenizer::Tokenizer, ids: &[u32]) 
     THINK_PAIRS.iter().any(|&(open, _)| trimmed.ends_with(open))
 }
 
-/// Where GLM-5.4's reasoning is closed if it is still open: a quarter of the answer's budget (at most 4,096 tokens) is left for
+/// Where GLM-5.4's and Hy4-flash's reasoning is closed if it is still open: a quarter of the answer's budget (at most 4,096 tokens) is left for
 /// the answer itself, which would otherwise be empty.
 fn think_limit(state: &AppState, ids: &[u32], max_tokens: usize) -> Option<(u32, usize)> {
-    if state.runtime.model().arch().arch_name != "glm_loop" || !prompt_ends_in_think(&state.tokenizer, ids) {
-        return None;
-    }
-    let close = state.tokenizer.encode("</think>");
-    (close.len() == 1).then(|| (close[0], max_tokens - (max_tokens / 4).min(4096)))
+    let close = match state.runtime.model().arch().arch_name.as_str() {
+        "glm_loop" => "</think>",
+        "hy_v4_flash" => "</think:opensource>",
+        _ => return None,
+    };
+    let close = state.tokenizer.token_to_id(close).filter(|_| prompt_ends_in_think(&state.tokenizer, ids))?;
+    Some((close, max_tokens - (max_tokens / 4).min(4096)))
 }
 
 /// Whether the first text of a reply can still turn out to be an opening
