@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `CMF_GLM_KEEP=card`: GLM-5.4's routers on CUDA prefer the experts that have a place on the card, so that the processor has little
+  left to compute. `glm54-code-q2tp.cmf` on a 96 GB card answers new coding questions at 38 tok/s for 28, four at once at 62 for 37.
+  For coding: the perplexity is 0.5 % higher on code, and 20 to 40 % on agent transcripts and chat. Off by default.
+
 ### Fixed
 - CUDA: the experts held in system memory are pinned for the bus up to 3/4 of the memory. A store a little larger than that was not
   pinned at all, and whether it was depended on how much memory was free at the start: GLM-5.4's coding file on a 96 GB card with
