@@ -34,16 +34,18 @@ const ORDER: &str = "\
 @compute @workgroup_size(256)
 fn gl_order(@builtin(local_invocation_index) lid: u32) {
     let at = P.a[0].x;
-    var c = 0u;
-    if (lid < NE) { for (var i = 0u; i < P.a[0].y; i++) { if (U[at + i] == lid) { c++; } } }
-    wi[lid] = c;
+    for (var e = lid; e < NE; e += 256u) {
+        var c = 0u;
+        for (var i = 0u; i < P.a[0].y; i++) { if (U[at + i] == e) { c++; } }
+        wi[e] = c;
+    }
     workgroupBarrier();
-    var s = 0u;
-    for (var e = 0u; e < lid; e++) { s += wi[e]; }
-    if (lid < NE) {
-        U[P.a[0].w + 2u * lid] = s;
-        U[P.a[0].w + 2u * lid + 1u] = c;
-        for (var i = 0u; i < P.a[0].y; i++) { if (U[at + i] == lid) { U[P.a[0].z + s] = i; s++; } }
+    for (var e = lid; e < NE; e += 256u) {
+        var s = 0u;
+        for (var o = 0u; o < e; o++) { s += wi[o]; }
+        U[P.a[0].w + 2u * e] = s;
+        U[P.a[0].w + 2u * e + 1u] = wi[e];
+        for (var i = 0u; i < P.a[0].y; i++) { if (U[at + i] == e) { U[P.a[0].z + s] = i; s++; } }
     }
 }
 ";
@@ -101,7 +103,7 @@ fn sums(kind: usize, to: &str, [toks, per]: [usize; 2]) -> String {
 }
 
 /// Dense: P.a[0] = (seg, w16, rows, cols), P.a[1] = (x4, its stride, y4, its stride), P.a[2] = (n); grid (rows / (8 per),
-/// n / toks). Experts: P.a[0] = (x4, y4, order_u, spans_u), P.a[1] = (tab_u); grid (rows / (8 per), NE).
+/// n / toks). Experts: P.a[0] = (x4, y4, order_u, spans_u), P.a[1] = (tab_u, the factors' limit); grid (rows / (8 per), NE).
 fn kernel(t: &Tile, shape: [usize; 2]) -> String {
     let (n, [toks, per]) = (t.name, shape);
     let mut s = format!(
@@ -143,9 +145,9 @@ fn kernel(t: &Tile, shape: [usize; 2]) -> String {
     vars(&mut s);
     if up {
         s += &format!("    {{\n    let b16 = w16;\n{}    }}\n", sums(t.kind, "o", shape));
-        (0..toks).for_each(|t| (0..per / 4).for_each(|h| s += &format!("    let g{t}_{h} = siluf4(o{t}_{h});\n")));
+        (0..toks).for_each(|t| (0..per / 4).for_each(|h| s += &format!("    let g{t}_{h} = o{t}_{h};\n")));
         s += &format!("    {{\n    let b16 = w16 + step;\n{}    }}\n", sums(t.kind, "o", shape));
-        (0..toks).for_each(|t| (0..per / 4).for_each(|h| s += &format!("    o{t}_{h} *= g{t}_{h};\n")));
+        (0..toks).for_each(|t| (0..per / 4).for_each(|h| s += &format!("    o{t}_{h} = gated(g{t}_{h}, o{t}_{h}, fp(P.a[1].y));\n")));
     } else {
         s += &format!("    {{\n    let b16 = w16 + 2u * step;\n{}    }}\n", sums(t.kind, "o", shape));
     }
@@ -263,7 +265,7 @@ fn unit_kernel(t: &Tile, blocks: usize) -> String {
         What::Down => s += &format!("    {{\n    let b16 = w16 + 2u * step;\n{}    }}\n", unit_pass(n, t.kind, blocks, 0, less)),
     }
     let of = |o: &str| format!("vec4<f32>({n}_c[{o}], {n}_c[{o} + 1u], {n}_c[{o} + 2u], {n}_c[{o} + 3u])");
-    let value = if up { format!("siluf4({}) * {}", of("o"), of(&format!("o + {}u", blocks * 1024))) } else { of("o") + more };
+    let value = if up { format!("gated({}, {}, fp(P.a[1].y))", of("o"), of(&format!("o + {}u", blocks * 1024))) } else { of("o") + more };
     s += &format!(
         "    for (var i = lid; i < {}u; i += 128u) {{\n    let tt = i >> 4u;\n    let q = i & 15u;\n    let o = ((q >> 2u) * {blocks}u + (tt >> 4u)) * 256u + (tt & 15u) * 16u + (q & 3u) * 4u;\n    \
          if (t0 + tt < count) {{ if (r0 + 4u * q < rows) {{ aset4({y} + (r0 >> 2u) + q, {value}); }} }}\n    }}\n    workgroupBarrier();\n    }}\n}}\n",

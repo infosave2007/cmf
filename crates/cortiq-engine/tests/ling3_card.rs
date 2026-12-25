@@ -1,9 +1,10 @@
-//! Ling-3.3-flash (`ling3`) on the CUDA stack of `glm_loop` against the host engine, which is equal to the reference
-//! (`ling3_fixture.rs`): a small random model in the tiled codecs on the card, the same numbers as f32 on the host.
+//! Ling-3.3-flash (`ling3`) on the CUDA stack of `glm_loop` and on its wgpu one against the host engine, which is equal to the
+//! reference (`ling3_fixture.rs`): a small random model in the tiled codecs on the card, the same numbers as f32 on the host.
 //!
 //!     CMF_GPU=cuda cargo test --release -p cortiq-engine --features cuda --test ling3_card -- --nocapture
+//!     CMF_GPU=wgpu cargo test --release -p cortiq-engine --features gpu --test ling3_card -- --nocapture
 
-#![cfg(feature = "cuda")]
+#![cfg(any(feature = "cuda", feature = "gpu"))]
 
 #[path = "common/loop_card.rs"]
 mod loop_card;
@@ -143,8 +144,8 @@ fn build(up: TensorDtype, spread: f32, settled: bool) -> Vec<Side> {
 
 #[test]
 fn the_card_answers_as_the_host() {
-    if std::env::var("CMF_GPU").as_deref() != Ok("cuda") {
-        eprintln!("skipped: CMF_GPU=cuda runs it");
+    if !matches!(std::env::var("CMF_GPU").as_deref(), Ok("cuda" | "wgpu")) {
+        eprintln!("skipped: CMF_GPU=cuda or CMF_GPU=wgpu runs it");
         return;
     }
     // `RUST_LOG=info`: what the stack says of itself
@@ -179,7 +180,10 @@ fn the_card_answers_as_the_host() {
         };
         let (want, told) = (all(&ids), all(&other));
         let rows = |a: usize, b: usize| part(&want, a, b);
-        for (slots, span, slow) in [("100000", "2048", ""), ("260", "2048", ""), ("260", "128", ""), ("260", "2048", "100000")] {
+        // the last one with a host so slow that all experts without a place go over the bus (CUDA; elsewhere there is no such choice)
+        let turns = [("100000", "2048", ""), ("260", "2048", ""), ("260", "128", ""), ("260", "2048", "100000")];
+        let cuda = std::env::var("CMF_GPU").as_deref() == Ok("cuda");
+        for (slots, span, slow) in turns.into_iter().take(if cuda { 4 } else { 3 }) {
             set("CMF_GLM_SLOTS", slots);
             set("CMF_GLM_ROWS", span);
             set("CMF_GLM_HOST_US", slow);

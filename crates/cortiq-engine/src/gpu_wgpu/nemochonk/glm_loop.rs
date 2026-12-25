@@ -5,15 +5,25 @@
 //! choice comes to the host with the rows it is for, the host computes the experts the card does not hold while the card is
 //! at the others, and the busiest of the missed ones move in for the next call.
 //!
-//! Every state a later token reads is stored by position, so a sequence goes back by its position alone.
+//! Every state a later token reads is stored by position, so a sequence goes back by its position alone; but for Ling-3.3-flash's
+//! delta layers, whose states [`delta`] keeps.
+
+mod delta;
 
 use super::super::host_mem;
 use super::tiles::{BLOCKS, SHAPE, UNIT_ROWS};
 use super::*;
-use crate::glm_loop::{Attn, Cfg, Ffn, Globals, Glu, Layer, Media, Maps, Moe, No};
+use crate::glm_loop::{Attn, Cfg, Ffn, Globals, Glu, Layer, Media, Maps, Mix, Moe, No};
 use crate::glm_loop_talks::{Card, HELD, Model, Move, SPARE, STEPS, Said, Seats, Stack, Step as Asked, holds as held, pass};
 
 const KERNELS: &str = include_str!("glm_loop.wgsl");
+/// The feed-forward's factors in one: silu(g) u; with a limit the one at most that, the other within it and its negative.
+const GATED: &str = "fn gated(g: vec4<f32>, u: vec4<f32>, lim: f32) -> vec4<f32> {
+    let s = siluf4(g);
+    if (lim > 0.0) { return min(s, vec4<f32>(lim)) * clamp(u, vec4<f32>(-lim), vec4<f32>(lim)); }
+    return s * u;
+}
+";
 /// Rows of a decode step: a token and its drafts.
 const STEP: usize = crate::gpu::GLM_LOOP_STEP;
 /// Keys an attention tile takes, positions an index workgroup scores (`KT`, `IT` in `glm_loop.wgsl`).
@@ -45,6 +55,15 @@ enum G {
     Attn,
     Merge,
     Exp,
+    // what only some models have (`delta.rs`)
+    Iblock,
+    Iring,
+    Ipick,
+    Icount,
+    Kfront,
+    Kscan,
+    Kring,
+    Kout,
     // one codec each, with subgroups
     MvQ4,
     Mv4Q4,
@@ -64,12 +83,24 @@ enum G {
     MdownQ2,
 }
 
-const NAMES: [&str; 34] = [
+const NAMES: [&str; 42] = [
     "mv", "mv4", "copy_rows", "dsa_isel", "moe_topk", "arg_part", "arg_all", "gl_norm", "gl_out", "gl_gate", "gl_silu", "gl_move", "gl_bank", "gl_key", "gl_iscore", "gl_qlat", "gl_attn", "gl_merge",
-    "gl_exp", "mv_q4", "mv4_q4", "mv_q8", "mv4_q8", "mv_f32", "gl_up_q4", "gl_up_q2", "gl_down_q4", "gl_down_q2", "gl_order", "gl_mm", "gl_mup_q4", "gl_mup_q2", "gl_mdown_q4", "gl_mdown_q2",
+    "gl_exp", "gl_iblock", "gl_iring", "gl_ipick", "gl_icount", "gl_kfront", "gl_kscan", "gl_kring", "gl_kout", "mv_q4", "mv4_q4", "mv_q8", "mv4_q8", "mv_f32", "gl_up_q4", "gl_up_q2", "gl_down_q4", "gl_down_q2", "gl_order", "gl_mm", "gl_mup_q4", "gl_mup_q2", "gl_mdown_q4", "gl_mdown_q2",
 ];
 /// The last ones, for cards with subgroups of 32.
 const SG_NAMES: usize = 15;
+
+/// The kernels a card and a model have use for.
+fn used(k: usize, cfg: &Cfg, sg: bool) -> bool {
+    if k >= NAMES.len() - SG_NAMES {
+        return sg;
+    }
+    match k {
+        k if (G::Iblock as usize..=G::Icount as usize).contains(&k) => cfg.block > 1,
+        k if (G::Kfront as usize..=G::Kout as usize).contains(&k) => cfg.kda.is_some(),
+        _ => true,
+    }
+}
 
 fn env(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.trim().parse().ok()
@@ -132,15 +163,18 @@ fn expert(name: &str, up: bool, kind: u32) -> String {
          let x0 = P.a[0].x + {x0};\nvar o = vec4<f32>();\n"
     );
     if up {
-        s += &format!("{{\nlet b16 = first;\n{sums}o = siluf4(t0);\n}}\n{{\nlet b16 = first + step;\n{sums}o *= t0;\n}}\n");
+        s += &format!("{{\nlet b16 = first;\n{sums}o = t0;\n}}\n{{\nlet b16 = first + step;\n{sums}o = gated(o, t0, fp(P.a[1].x));\n}}\n");
     } else {
         s += &format!("{{\nlet b16 = first + 2u * step;\n{sums}o = t0;\n}}\n");
     }
     s + &format!("if (lane == 0u) {{ aset4(P.a[0].y + wid.y * ({rows} / 4u) + (base >> 2u), o); }}\n}}\n")
 }
 
-fn head(cfg: &Cfg, segs: usize, array: bool, sg: bool) -> String {
-    frame(
+/// `seat`: 16-byte words of a conversation's state.
+fn head(cfg: &Cfg, seat: usize, segs: usize, array: bool, sg: bool) -> String {
+    let [kh, kv, kt] = cfg.kda.map_or([1, 64, 4], |k| [k.num_heads, k.head_v_dim, k.conv_kernel]);
+    let maps = format!("const MAPS: bool = {};\n", cfg.block > 1);
+    let text = frame(
         &[
             ("H", cfg.dim),
             ("NH", cfg.nh),
@@ -152,7 +186,16 @@ fn head(cfg: &Cfg, segs: usize, array: bool, sg: bool) -> String {
             ("NI", cfg.ix_nh),
             ("NI_S", cfg.ix_nh.next_multiple_of(4)),
             ("ID", cfg.ix_hd),
-            ("ITOPK", cfg.topk),
+            ("ITOPK", cfg.topk / cfg.block),
+            ("BL", cfg.block),
+            ("PICKS", cfg.reads()),
+            ("XH", kh),
+            ("XK", delta::XK),
+            ("XV", kv),
+            ("XT", kt),
+            ("SEAT_W", seat),
+            ("XG", cfg.groups.0),
+            ("XGK", cfg.groups.1),
             ("INTER", cfg.moe_inter),
             ("NE", cfg.experts),
             ("NE_S", cfg.experts.next_multiple_of(4)),
@@ -161,21 +204,28 @@ fn head(cfg: &Cfg, segs: usize, array: bool, sg: bool) -> String {
         segs,
         array,
         sg,
-    )
+    );
+    text + &maps + GATED
 }
 
 /// The module of the kernels on the matrix units.
 fn unit_source(cfg: &Cfg, segs: usize, array: bool) -> String {
     // `A` is the matrix units' word there
-    let head = head(cfg, segs, array, true).replace("> A:", "> A_:").replace("(A[", "(A_[").replace("{ A[", "{ A_[").replace("= A[", "= A_[");
+    let head = head(cfg, 0, segs, array, true).replace("> A:", "> A_:").replace("(A[", "(A_[").replace("{ A[", "{ A_[").replace("= A[", "= A_[");
     super::tiles::UNITS.to_string() + &head + "const H4: u32 = H / 4u;\n" + &super::tiles::unit_kernels()
 }
 
-fn source(cfg: &Cfg, segs: usize, array: bool, sg: bool) -> String {
-    let mut s = head(cfg, segs, array, sg);
+fn source(cfg: &Cfg, seat: usize, segs: usize, array: bool, sg: bool) -> String {
+    let mut s = head(cfg, seat, segs, array, sg);
     // a thread's place in its subgroup, or in its 32 threads
     s += &if sg { KERNELS.to_string() } else { KERNELS.replace(", @builtin(subgroup_invocation_id) sid: u32) {//sid", ") {\n    let sid = lid & 31u;") };
     s += &format!("const SG: bool = {sg};\n");
+    if delta::own(cfg) {
+        s += &delta::source(sg);
+    }
+    if cfg.groups.1 < cfg.groups.0 {
+        s = s.replace("//groups", " keep_groups(lid);");
+    }
     // sums and maxima of 4 numbers at once: over a subgroup (32 threads), over the workgroup
     s += if sg {
         // 8 sums of a subgroup's threads at once: thread `sid` leaves with that of v[sid / 4], after 9 exchanges instead of 40
@@ -277,6 +327,7 @@ struct IdxD {
     kn_b: At,
     /// the index keys by position, in `S`
     keys: u32,
+    blocks: Option<delta::BlockD>,
 }
 
 struct AttnD {
@@ -285,10 +336,17 @@ struct AttnD {
     qb: Mat,
     kva: Mat,
     kvn: At,
-    /// kv_b's nibbles as the file has them, a scale a group of 32
+    /// kv_b's nibbles as the file has them, a scale a group of 32; heads' maps of their own as f16 rows
     kvb: [At; 2],
     o: Mat,
     ix: Option<IdxD>,
+    /// what weighs the heads' values
+    gate: Option<Mat>,
+}
+
+enum MixD {
+    Latent(AttnD),
+    Delta(delta::DeltaD),
 }
 
 struct MoeD {
@@ -298,6 +356,8 @@ struct MoeD {
     bias: At,
     shared: [Mat; 3],
     tab: u32,
+    /// the experts' factors end there (0: nowhere)
+    limit: f32,
 }
 
 enum FfnD {
@@ -308,8 +368,18 @@ enum FfnD {
 struct LayerD {
     in_norm: At,
     post_norm: At,
-    attn: AttnD,
+    mix: MixD,
     ffn: FfnD,
+}
+
+impl LayerD {
+    fn latent(&self) -> Option<&AttnD> {
+        if let MixD::Latent(a) = &self.mix { Some(a) } else { None }
+    }
+
+    fn index(&self) -> Option<&IdxD> {
+        self.latent()?.ix.as_ref()
+    }
 }
 
 struct MtpD {
@@ -366,6 +436,7 @@ struct Room {
     spans: u32,
     arg_tmp: u32,
     arg: u32,
+    own: delta::Desk,
 }
 
 /// What the draft layer needs of a conversation: the normed hidden rows of its last positions in `A`, (the first, how many),
@@ -379,10 +450,11 @@ struct Talk {
 
 struct Dev {
     uid: u64,
-    pipes: Vec<wgpu::ComputePipeline>,
+    pipes: Vec<Option<wgpu::ComputePipeline>>,
     bg: [wgpu::BindGroup; 2],
     prm: wgpu::Buffer,
     a: wgpu::Buffer,
+    s: wgpu::Buffer,
     u: wgpu::Buffer,
     segs: Vec<wgpu::Buffer>,
     stage: wgpu::Buffer,
@@ -405,8 +477,9 @@ struct Dev {
     /// the memory of the pass that runs, and the other one
     room: Room,
     few: Room,
-    /// keys and values by visit, in `S`, those of all conversations; the draft layer's last
+    /// keys and values by visit, in `S`, those of all conversations (FULL: a delta layer's); the draft layer's last
     banks: Vec<u32>,
+    stands: delta::Stands,
     /// whose positions are where, and what else belongs to each of them
     seats: Seats,
     talks: Vec<Talk>,
@@ -488,15 +561,13 @@ fn admits(g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<()> {
         && cfg.experts <= 512
         && cfg.top_k <= 8
         && cfg.window % KT == 0
-        && cfg.topk.div_ceil(KT) + cfg.window / KT <= 64
+        && cfg.reads().div_ceil(KT) + cfg.window / KT <= 64
         && g.lm_head.rows() % 4 == 0
         && g.lm_head.rows() <= 256 * 4096;
-    if cfg.kda.is_some() {
-        return Err("no delta layers on this stack".into());
-    }
     if !geom {
         return Err("a geometry outside the kernels'".into());
     }
+    delta::admits(cfg, layers)?;
     for m in moes(g, layers) {
         if m.gate.len() != m.experts.len() * cfg.dim || m.experts.len() > cfg.experts {
             return Err(format!("a router of {} numbers for {} experts", m.gate.len(), m.experts.len()));
@@ -545,9 +616,11 @@ fn kvb(lay: &mut Lay, t: &QTensor) -> Res<[At; 2]> {
     Ok([at, lay.data(sc)?])
 }
 
-fn layer(lay: &mut Lay, l: &Layer, cfg: &Cfg, ctx: usize, take_s: &mut dyn FnMut(usize) -> u32, count: &mut usize) -> Res<LayerD> {
-    let a: &Attn = l.latent().ok_or("a delta layer")?;
-    let Maps::Joined(maps) = &a.kvb else { return Err("heads' maps apart".into()) };
+fn attn(lay: &mut Lay, a: &Attn, cfg: &Cfg, ctx: usize, take_s: &mut dyn FnMut(usize) -> u32, own: &mut u32) -> Res<AttnD> {
+    let maps = match &a.kvb {
+        Maps::Joined(t) if cfg.block == 1 => kvb(lay, t)?,
+        _ => [delta::maps(lay, a, cfg)?, At::default()],
+    };
     let ix = match &a.ix {
         Some(i) => Some(IdxD {
             wq: lay.qt(&i.wq)?,
@@ -556,10 +629,20 @@ fn layer(lay: &mut Lay, l: &Layer, cfg: &Cfg, ctx: usize, take_s: &mut dyn FnMut
             kn_w: lay.vec(&i.kn_w)?,
             kn_b: lay.vec(&i.kn_b)?,
             keys: take_s(ctx * cfg.ix_hd / 8),
+            blocks: i.blocks.as_ref().map(|b| delta::BlockD::new(lay, b, cfg, own)).transpose()?,
         }),
         None => None,
     };
-    let attn = AttnD { qa: lay.qt(&a.qa)?, qn: lay.vec(&a.qn)?, qb: lay.qt(&a.qb)?, kva: lay.qt(&a.kva)?, kvn: lay.vec(&a.kvn)?, kvb: kvb(lay, maps)?, o: lay.qt(&a.o)?, ix };
+    let gate = a.gate.as_ref().map(|g| lay.f32_mat(g, cfg.nh, cfg.dim)).transpose()?;
+    Ok(AttnD { qa: lay.qt(&a.qa)?, qn: lay.vec(&a.qn)?, qb: lay.qt(&a.qb)?, kva: lay.qt(&a.kva)?, kvn: lay.vec(&a.kvn)?, kvb: maps, o: lay.qt(&a.o)?, ix, gate })
+}
+
+/// `own`: the words of a conversation's state that the layers before have taken.
+fn layer(lay: &mut Lay, l: &Layer, cfg: &Cfg, ctx: usize, take_s: &mut dyn FnMut(usize) -> u32, own: &mut u32, count: &mut usize) -> Res<LayerD> {
+    let mix = match &l.mix {
+        Mix::Latent(a) => MixD::Latent(attn(lay, a, cfg, ctx, take_s, own)?),
+        Mix::Delta(w) => MixD::Delta(delta::DeltaD::new(lay, w, cfg, own)?),
+    };
     let ffn = match &l.ffn {
         Ffn::Dense(w) => FfnD::Dense(glu(lay, w)?),
         Ffn::Moe(m) => {
@@ -568,10 +651,10 @@ fn layer(lay: &mut Lay, l: &Layer, cfg: &Cfg, ctx: usize, take_s: &mut dyn FnMut
             gate.resize(cfg.experts * cfg.dim, 0.0);
             bias.resize(cfg.experts, -1e30);
             *count += 1;
-            FfnD::Moe(MoeD { at: *count - 1, gate: lay.f32_mat(&gate, cfg.experts, cfg.dim)?, bias: lay.vec(&bias)?, shared: glu(lay, &m.shared)?, tab: 0 })
+            FfnD::Moe(MoeD { at: *count - 1, gate: lay.f32_mat(&gate, cfg.experts, cfg.dim)?, bias: lay.vec(&bias)?, shared: glu(lay, &m.shared)?, tab: 0, limit: m.limit })
         }
     };
-    Ok(LayerD { in_norm: lay.vec(&l.in_norm)?, post_norm: lay.vec(&l.post_norm)?, attn, ffn })
+    Ok(LayerD { in_norm: lay.vec(&l.in_norm)?, post_norm: lay.vec(&l.post_norm)?, mix, ffn })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -585,8 +668,9 @@ fn binding(c: &Ctx) -> u64 {
 fn positions(cap: u64, g: &Globals, layers: &[Layer], cfg: &Cfg) -> usize {
     let spec = g.mtp.is_some() && spec_on();
     let ixs = layers.iter().filter(|l| l.index().is_some()).count() + usize::from(spec);
-    let one = ((cfg.visits.len() + usize::from(spec)) * (cfg.lora + cfg.rope) + ixs * cfg.ix_hd) * 2;
-    ((cap as usize / one) & !255).max(256)
+    let banks = cfg.visits.iter().filter(|v| layers[v.0].latent().is_some()).count() + usize::from(spec);
+    let one = (banks * (cfg.lora + cfg.rope) + ixs * cfg.ix_hd) * 2;
+    ((cap.saturating_sub(delta::states(cfg, layers)) as usize / one) & !255).max(256)
 }
 
 pub(crate) fn window(g: &Globals, layers: &[Layer], cfg: &Cfg) -> usize {
@@ -616,15 +700,16 @@ fn build(c: &Ctx, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
         o
     };
     let mut lay = Lay { cap, seg: 0, off: 0, puts: Vec::new(), draft: false };
-    let mut count = 0usize;
-    let mut dl = layers.iter().map(|l| layer(&mut lay, l, cfg, pool, &mut take_s, &mut count)).collect::<Res<Vec<_>>>()?;
+    let (mut count, mut own) = (0usize, take_s((delta::states(cfg, layers) / 16) as usize));
+    let states = own;
+    let mut dl = layers.iter().map(|l| layer(&mut lay, l, cfg, pool, &mut take_s, &mut own, &mut count)).collect::<Res<Vec<_>>>()?;
     let mut mtp = match g.mtp.as_ref().filter(|_| spec) {
         Some(m) => Some(MtpD {
             eh: lay.qt(&m.eh)?,
             enorm: lay.vec(&m.enorm)?,
             hnorm: lay.vec(&m.hnorm)?,
             norm: lay.vec(&m.norm)?,
-            layer: layer(&mut lay, &m.layer, cfg, pool, &mut take_s, &mut count)?,
+            layer: layer(&mut lay, &m.layer, cfg, pool, &mut take_s, &mut own, &mut count)?,
         }),
         None => None,
     };
@@ -632,7 +717,8 @@ fn build(c: &Ctx, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
     let gates = g.gates.iter().map(|(w, b)| Ok((lay.vec(w)?, *b))).collect::<Res<Vec<_>>>()?;
     let head = lay.qt(&g.lm_head)?;
     let vocab = head.rows;
-    let banks: Vec<u32> = (0..cfg.visits.len() + usize::from(spec)).map(|_| take_s(pool * d / 8)).collect();
+    let latent = cfg.visits.iter().map(|v| layers[v.0].latent().is_some()).chain(spec.then_some(true));
+    let banks: Vec<u32> = latent.map(|l| if l { take_s(pool * d / 8) } else { FULL }).collect();
     let dense_segs = lay.seg as usize + 1;
     let dense_bytes = lay.seg as u64 * cap + lay.off;
 
@@ -648,7 +734,7 @@ fn build(c: &Ctx, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
         o
     };
     let (nh, k, inter) = (cfg.nh, cfg.top_k, cfg.moe_inter);
-    let tiles = cfg.topk.div_ceil(KT) + cfg.window.div_ceil(KT);
+    let tiles = cfg.reads().div_ceil(KT) + cfg.window.div_ceil(KT);
     let chains = 2 + (cfg.prelude..cfg.prelude + cfg.region).filter(|&l| layers[l].index().is_some()).count();
     let mut room_of = |rows: usize| {
         let extra = if spec { rows } else { 0 };
@@ -682,8 +768,8 @@ fn build(c: &Ctx, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
             pair: take_a(extra * 2 * dim),
             mh: take_a(extra * dim),
             mcs: take_a(cfg.rope),
-            scores: take_u(rows * ctx),
-            picks: take_u(chains * rows * cfg.topk),
+            scores: take_u(rows * ctx.div_ceil(cfg.block)),
+            picks: take_u(chains * rows * cfg.reads()),
             counts: take_u(chains * rows),
             pidx: take_u(rows * k),
             pwt: take_u(rows * k),
@@ -691,10 +777,11 @@ fn build(c: &Ctx, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
             spans: take_u(2 * cfg.experts),
             arg_tmp: take_u(3 * vocab.div_ceil(4096)),
             arg: take_u(2),
+            own: delta::Desk::new(cfg, rows, &mut take_a, &mut take_u),
         }
     };
     let (room, few) = (room_of(rows), room_of(STEP));
-    let talks: Vec<Talk> = (0..talks + SPARE).map(|_| Talk { hid: if spec { take_a(STEP * dim) } else { 0 }, ..Talk::default() }).collect();
+    let talks: Vec<Talk> = (0..delta::seats(cfg)).map(|_| Talk { hid: if spec { take_a(STEP * dim) } else { 0 }, ..Talk::default() }).collect();
     for l in dl.iter_mut().chain(mtp.iter_mut().map(|m| &mut m.layer)) {
         if let FfnD::Moe(m) = &mut l.ffn {
             m.tab = take_u(cfg.experts);
@@ -773,10 +860,13 @@ fn build(c: &Ctx, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
     };
 
     let sg = c.device.features().contains(wgpu::Features::SUBGROUP) && c.bake_sg.is_some() && std::env::var("CMF_NC_SUBGROUP").as_deref() != Ok("0");
-    let entries = &NAMES[..if sg { NAMES.len() } else { NAMES.len() - SG_NAMES }];
+    let kernels: Vec<usize> = (0..NAMES.len()).filter(|&k| used(k, cfg, sg)).collect();
+    let entries: Vec<&str> = kernels.iter().map(|&k| NAMES[k]).collect();
     // the kernels write their shared arrays before they read them: zeroing those first took half of the attention's time on an M4
     let options = wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: std::env::var("CMF_WGPU_NOZERO").as_deref() == Ok("0"), ..Default::default() };
-    let (mut pipes, bgl) = pipelines(c, source(cfg, sizes.len(), array, sg), entries, sizes.len(), array, options.clone())?;
+    let (made, bgl) = pipelines(c, source(cfg, delta::seat_words(cfg, layers), sizes.len(), array, sg), &entries, sizes.len(), array, options.clone())?;
+    let mut pipes: Vec<Option<wgpu::ComputePipeline>> = NAMES.iter().map(|_| None).collect();
+    kernels.iter().zip(made).for_each(|(&k, p)| pipes[k] = Some(p));
     // a prompt's products on the matrix units, where the card has them
     let narrow = c.adapter_info.subgroup_min_size == 32 && c.adapter_info.subgroup_max_size == 32;
     let mut units = sg && narrow && super::super::coop_matrix_active() && std::env::var("CMF_GLM_UNITS").as_deref() != Ok("0");
@@ -785,7 +875,7 @@ fn build(c: &Ctx, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
             Ok((v, _)) => {
                 let at = NAMES.len() - v.len();
                 pipes.truncate(at);
-                pipes.extend(v);
+                pipes.extend(v.into_iter().map(Some));
             }
             Err(e) => {
                 tracing::warn!("glm_loop on wgpu without the matrix units: {e}");
@@ -887,6 +977,7 @@ fn build(c: &Ctx, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
         bg: [bg0, bg1],
         prm,
         a,
+        s,
         u,
         segs,
         stage,
@@ -907,6 +998,7 @@ fn build(c: &Ctx, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
         room,
         few,
         banks,
+        stands: delta::Stands::new(cfg, layers, states),
         seats: Seats::new(talks.len(), pool, ctx),
         talks,
         reading: Vec::new(),
@@ -952,7 +1044,7 @@ fn send(c: &Ctx, d: &mut Dev, read: [Option<(u64, u64)>; 2]) -> Res<()> {
         for (i, j) in (0u32..).zip(&jobs) {
             let ts = wgpu::ComputePassTimestampWrites { query_set: &p.q, beginning_of_pass_write_index: Some(2 * i), end_of_pass_write_index: Some(2 * i + 1) };
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gl"), timestamp_writes: Some(ts) });
-            pass.set_pipeline(&d.pipes[j.k as usize]);
+            pass.set_pipeline(d.pipes[j.k as usize].as_ref().ok_or("a kernel this model has not")?);
             pass.set_bind_group(0, &d.bg[0], &[i * PW as u32 * 4]);
             pass.set_bind_group(1, &d.bg[1], &[]);
             pass.dispatch_workgroups(j.grid[0], j.grid[1], j.grid[2]);
@@ -961,7 +1053,7 @@ fn send(c: &Ctx, d: &mut Dev, read: [Option<(u64, u64)>; 2]) -> Res<()> {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gl"), timestamp_writes: None });
         pass.set_bind_group(1, &d.bg[1], &[]);
         for (i, j) in jobs.iter().enumerate() {
-            pass.set_pipeline(&d.pipes[j.k as usize]);
+            pass.set_pipeline(d.pipes[j.k as usize].as_ref().ok_or("a kernel this model has not")?);
             pass.set_bind_group(0, &d.bg[0], &[(i * PW * 4) as u32]);
             if let Some(p) = d.prof.as_ref().filter(|_| timed) {
                 pass.write_timestamp(&p.q, 2 * i as u32);
@@ -1062,6 +1154,9 @@ struct Pass {
     cr: u32,
     end: usize,
     n: usize,
+    /// conversations; whether a block of the index becomes complete
+    talks: usize,
+    whole: bool,
 }
 
 /// The rows of one conversation in a pass.
@@ -1087,44 +1182,48 @@ fn norm_go(cfg: &Cfg, x: u32, xs: usize, out: u32, os: usize, dim: usize, n: usi
     go(G::Norm, &[[x, xs as u32, out, os as u32], [dim as u32 / 4, n as u32, (cfg.eps as f32).to_bits(), add], [s, w, 0, 0]], [n, 1, 1])
 }
 
+/// A matrix, where its input rows lie and where its output rows go, both one after another.
+type Term<'a> = (&'a Mat, u32, u32);
+
+fn push(d: &Dev, list: &[Term], n: usize, out: &mut Vec<Go>) {
+    let v: Vec<Mv> = list.iter().map(|&(m, x_f, y_f)| Mv { m, x_f, xs_f: m.cols / 4, y_f, ys_f: m.rows.next_multiple_of(4) / 4 }).collect();
+    products(d, &v, n, out);
+}
+
 /// The attention of a pass from its normed rows in `x`: what it adds to the stream is left in `ya`.
 fn attend(d: &Dev, cfg: &Cfg, a: &AttnD, at: &Pass, r: &Reads, out: &mut Vec<Go>) {
     let (m, n) = (&d.room, at.n);
     let (ql, dl, end) = (cfg.q_lora, cfg.lora + cfg.rope, at.end);
-    let row = |m: &Mat, x_f: u32, y_f: u32| (m.cols / 4, x_f, y_f, m.rows.next_multiple_of(4) / 4);
-    let mv = |w: &'_ Mat, x_f: u32, y_f: u32| {
-        let (xs_f, x_f, y_f, ys_f) = row(w, x_f, y_f);
-        (*w, x_f, xs_f, y_f, ys_f)
-    };
-    let push = |out: &mut Vec<Go>, list: &[(Mat, u32, usize, u32, usize)]| {
-        let v: Vec<Mv> = list.iter().map(|(m, x_f, xs_f, y_f, ys_f)| Mv { m, x_f: *x_f, xs_f: *xs_f, y_f: *y_f, ys_f: *ys_f }).collect();
-        products(d, &v, n, out);
-    };
     let ix = a.ix.as_ref().filter(|_| r.choose);
-    let choose = ix.filter(|_| end > cfg.topk);
-    let mut first = vec![mv(&a.qa, m.x, m.q), mv(&a.kva, m.x, m.kv)];
+    let choose = ix.filter(|_| end > cfg.reads());
+    let mut first: Vec<Term> = vec![(&a.qa, m.x, m.q), (&a.kva, m.x, m.kv)];
+    first.extend(a.gate.as_ref().map(|g| (g, m.x, m.own.hg)));
     if let Some(i) = ix {
-        first.push(mv(&i.wk, m.x, m.ik));
+        first.push((&i.wk, m.x, m.ik));
+        first.extend(i.blocks.as_ref().map(|b| (&b.gate, m.x, m.own.ikg)));
         if choose.is_some() {
-            first.push(mv(&i.wp, m.x, m.iw));
+            first.push((&i.wp, m.x, m.iw));
         }
     }
-    push(out, &first);
+    push(d, &first, n, out);
     out.push(norm_go(cfg, m.q, ql / 4, m.q, ql / 4, ql, n, FULL, a.qn));
     keys(d, cfg, a, at, r.own, ix.is_some(), out);
-    let mut second = vec![mv(&a.qb, m.q, m.yq)];
+    let mut second: Vec<Term> = vec![(&a.qb, m.q, m.yq)];
+    second.extend(choose.map(|i| (&i.wq, m.q, m.iq)));
+    push(d, &second, n, out);
+    let (picks, counts) = (m.picks + (r.chain * m.rows * cfg.reads()) as u32, m.counts + (r.chain * m.rows) as u32);
+    let cap = d.ctx.div_ceil(cfg.block) as u32;
     if let Some(i) = choose {
-        second.push(mv(&i.wq, m.q, m.iq));
-    }
-    push(out, &second);
-    let (picks, counts) = (m.picks + (r.chain * m.rows * cfg.topk) as u32, m.counts + (r.chain * m.rows) as u32);
-    let cap = d.ctx as u32;
-    if let Some(i) = choose {
-        out.push(go(G::Iscore, &[[m.iq, m.iw * 4, i.keys, m.scores], [at.cr, cap, at.cs, 0]], [end.div_ceil(IT), n, 1]));
+        out.push(go(G::Iscore, &[[m.iq, m.iw * 4, i.keys, m.scores], [at.cr, cap, at.cs, 0]], [(end / cfg.block).div_ceil(IT), n, 1]));
     }
     if ix.is_some() {
         // while there are few positions it says so
-        out.push(go(G::Isel, &[[m.scores, picks, counts, 0], [n as u32, cap, at.cr, 1]], [n, 1, 1]));
+        let (to, of) = if cfg.block > 1 { (m.own.blocks, m.own.kr) } else { (picks, at.cr) };
+        out.push(go(G::Isel, &[[m.scores, to, counts, 0], [n as u32, cap, of, 1]], [n, 1, 1]));
+        if cfg.block > 1 && choose.is_some() {
+            out.push(go(G::Ipick, &[[m.own.blocks, picks, counts, at.cr]], [n, 1, 1]));
+            out.push(go(G::Icount, &[[counts, n as u32, 0, 0]], [n.div_ceil(256), 1, 1]));
+        }
     }
     let [nib, sc] = a.kvb;
     out.push(go(G::Qlat, &[[m.yq, nib.seg, nib.w, sc.seg], [sc.w, at.cs, m.ql, 0]], [cfg.nh, n, 1]));
@@ -1132,16 +1231,17 @@ fn attend(d: &Dev, cfg: &Cfg, a: &AttnD, at: &Pass, r: &Reads, out: &mut Vec<Go>
     // the tiles' sums are long: some rows at a time
     for r0 in (0..n).step_by(PARTS) {
         let (rows, row) = (PARTS.min(n - r0), r0 as u32);
-        let wt = (end - (n - r0 - rows)).min(cfg.topk).div_ceil(KT);
+        let wt = (end - (n - r0 - rows)).min(cfg.reads()).div_ceil(KT);
         let nt = wt + if r.first.is_some() { cfg.window / KT } else { 0 };
         out.push(go(
             G::Attn,
-            &[[m.ql + row * (cfg.nh * dl / 4) as u32, r.first.unwrap_or(r.own), r.own, m.part], [picks + row * cfg.topk as u32, counts + row, at.cr + 2 * row, nt as u32], [wt as u32, cfg.window as u32, scale, 0]],
+            &[[m.ql + row * (cfg.nh * dl / 4) as u32, r.first.unwrap_or(r.own), r.own, m.part], [picks + row * cfg.reads() as u32, counts + row, at.cr + 2 * row, nt as u32], [wt as u32, cfg.window as u32, scale, 0]],
             [cfg.nh / 4, rows, nt],
         ));
-        out.push(go(G::Merge, &[[m.part, nib.seg, nib.w, sc.seg], [sc.w, m.o * 4 + row * (cfg.nh * cfg.v) as u32, nt as u32, 0]], [cfg.nh, rows, 1]));
+        let gate = a.gate.as_ref().map_or(FULL, |_| m.own.hg * 4 + row * cfg.nh as u32);
+        out.push(go(G::Merge, &[[m.part, nib.seg, nib.w, sc.seg], [sc.w, m.o * 4 + row * (cfg.nh * cfg.v) as u32, nt as u32, gate]], [cfg.nh, rows, 1]));
     }
-    push(out, &[mv(&a.o, m.o, m.ya)]);
+    push(d, &[(&a.o, m.o, m.ya)], n, out);
 }
 
 /// The rows' keys and values, with `index` the index's keys, from their products into the caches.
@@ -1149,16 +1249,19 @@ fn keys(d: &Dev, cfg: &Cfg, a: &AttnD, at: &Pass, own: u32, index: bool, out: &m
     let (m, n) = (&d.room, at.n);
     let [s, w] = seg(a.kvn);
     out.push(go(G::Bank, &[[m.kv, s, w, own], [at.cr, (cfg.eps as f32).to_bits(), at.cs, 0]], [n, 1, 1]));
-    if let Some(i) = a.ix.as_ref().filter(|_| index) {
+    let Some(i) = a.ix.as_ref().filter(|_| index) else { return };
+    if let Some(b) = &i.blocks {
+        delta::blocks(m, i, b, at, out);
+    } else {
         out.push(go(G::Key, &[[m.ik, i.kn_w.seg, i.kn_w.w, i.kn_b.seg], [i.kn_b.w, i.keys, at.cr, at.cs]], [n, 1, 1]));
     }
 }
 
-/// y = down (silu(gate x) * (up x)).
-fn glu_go(d: &Dev, w: &[Mat; 3], x: u32, y: u32, n: usize, out: &mut Vec<Go>) {
+/// y = down (silu(gate x) * (up x)), the factors within `limit` where there is one.
+fn glu_go(d: &Dev, w: &[Mat; 3], limit: f32, x: u32, y: u32, n: usize, out: &mut Vec<Go>) {
     let (m, inter, dim) = (&d.room, w[2].cols / 4, w[2].rows / 4);
     products(d, &[Mv { m: &w[0], x_f: x, xs_f: dim, y_f: m.g, ys_f: inter }, Mv { m: &w[1], x_f: x, xs_f: dim, y_f: m.u, ys_f: inter }], n, out);
-    out.push(go(G::Silu, &[[m.g, m.u, m.g, (n * inter) as u32]], [(n * inter).div_ceil(256), 1, 1]));
+    out.push(go(G::Silu, &[[m.g, m.u, m.g, (n * inter) as u32], [limit.to_bits(), 0, 0, 0]], [(n * inter).div_ceil(256), 1, 1]));
     products(d, &[Mv { m: &w[2], x_f: m.g, xs_f: inter, y_f: y, ys_f: dim }], n, out);
 }
 
@@ -1171,13 +1274,13 @@ fn ffn(c: &Ctx, d: &mut Dev, cfg: &Cfg, model: &Arc<CmfModel>, li: usize, moe: O
     let (x_out, nw) = next.map_or((FULL, At::default()), |w| (m.x, w));
     let f = match &l.ffn {
         FfnD::Dense(w) => {
-            glu_go(d, w, m.x, m.sh, n, jobs);
+            glu_go(d, w, 0.0, m.x, m.sh, n, jobs);
             jobs.push(norm_go(cfg, at.h, dim / 4, x_out, dim / 4, dim, n, m.sh, nw));
             return Ok(());
         }
         FfnD::Moe(f) => f,
     };
-    let (ml, nk) = (f.at, n * k);
+    let (ml, nk, limit) = (f.at, n * k, f.limit.to_bits());
     jobs.extend(mvs(&[Mv { m: &f.gate, x_f: m.x, xs_f: dim / 4, y_f: m.gate, ys_f: cfg.experts.next_multiple_of(4) / 4 }], n, d.sg));
     jobs.push(go(G::Topk, &[[m.gate * 4, f.bias.seg, f.bias.w, m.pidx], [m.pwt, n as u32, cfg.route_scale.to_bits(), 1]], [n, 1, 1]));
     let last = go(G::Out, &[[at.h, m.y2, m.pwt, m.sh], [nw.seg, nw.w, x_out, 0], [(cfg.eps as f32).to_bits(), 0, 0, 0]], [n, 1, 1]);
@@ -1189,17 +1292,17 @@ fn ffn(c: &Ctx, d: &mut Dev, cfg: &Cfg, model: &Arc<CmfModel>, li: usize, moe: O
     };
     let tiles = |kind: Option<u32>, q4: G, q2: G| [q4, q2].get(kind? as usize).copied();
     let ((ku, ru), (kd, rd)) = (up(d.kinds[0], G::UpQ4, G::UpQ2), up(d.kinds[1], G::DownQ4, G::DownQ2));
-    let many = tiles(d.kinds[0], G::MupQ4, G::MupQ2).zip(tiles(d.kinds[1], G::MdownQ4, G::MdownQ2)).filter(|_| n >= d.many && cfg.experts <= 256);
+    let many = tiles(d.kinds[0], G::MupQ4, G::MupQ2).zip(tiles(d.kinds[1], G::MdownQ4, G::MdownQ2)).filter(|_| n >= d.many);
     if let Some((ku, kd)) = many {
         let grid = |rows: usize| [rows.div_ceil(d.dense[0]), cfg.experts, 1];
         own.push(go(G::Order, &[[m.pidx, nk as u32, m.order, m.spans]], [1, 1, 1]));
-        own.push(go(ku, &[[m.x, m.y1, m.order, m.spans], [f.tab, 0, 0, 0]], grid(cfg.moe_inter)));
+        own.push(go(ku, &[[m.x, m.y1, m.order, m.spans], [f.tab, limit, 0, 0]], grid(cfg.moe_inter)));
         own.push(go(kd, &[[m.y1, m.y2, m.order, m.spans], [f.tab, 0, 0, 0]], grid(dim)));
     } else {
-        own.push(go(ku, &[[m.x, m.y1, m.pidx, f.tab], [0; 4]], [cfg.moe_inter.div_ceil(ru), nk, 1]));
-        own.push(go(kd, &[[m.y1, m.y2, m.pidx, f.tab], [1, 0, 0, 0]], [dim.div_ceil(rd), nk, 1]));
+        own.push(go(ku, &[[m.x, m.y1, m.pidx, f.tab], [limit, 0, 0, 0]], [cfg.moe_inter.div_ceil(ru), nk, 1]));
+        own.push(go(kd, &[[m.y1, m.y2, m.pidx, f.tab], [0, 1, 0, 0]], [dim.div_ceil(rd), nk, 1]));
     }
-    glu_go(d, &f.shared, m.x, m.sh, n, &mut own);
+    glu_go(d, &f.shared, f.limit, m.x, m.sh, n, &mut own);
     if d.bank.all {
         jobs.append(&mut own);
         jobs.push(last);
@@ -1253,7 +1356,7 @@ fn ffn(c: &Ctx, d: &mut Dev, cfg: &Cfg, model: &Arc<CmfModel>, li: usize, moe: O
 
 fn reads(d: &Dev, cfg: &Cfg, vi: usize, kept: &mut usize) -> Reads {
     let (li, cy) = cfg.visits[vi];
-    let has = |l: usize| d.layers[l].attn.ix.is_some();
+    let has = |l: usize| d.layers[l].index().is_some();
     // the picks of the region's `li`: of its last layer with an index, else what the prelude left
     let of = |li: usize| (cfg.prelude..=li).filter(|&l| has(l)).count();
     if cy > 0 {
@@ -1280,10 +1383,10 @@ fn sit(c: &Ctx, d: &mut Dev, cfg: &Cfg, seq: u64, fresh: bool, end: usize, keep:
         (d.talks[seat].hid_at, d.talks[seat].read) = (None, None);
     }
     if let Some(Move { from, to, len }) = moved {
-        let keys = d.layers.iter().chain(d.mtp.iter().map(|m| &m.layer)).filter_map(|l| l.attn.ix.as_ref()).map(|i| (i.keys, cfg.ix_hd / 8));
+        let keys = d.layers.iter().chain(d.mtp.iter().map(|m| &m.layer)).filter_map(LayerD::index).map(|i| (i.keys, cfg.ix_hd / 8));
         // a copy must not read what it has written
         let step = if to < from { len.min(from - to) } else { len };
-        for (p, row) in d.banks.iter().map(|&b| (b, (cfg.lora + cfg.rope) / 8)).chain(keys) {
+        for (p, row) in d.banks.iter().filter(|&&b| b != FULL).map(|&b| (b, (cfg.lora + cfg.rope) / 8)).chain(keys) {
             for i in (0..len).step_by(step.max(1)) {
                 let n = step.min(len - i) * row;
                 d.jobs.push(go(G::Move, &[[p + ((to + i) * row) as u32, p + ((from + i) * row) as u32, n as u32, 0]], [n.div_ceil(256), 1, 1]));
@@ -1301,7 +1404,7 @@ fn part(d: &Dev, seat: usize, pos0: usize, n: usize, first: u32) -> Part {
 }
 
 /// The rows of `parts` on their way to the card.
-fn lay(c: &Ctx, d: &Dev, parts: &[Part], rows: &[f32], cs: &[f32]) -> Res<Pass> {
+fn lay(c: &Ctx, d: &Dev, cfg: &Cfg, parts: &[Part], rows: &[f32], cs: &[f32]) -> Res<Pass> {
     let m = &d.room;
     let of = |low: bool| -> Vec<u32> {
         let at = |p: &Part, i: usize| match (low, p.before) {
@@ -1316,8 +1419,12 @@ fn lay(c: &Ctx, d: &Dev, parts: &[Part], rows: &[f32], cs: &[f32]) -> Res<Pass> 
     c.queue.write_buffer(&d.a, m.cs as u64 * 16, bytemuck::cast_slice(cs));
     c.queue.write_buffer(&d.u, m.cr as u64 * 4, bytemuck::cast_slice(&of(false)));
     c.queue.write_buffer(&d.u, m.mcr as u64 * 4, bytemuck::cast_slice(&of(true)));
+    if delta::own(cfg) {
+        m.own.tell(c, d, cfg, parts);
+    }
     let end = parts.iter().map(|p| p.pos0 + p.n).max().ok_or("a pass of nobody")?;
-    Ok(Pass { h: m.h, cs: m.cs, cr: m.cr, end, n: parts.iter().map(|p| p.n).sum() })
+    let whole = parts.iter().any(|p| (p.pos0 + p.n) / cfg.block > p.pos0 / cfg.block);
+    Ok(Pass { h: m.h, cs: m.cs, cr: m.cr, end, n: parts.iter().map(|p| p.n).sum(), talks: parts.len(), whole })
 }
 
 /// The draft layer's input rows from the embeddings `e` and the hidden rows `h`, into its stream.
@@ -1351,7 +1458,7 @@ fn read_along(d: &mut Dev, cfg: &Cfg, at: &Pass, parts: &[Part], out: &mut Vec<G
         return;
     }
     draft_in(d, cfg, m, r.emb, r.hid, n, out);
-    let a = &m.layer.attn;
+    let Some(a) = m.layer.latent() else { return };
     let mut list = vec![Mv { m: &a.kva, x_f: r.x, xs_f: dim / 4, y_f: r.kv, ys_f: a.kva.rows / 4 }];
     if let Some(i) = &a.ix {
         list.push(Mv { m: &i.wk, x_f: r.x, xs_f: dim / 4, y_f: r.ik, ys_f: i.wk.rows / 4 });
@@ -1385,7 +1492,10 @@ fn run(c: &Ctx, d: &mut Dev, m: &Model, at: &Pass, parts: &[Part], wants: &[(usi
             jobs.push(copy(d.room.start, at.h, n * dim));
         }
         let l = &d.layers[li];
-        attend(d, cfg, &l.attn, at, &reads(d, cfg, vi, &mut kept), &mut jobs);
+        match &l.mix {
+            MixD::Latent(a) => attend(d, cfg, a, at, &reads(d, cfg, vi, &mut kept), &mut jobs),
+            MixD::Delta(x) => delta::go_through(d, cfg, x, at, &mut jobs),
+        }
         jobs.push(norm_go(cfg, at.h, dim4, d.room.x, dim4, dim, n, d.room.ya, l.post_norm));
         let next = cfg.visits.get(vi + 1).map_or(d.norm, |&(l, _)| d.layers[l].in_norm);
         let ends = cfg.region > 0 && li + 1 == cfg.prelude + cfg.region;
@@ -1437,6 +1547,12 @@ fn together(c: &Ctx, d: &mut Dev, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<
     for (i, (_, s)) in batch.iter().enumerate() {
         // one that has lost its seat meanwhile is told so, and reads its text again
         if let Some(seat) = sit(c, d, cfg, s.seq, s.pos0 == 0, s.end, &keep)? {
+            if !d.stands.go(c, &d.s, seat, s.pos0) {
+                // its keys alone are no use
+                d.seats.leave(s.seq);
+                *HELD.lock().unwrap() = d.seats.held();
+                continue;
+            }
             seats.push(seat);
             whose.push(i);
             rows.extend_from_slice(&s.rows);
@@ -1449,7 +1565,7 @@ fn together(c: &Ctx, d: &mut Dev, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<
     }
     // where their caches begin, when all of them sit
     let parts: Vec<Part> = whose.iter().zip(seats).map(|(&i, seat)| (&batch[i].1, seat)).map(|(s, seat)| part(d, seat, s.pos0, s.n, s.first)).collect();
-    let at = lay(c, d, &parts, &rows, &cs)?;
+    let at = lay(c, d, cfg, &parts, &rows, &cs)?;
     let mut r = 0;
     let wants: Vec<(usize, usize)> = whose
         .iter()
@@ -1460,6 +1576,9 @@ fn together(c: &Ctx, d: &mut Dev, m: &Model, batch: &[(u64, Asked)]) -> Res<Vec<
         })
         .collect();
     let l = run(c, d, m, &at, &parts, &wants)?;
+    for (&i, p) in whose.iter().zip(&parts) {
+        d.stands.went(c, &d.s, p.seat, p.pos0 + p.n, batch[i].1.mark)?;
+    }
     let mut told = 0;
     for (&i, &(_, w)) in whose.iter().zip(&wants) {
         out[i] = Ok(l[told * vocab..(told + w) * vocab].to_vec());
@@ -1591,13 +1710,13 @@ fn draft_step(c: &Ctx, d: &mut Dev, g: &Globals, cfg: &Cfg, token: u32, pos: usi
     // its keys lie at the position of the hidden row
     c.queue.write_buffer(&d.u, d.room.mcr as u64 * 4, bytemuck::cast_slice(&[base as u32, (pos + j - 1) as u32]));
     let own = *d.banks.last().ok_or("no bank")?;
-    let chain = 1 + (cfg.prelude..cfg.prelude + cfg.region).filter(|&l| d.layers[l].attn.ix.is_some()).count();
+    let chain = 1 + (cfg.prelude..cfg.prelude + cfg.region).filter(|&l| d.layers[l].index().is_some()).count();
     let vocab = d.head.rows;
     let m = d.mtp.as_ref().ok_or("no draft layer")?;
-    let at = Pass { h: d.room.mh, cs: d.room.mcs, cr: d.room.mcr, end: pos + j, n: 1 };
+    let at = Pass { h: d.room.mh, cs: d.room.mcs, cr: d.room.mcr, end: pos + j, n: 1, talks: 1, whole: false };
     // the first draft's hidden row is the stack's, the others' the layer's own, left in x
     draft_in(d, cfg, m, d.room.emb, if j == 0 { d.room.hid } else { d.room.x }, 1, &mut jobs);
-    attend(d, cfg, &m.layer.attn, &at, &Reads { own, first: None, chain, choose: true }, &mut jobs);
+    attend(d, cfg, m.layer.latent().ok_or("a draft layer without its keys")?, &at, &Reads { own, first: None, chain, choose: true }, &mut jobs);
     jobs.push(norm_go(cfg, at.h, dim4, d.room.x, dim4, dim, 1, d.room.ya, m.layer.post_norm));
     let next = m.norm;
     ffn(c, d, cfg, &g.model, d.layers.len(), moe, &at, Some(next), &mut jobs)?;
@@ -1662,8 +1781,15 @@ mod tests {
             axes: vec![0; 32],
             invf: vec![1.0; 32],
             visits: vec![(0, 0), (1, 0), (1, 1)],
+            block: 1,
+            groups: (1, 1),
+            kda: None,
         };
-        for (what, src) in [("base", source(&cfg, 9, true, true)), ("no subgroups", source(&cfg, 9, false, false)), ("matrix units", unit_source(&cfg, 9, true))] {
+        // Ling-3.3-flash's
+        let kda = crate::linear_core::KdaCfg { num_heads: 64, head_k_dim: 128, head_v_dim: 128, conv_kernel: 4, hidden_size: 4096, rms_eps: 1e-6 };
+        let ling = Cfg { dim: 4096, nope: 128, v: 128, q_lora: 1536, block: 4, experts: 512, groups: (8, 4), moe_inter: 1280, kda: Some(kda), ..cfg.clone() };
+        let texts = [&cfg, &ling].into_iter().flat_map(|c| [("base", source(c, 1000, 9, true, true)), ("no subgroups", source(c, 1000, 9, false, false)), ("matrix units", unit_source(c, 9, true))]);
+        for (what, src) in texts {
             let m = wgpu::naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{what}: {}", e.emit_to_string(&src)));
             let mut v = wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all());
             v.validate(&m).unwrap_or_else(|e| panic!("{what}: {}", e.emit_to_string(&src)));
