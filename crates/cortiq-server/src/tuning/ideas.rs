@@ -104,7 +104,8 @@ fn room(f: &Facts, p: &Engine, model: u64) -> Option<(u64, u64)> {
         have = f.card_limit_mb?.min(cap);
     }
     let slots = if f.size.single_gpu_slot { 1 } else { p.slots.unwrap_or(1) as u64 };
-    let state = (f.size.kv_bytes_per_token * p.context.unwrap_or(f.context) as u64 + f.size.fixed_state_bytes) * slots;
+    let contexts = if f.size.shared_contexts > 0 { slots.min(f.size.shared_contexts) } else { slots };
+    let state = f.size.kv_bytes_per_token * p.context.unwrap_or(f.context) as u64 * contexts + f.size.fixed_state_bytes * slots;
     Some((model + state + (1 << 30), have << 20))
 }
 

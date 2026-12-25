@@ -4521,9 +4521,9 @@ pub fn glm_loop_stats() -> Option<([u64; 3], usize, usize)> {
     if selected() { hyb::glm_loop::stats() } else { None }
 }
 
-/// Mistral 5 / NemoChonk (`mistral_large5`) call on the card (`hyb::nemochonk`); `false` leaves the host to run it.
+/// Mistral 5 / NemoChonk (`mistral_large5`) call on the card (`hyb::nemochonk`).
 #[allow(clippy::too_many_arguments)]
-pub fn nemochonk_forward(
+pub(crate) fn nemochonk_forward(
     g: &crate::nemochonk::Globals,
     layers: &[crate::nemochonk::Layer],
     cfg: &crate::nemochonk::Cfg,
@@ -4533,29 +4533,31 @@ pub fn nemochonk_forward(
     want: bool,
     logits: &mut Vec<f32>,
     media: Option<&crate::nemochonk_vision::Media>,
-) -> bool {
-    selected() && hyb::nemochonk::forward(g, layers, cfg, id, ids, pos, want, logits, media)
+) -> Result<(), crate::glm_loop::No> {
+    if !selected() {
+        return Err(crate::glm_loop::No::Card);
+    }
+    hyb::nemochonk::forward(g, layers, cfg, id, ids, pos, want, logits, media)
 }
 
-/// A NemoChonk draft verify on the card.
-#[allow(clippy::too_many_arguments)]
-pub fn nemochonk_spec_verify(
+/// A NemoChonk round: the token at hand and its drafts, with those of other conversations.
+pub(crate) fn nemochonk_round(
     g: &crate::nemochonk::Globals,
     layers: &[crate::nemochonk::Layer],
     cfg: &crate::nemochonk::Cfg,
-    id: u64,
-    ids: &[u32],
-    pos: usize,
-    greedy_only: bool,
-    out_ids: &mut Vec<u32>,
-    out_logits: &mut crate::nemochonk::LogitRows,
-    media: Option<&crate::nemochonk_vision::Media>,
-) -> bool {
-    selected() && hyb::nemochonk::spec_verify(g, layers, cfg, id, ids, pos, greedy_only, out_ids, out_logits, media)
+    round: crate::nemochonk::Round,
+) -> Result<crate::nemochonk::Check, crate::glm_loop::No> {
+    if !selected() {
+        return Err(crate::glm_loop::No::Card);
+    }
+    hyb::nemochonk::round(g, layers, cfg, round)
 }
 
-pub fn nemochonk_spec_restore(cfg: &crate::nemochonk::Cfg, id: u64, keep: usize) -> bool {
-    selected() && hyb::nemochonk::spec_restore(cfg, id, keep)
+/// The first `keep` rows of the last round of conversation `id` hold.
+pub(crate) fn nemochonk_drew(g: &crate::nemochonk::Globals, layers: &[crate::nemochonk::Layer], cfg: &crate::nemochonk::Cfg, id: u64, keep: usize) {
+    if selected() {
+        hyb::nemochonk::drew(g, layers, cfg, id, keep);
+    }
 }
 
 #[doc(hidden)]
@@ -4563,42 +4565,9 @@ pub fn nemochonk_cache_stats() -> (u64, u64, u64, u64) {
     if selected() { hyb::nemochonk::cache_stats() } else { (0, 0, 0, 0) }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn nemochonk_mtp_draft(
-    g: &crate::nemochonk::Globals,
-    cfg: &crate::nemochonk::Cfg,
-    id: u64,
-    anchor_tok: u32,
-    next_pos: usize,
-    k: usize,
-    go_on: f32,
-    out_drafts: &mut Vec<(u32, f32)>,
-) -> bool {
-    selected() && hyb::nemochonk::mtp_draft(g, cfg, id, anchor_tok, next_pos, k, go_on, out_drafts)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn nemochonk_mtp_commit(
-    g: &crate::nemochonk::Globals,
-    cfg: &crate::nemochonk::Cfg,
-    id: u64,
-    pos0: usize,
-    ids: &[u32],
-    a: usize,
-    drafted_by_mtp: bool,
-    media: Option<&crate::nemochonk_vision::Media>,
-) -> bool {
-    selected() && hyb::nemochonk::mtp_commit(g, cfg, id, pos0, ids, a, drafted_by_mtp, media)
-}
-
 /// Does the card hold this NemoChonk conversation's caches?
 pub fn nemochonk_holds(id: u64) -> bool {
     selected() && hyb::nemochonk::holds(id)
-}
-
-/// A new NemoChonk sequence on the card.
-pub fn nemochonk_reset(id: u64) {
-    hyb::nemochonk::reset(id);
 }
 
 /// Resident FP16 Tensor-Core Pixtral ViT forward pass on the card with highest free VRAM.

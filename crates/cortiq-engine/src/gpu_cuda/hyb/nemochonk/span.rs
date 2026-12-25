@@ -106,9 +106,20 @@ fn largest(layers: &[Layer]) -> (usize, usize) {
 /// The experts in the host's memory pinned for every card, so that the bus takes them from where they are.
 pub(super) fn pin(model: &std::sync::Arc<cortiq_core::CmfModel>) {
     let Some(c) = super::super::super::ctx() else { return };
-    // 1: for every card's context; 2: for their threads as well; 8: the cards only read them
+    // 1: for every card's context; 2: for their threads as well; 8: the cards only read them, but for the shelf, where a card
+    // lays back the experts that leave it
+    let flags = 1 | 2 | if crate::expert_shelf::of(model.uid()).is_some() { 0 } else { 8 };
     let pin = move |at: *mut u8, len: usize| {
-        c.current().is_ok() && unsafe { cs::cuMemHostRegister_v2(at.cast(), len, 1 | 2 | 8) } == cs::cudaError_enum::CUDA_SUCCESS
+        if let Err(e) = c.current() {
+            tracing::warn!("pin_experts: cuCtxSetCurrent failed: {e}");
+            return false;
+        }
+        let rc = unsafe { cs::cuMemHostRegister_v2(at.cast(), len, flags) };
+        if rc != cs::cudaError_enum::CUDA_SUCCESS {
+            tracing::warn!("pin_experts: cuMemHostRegister_v2({len} bytes, flags={flags}) failed: {rc:?}");
+            return false;
+        }
+        true
     };
     crate::nemochonk_host::pin_experts(model.uid(), pin, |at| {
         if let Some(c) = super::super::super::ctx() {
@@ -570,8 +581,9 @@ impl Span {
             pidx: pools[0].prompt(c, cfg.top_k * 4, s)?,
             pwt: pools[0].prompt(c, cfg.top_k * 4, s)?,
             extra: pools[0].prompt(c, lat_dim * 4, s)?,
-            at: Buf::direct(s.div_ceil(d.rows) * 8 + 64)?,
-            parts: Buf::direct(s.div_ceil(d.rows) * d.rows.div_ceil(score_rows(d.rows)) * 8 + 64)?,
+            // a conversation begins a block of its own
+            at: Buf::direct((s.div_ceil(d.rows) + talks::talks()) * 8 + 64)?,
+            parts: Buf::direct((s.div_ceil(d.rows) + talks::talks()) * d.rows.div_ceil(score_rows(d.rows)) * 8 + 64)?,
             accs: buf_direct_slice(&accs)?,
             host: HostArena::new(nk * 8 + s * lat_dim * 8)?,
             routed: event()?,
@@ -1456,10 +1468,11 @@ unsafe fn send(c: &Ctx, d: &Dev, tp: &Tp4Set, done: &[cs::CUevent], to: &dyn Fn(
     unsafe { tp.send_big(c, &d.remotes, d.ev_tp, &|card| done[card - 1], to, x16, cols, n) }
 }
 
-/// `n` rows of side `s` at position `pos` through layer `l`'s mixer into `d.mix_out`; `cr`: where their position
+/// The rows of block `bl` on side `s` through layer `l`'s mixer into `d.mix_out`; `cr`: where their position
 /// and number are, `parts`: where those of their parts are.
 #[allow(clippy::too_many_arguments)]
-unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts: u64, pos: usize, n: usize, s: &Side, sent: Option<&[cs::CUevent]>) -> Res<()> {
+unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts: u64, bl: &Seg, s: &Side, sent: Option<&[cs::CUevent]>) -> Res<()> {
+    let (pos, n) = (bl.pos, bl.n);
     let end = pos + n;
     let (f, hfx) = (&d.fx, &d.hfx);
     let (n_i, dim_i, nul) = (n as i32, cfg.dim as i32, 0u64);
@@ -1469,6 +1482,11 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
         match &l.mixer {
             MixerD::Gdp(g) => {
                 let (qkh, vh, nh) = (cfg.gdp_qk_heads, cfg.gdp_v_heads, cfg.gdp_nh);
+                let hist = cfg.gdp_conv_k.saturating_sub(1) * 4;
+                let own = |b: &Buf, bytes: usize| b.ptr + (bl.seat * bytes) as u64;
+                let (conv_q, conv_k) = (own(&g.conv_q, qkh * cfg.gdp_qk_hd * hist), own(&g.conv_k, qkh * nh * cfg.gdp_qk_hd * hist));
+                let conv_v = own(&g.conv_v, vh * nh * cfg.gdp_v_hd * hist);
+                let state = own(&g.s, vh * cfg.gdp_v_hd * cfg.gdp_qk_hd * 4);
                 let (qkh_i, vh_i, nh_i) = (qkh as i32, vh as i32, nh as i32);
                 project(c, d, b, &g.proj, s, sent, cfg.dim, n)?;
                 gemm32(c, 1.0, g.w_decay.ptr, vh, cfg.dim, s.x, n, d.decay_raw.ptr)?;
@@ -1488,17 +1506,17 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
                         kargs!(
                             s.q,
                             g.q_conv.ptr,
-                            g.conv_q.ptr,
+                            conv_q,
                             d.qc_f.ptr,
                             qd_i,
                             s.k,
                             g.k_conv.ptr,
-                            g.conv_k.ptr,
+                            conv_k,
                             d.kc_f.ptr,
                             kd_i,
                             s.v,
                             g.v_conv.ptr,
-                            g.conv_v.ptr,
+                            conv_v,
                             d.vc_f.ptr,
                             vd_i,
                             n_i,
@@ -1510,7 +1528,7 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
                         (all.div_ceil(256) as u32, 1),
                         256,
                         0,
-                        kargs!(s.q, g.conv_q.ptr, qd_i, s.k, g.conv_k.ptr, kd_i, s.v, g.conv_v.ptr, vd_i, n_i, ck_i),
+                        kargs!(s.q, conv_q, qd_i, s.k, conv_k, kd_i, s.v, conv_v, vd_i, n_i, ck_i),
                     )?;
                     lap(c, 2, &mut t)?;
                     c.launch(
@@ -1528,7 +1546,7 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
                             g.a_log.ptr,
                             g.dt_bias.ptr,
                             g.o_norm.ptr,
-                            g.s.ptr,
+                            state,
                             b.m16.ptr,
                             n_i,
                             qkh_i,
@@ -1547,17 +1565,17 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
                         kargs!(
                             s.q,
                             g.q_conv.ptr,
-                            g.conv_q.ptr,
+                            conv_q,
                             d.qc_f.ptr,
                             qd_i,
                             s.k,
                             g.k_conv.ptr,
-                            g.conv_k.ptr,
+                            conv_k,
                             d.kc_f.ptr,
                             kd_i,
                             s.v,
                             g.v_conv.ptr,
-                            g.conv_v.ptr,
+                            conv_v,
                             d.vc_f.ptr,
                             vd_i,
                             n_i,
@@ -1579,7 +1597,7 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
                             g.a_log.ptr,
                             g.dt_bias.ptr,
                             g.o_norm.ptr,
-                            g.s.ptr,
+                            state,
                             d.gdp_o.ptr,
                             nul,
                             nul,
@@ -1601,6 +1619,8 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
             MixerD::Dsa(ds) => {
                 let (q_dim, kv_dim) = (cfg.mqa_heads * cfg.mqa_hd, cfg.mqa_kv_heads * cfg.mqa_hd);
                 let (cap_i, ix_eps) = (d.held.positions as i32, cfg.ix_eps as f32);
+                let own = |b: &Buf, width: usize| b.ptr + (bl.base * width * 2) as u64;
+                let (k_cache, v_cache) = (own(&ds.k_cache, kv_dim), own(&ds.v_cache, kv_dim));
                 project(c, d, b, &ds.qkv, s, sent, cfg.dim, n)?;
                 lap(c, 5, &mut t)?;
                 let sparse = ds.use_sparse && ds.indexer.is_some() && end > cfg.ix_topk;
@@ -1626,14 +1646,14 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
                     )?;
                 }
                 let (hd_i, has_i, ik, ik_cache) =
-                    ds.indexer.as_ref().map_or((0i32, 0i32, nul, nul), |ix| (ihd_i, 1, d.ik_n_f.ptr, ix.ik_cache.ptr));
+                    ds.indexer.as_ref().map_or((0i32, 0i32, nul, nul), |ix| (ihd_i, 1, d.ik_n_f.ptr, own(&ix.ik_cache, cfg.ix_hd)));
                 let kv_i = kv_dim as i32;
                 c.launch(
                     f.dsa_kv_put,
                     ((n * kv_dim.max(cfg.ix_hd)).div_ceil(256) as u32, 1),
                     256,
                     0,
-                    kargs!(s.mk, s.mv, ik, ds.k_cache.ptr, ds.v_cache.ptr, ik_cache, cr, n_i, kv_i, hd_i, has_i),
+                    kargs!(s.mk, s.mv, ik, k_cache, v_cache, ik_cache, cr, n_i, kv_i, hd_i, has_i),
                 )?;
                 if let Some(ix) = ds.indexer.as_ref().filter(|_| sparse) {
                     let scale = ((cfg.ix_nh * cfg.ix_hd) as f32).sqrt().recip();
@@ -1653,7 +1673,7 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
                             let end = pos + r0 + k;
                             for p0 in (0..end).step_by(KEYS) {
                                 let m = KEYS.min(end - p0);
-                                let keys = ix.ik_cache.ptr + (p0 * cfg.ix_hd * 2) as u64;
+                                let keys = ik_cache + (p0 * cfg.ix_hd * 2) as u64;
                                 gemm16(c.blas, keys, m, cfg.ix_hd, q, cfg.ix_hd, k * cfg.ix_nh, t.is.ptr, m)?;
                                 let (p0_i, m_i) = (p0 as i32, m as i32);
                                 c.launch(
@@ -1673,7 +1693,7 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
                                 kargs!(
                                     at(&d.iq_f, cfg.ix_nh * cfg.ix_hd),
                                     at(&d.iw_f, cfg.ix_nh),
-                                    ix.ik_cache.ptr,
+                                    ik_cache,
                                     d.ix_scores.ptr,
                                     cr,
                                     k_i,
@@ -1706,7 +1726,7 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
                             ((topk / 8) as u32, m as u32),
                             256,
                             0,
-                            kargs!(ds.k_cache.ptr, ds.v_cache.ptr, sel, cnt, cr, t.k.ptr, t.v.ptr, t0_i, topk_i, sparse_i),
+                            kargs!(k_cache, v_cache, sel, cnt, cr, t.k.ptr, t.v.ptr, t0_i, topk_i, sparse_i),
                         )?;
                         let (q, o) = (t.q.ptr + (t0 * q_dim * 2) as u64, t.o.ptr + (t0 * q_dim * 4) as u64);
                         let scale = (hd as f32).sqrt().recip();
@@ -1723,8 +1743,8 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
                         0,
                         kargs!(
                             s.mq,
-                            ds.k_cache.ptr,
-                            ds.v_cache.ptr,
+                            k_cache,
+                            v_cache,
                             d.sel_pos.ptr,
                             d.sel_cnt.ptr,
                             b.m16.ptr,
@@ -1744,8 +1764,8 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
                         0,
                         kargs!(
                             s.mq,
-                            ds.k_cache.ptr,
-                            ds.v_cache.ptr,
+                            k_cache,
+                            v_cache,
                             d.sel_pos.ptr,
                             d.sel_cnt.ptr,
                             d.dsa_o.ptr,
@@ -1769,48 +1789,83 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
     }
 }
 
-/// The span's rows `emb` (at position `pos0`) through all layers; the last row's logits into `d.logits` when `want`. The
-/// streams it leaves are in [`Span::streams`].
-pub(super) unsafe fn run(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, emb: &[f32], pos0: usize, want: bool) -> Res<()> {
-    let (sp, b) = (d.span.as_ref().ok_or("no span")?, d.big.as_ref().ok_or("no blocks")?);
-    let (dim, nr, k, lat_dim) = (cfg.dim, cfg.num_residuals, cfg.top_k, cfg.latent_dim);
-    let n = emb.len() / dim;
-    let (f, hfx, eps, nul) = (&d.fx, &d.hfx, cfg.eps as f32, 0u64);
-    let (dim_i, nr_i, lat_i) = (dim as i32, nr as i32, lat_dim as i32);
-    let t_all = std::time::Instant::now();
-    if let Some(e) = d.keeper.as_ref().and_then(|k| k.failed.lock().unwrap().take()) {
-        return Err(e);
-    }
-    // the cards' job tables as the last uploads leave them
+/// Nothing runs on any card, and the cards' job tables are as the last uploads leave them.
+pub(super) fn still(c: &Ctx, d: &Dev) -> Res<()> {
     for rm in &d.remotes {
         let _on = super::super::super::CardGuard::enter(rm.c);
         rm.c.sync()?;
     }
-    c.sync()?;
+    c.sync()
+}
 
-    // the blocks the first card takes the rows in
-    let blocks: Vec<(usize, usize)> = (0..n).step_by(d.rows).map(|r0| (r0, d.rows.min(n - r0))).collect();
-    let at: Vec<[i32; 2]> = blocks.iter().map(|&(r0, n)| [(pos0 + r0) as i32, n as i32]).collect();
+/// The span's rows `emb`, those of `segs`, through all layers. The streams it leaves are in [`Span::streams`]. `between` two
+/// layers the cards may do something else: only the streams have to stay.
+pub(super) unsafe fn run(c: &Ctx, d: &mut Dev, layers: &[Layer], cfg: &Cfg, emb: &[f32], segs: &[Seg], between: &mut dyn FnMut(&mut Dev) -> Res<()>) -> Res<()> {
+    let t_all = std::time::Instant::now();
+    let n = emb.len() / cfg.dim;
+    still(c, d)?;
+    // the blocks the first card takes the rows in, each of one conversation
+    let most = d.rows;
+    let blocks: Vec<Seg> = segs
+        .iter()
+        .flat_map(|s| (0..s.n).step_by(most).map(move |r| Seg { row: s.row + r, n: most.min(s.n - r), pos: s.pos + r, ..*s }))
+        .collect();
+    unsafe { begin(c, d, cfg, emb, &blocks)? };
+    for li in 0..d.layers.len() {
+        if li > 0 {
+            between(d)?;
+            if std::mem::take(&mut d.mixed) {
+                still(c, d)?;
+            }
+        }
+        unsafe { layer(c, d, layers, cfg, &blocks, n, li)? };
+    }
+    report(c, n, t_all)
+}
+
+/// The rows' embeddings as the streams of the first layer, and where the blocks and their parts stand.
+unsafe fn begin(c: &Ctx, d: &Dev, cfg: &Cfg, emb: &[f32], blocks: &[Seg]) -> Res<()> {
+    let sp = d.span.as_ref().ok_or("no span")?;
+    let (f, dim, nr) = (&d.fx, cfg.dim, cfg.num_residuals);
+    let (dim_i, nr_i) = (dim as i32, nr as i32);
+    let at: Vec<[i32; 2]> = blocks.iter().map(|b| [b.pos as i32, b.n as i32]).collect();
     let (step, per) = (score_rows(d.rows), d.rows.div_ceil(score_rows(d.rows)));
     let mut parts = vec![[0i32; 2]; blocks.len() * per];
-    for (i, &(r0, n)) in blocks.iter().enumerate() {
-        for (j, s) in (0..n).step_by(step).enumerate() {
-            parts[i * per + j] = [(pos0 + r0 + s) as i32, step.min(n - s) as i32];
+    if at.len() * 8 > sp.at.bytes || parts.len() * 8 > sp.parts.bytes {
+        return Err(format!("{} blocks in a span", blocks.len()));
+    }
+    for (i, b) in blocks.iter().enumerate() {
+        for (j, s) in (0..b.n).step_by(step).enumerate() {
+            parts[i * per + j] = [(b.pos + s) as i32, step.min(b.n - s) as i32];
         }
     }
-    let row = |b: &Buf, r0: usize, len: usize| b.ptr + (r0 * len * 4) as u64;
-    let st_at = |r0: usize| row(&sp.streams, r0, nr * dim);
     unsafe {
         cu::memcpy_htod_async(sp.at.ptr, &at, c.stream).map_err(derr)?;
         cu::memcpy_htod_async(sp.parts.ptr, &parts, c.stream).map_err(derr)?;
-        for &(r0, n) in &blocks {
-            cu::memcpy_htod_async(d.emb.ptr, &emb[r0 * dim..(r0 + n) * dim], c.stream).map_err(derr)?;
-            let n_i = n as i32;
-            c.launch(f.wide_init, ((n * nr * dim).div_ceil(256) as u32, 1), 256, 0, kargs!(d.emb.ptr, st_at(r0), n_i, dim_i, nr_i))?;
+        for b in blocks {
+            cu::memcpy_htod_async(d.emb.ptr, &emb[b.row * dim..(b.row + b.n) * dim], c.stream).map_err(derr)?;
+            let (n_i, to) = (b.n as i32, sp.streams.ptr + (b.row * nr * dim * 4) as u64);
+            c.launch(f.wide_init, ((b.n * nr * dim).div_ceil(256) as u32, 1), 256, 0, kargs!(d.emb.ptr, to, n_i, dim_i, nr_i))?;
         }
     }
+    Ok(())
+}
+
+/// The `n` rows of `segs` through layer `li`.
+unsafe fn layer(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, segs: &[Seg], n: usize, li: usize) -> Res<()> {
+    let (sp, b) = (d.span.as_ref().ok_or("no span")?, d.big.as_ref().ok_or("no blocks")?);
+    let (dim, nr, k, lat_dim) = (cfg.dim, cfg.num_residuals, cfg.top_k, cfg.latent_dim);
+    let (f, hfx, eps, nul) = (&d.fx, &d.hfx, cfg.eps as f32, 0u64);
+    let (dim_i, nr_i, lat_i) = (dim as i32, nr as i32, lat_dim as i32);
+    if let Some(e) = d.keeper.as_ref().and_then(|k| k.failed.lock().unwrap().take()) {
+        return Err(e);
+    }
+    let blocks: Vec<(usize, usize)> = segs.iter().map(|s| (s.row, s.n)).collect();
+    let per = d.rows.div_ceil(score_rows(d.rows));
+    let row = |b: &Buf, r0: usize, len: usize| b.ptr + (r0 * len * 4) as u64;
+    let st_at = |r0: usize| row(&sp.streams, r0, nr * dim);
     let wt = if dim % 4 == 0 { dim / 4 } else { dim };
-    for (li, (l, l_cpu)) in d.layers.iter().zip(layers).enumerate() {
+    let (l, l_cpu) = (&d.layers[li], &layers[li]);
         let moe = match (&l.ffn, &l_cpu.ffn) {
             (FfnD::Moe(m), FfnBlock::Moe(m_cpu)) => Some((&**m, m_cpu)),
             _ => None,
@@ -1925,7 +1980,7 @@ pub(super) unsafe fn run(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, emb: &[f
                 let s = &sides[i % 2];
                 let sent = ahead.map(|a| &a.projected[i % 2][..]);
                 unsafe {
-                    mixer(c, d, b, l, cfg, sp.at.ptr + (i * 8) as u64, sp.parts.ptr + (i * per * 8) as u64, pos0 + r0, n, s, sent)?;
+                    mixer(c, d, b, l, cfg, sp.at.ptr + (i * 8) as u64, sp.parts.ptr + (i * per * 8) as u64, &segs[i], s, sent)?;
                     let (Some(ffn_wr), Some(post_norm)) = (&l.ffn_wr, &l.post_norm) else {
                         c.launch(
                             f.wide_write,
@@ -2023,8 +2078,7 @@ pub(super) unsafe fn run(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, emb: &[f
             Ok(())
         };
         let Some((m, m_cpu)) = moe else {
-            mix()?;
-            continue;
+            return mix();
         };
         let x = Shared { d, sp, m, m_cpu, cfg, li, n };
         let extra = std::thread::scope(|s| {
@@ -2065,10 +2119,11 @@ pub(super) unsafe fn run(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, emb: &[f
             c.sync()?;
         }
         took(5, t);
-    }
-    if want {
-        unsafe { read_out(c, d, cfg, sp.streams.ptr, n - 1, 1)? };
-    }
+    Ok(())
+}
+
+/// What a span of `n` rows took.
+fn report(c: &Ctx, n: usize, t_all: std::time::Instant) -> Res<()> {
     if prof() {
         c.sync()?;
         let ms: Vec<f64> = SPAN_NS.iter().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e6).collect();

@@ -911,6 +911,23 @@ fn forward_token_cpu(
 }
 
 #[cfg(any(feature = "cuda", feature = "gpu"))]
+/// `ids` at `pos` of a conversation on the card in one pass.
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+fn check_rows(
+    g: &cortiq_engine::nemochonk::Globals,
+    layers: &[cortiq_engine::nemochonk::Layer],
+    cfg: &cortiq_engine::nemochonk::Cfg,
+    seq: u64,
+    pos: usize,
+    ids: &[u32],
+    greedy: bool,
+) -> cortiq_engine::nemochonk::Check {
+    let round = cortiq_engine::nemochonk::Round { seq, pos, ids: ids.to_vec(), own: 0, fixed: false, greedy };
+    let said = cortiq_engine::gpu::nemochonk_round(g, layers, cfg, round).expect("a pass");
+    assert_eq!(said.ids, ids);
+    said
+}
+
 fn max_diff(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
@@ -1039,84 +1056,40 @@ fn gpu_matches_cpu_q8_2f() {
             forward_token_cpu(&g, &layers, &cfg, &mut st_cpu_rb, tid, 12 + i, &mut cpu_after_rb, i + 1 == tail.len());
         }
 
-        let st_gpu_sp = State::new(&layers, &cfg);
-        let ok_pref = cortiq_engine::gpu::nemochonk_forward(
-            &g,
-            &layers,
-            &cfg,
-            st_gpu_sp.sequence_id,
-            prefix,
-            0,
-            false,
-            &mut tmp_l,
-            None,
-        );
-        assert!(ok_pref, "{name}: GPU spec prefix failed");
-        let mut dev_ids = Vec::new();
-        let mut spec_logits = cortiq_engine::nemochonk::LogitRows::default();
-        let ok_sv = cortiq_engine::gpu::nemochonk_spec_verify(
-            &g,
-            &layers,
-            &cfg,
-            st_gpu_sp.sequence_id,
-            spec_batch,
-            prefix.len(),
-            false,
-            &mut dev_ids,
-            &mut spec_logits,
-            None,
-        );
-        assert!(ok_sv, "{name}: GPU spec_verify failed");
+        let mut spec_logits = Vec::new();
+        let st_gpu_sp = [State::new(&layers, &cfg), State::new(&layers, &cfg)].map(|s| s.sequence_id);
+        for id in st_gpu_sp {
+            let ok = cortiq_engine::gpu::nemochonk_forward(&g, &layers, &cfg, id, prefix, 0, false, &mut tmp_l, None);
+            assert!(ok, "{name}: GPU spec prefix failed");
+            if id == st_gpu_sp[1] {
+                continue;
+            }
+            let said = check_rows(&g, &layers, &cfg, id, prefix.len(), spec_batch, false);
+            spec_logits = said.logits.to_vec();
+            drop(said.logits);
+            cortiq_engine::gpu::nemochonk_drew(&g, &layers, &cfg, id, spec_batch.len());
+        }
         let vocab = g.lm_head.rows();
         let mut spec_max = 0.0f32;
         for (i, c_row) in cpu_rows.iter().enumerate() {
-            let g_row = &spec_logits[i * vocab..(i + 1) * vocab];
-            let d = c_row.iter().zip(g_row).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            spec_max = spec_max.max(d);
+            spec_max = spec_max.max(max_diff(c_row, &spec_logits[i * vocab..(i + 1) * vocab]));
         }
-        assert!(spec_max < 2e-2, "{name}: GPU spec_verify vs CPU diff={spec_max}");
-
-        // Restore to keep=0 (pos 10) before running greedy verify so both start from the exact same prefix state.
-        let ok_rb0 = cortiq_engine::gpu::nemochonk_spec_restore(&cfg, st_gpu_sp.sequence_id, 0);
-        assert!(ok_rb0, "{name}: GPU spec_restore(0) failed");
-
-        // Check greedy argmax kernel matches host argmax of spec_logits
-        let ok_sv_g = cortiq_engine::gpu::nemochonk_spec_verify(
-            &g,
-            &layers,
-            &cfg,
-            st_gpu_sp.sequence_id,
-            spec_batch,
-            prefix.len(),
-            true,
-            &mut dev_ids,
-            &mut cortiq_engine::nemochonk::LogitRows::default(),
-            None,
-        );
-        assert!(ok_sv_g, "{name}: GPU spec_verify greedy failed");
-        for i in 0..spec_batch.len() {
-            let g_row = &spec_logits[i * vocab..(i + 1) * vocab];
-            let host_best = g_row
-                .iter()
-                .enumerate()
-                .fold((f32::NEG_INFINITY, 0usize), |(bv, bi), (idx, &v)| {
-                    if v > bv || (v == bv && idx < bi) { (v, idx) } else { (bv, bi) }
-                })
-                .1 as u32;
-            assert_eq!(dev_ids[i], host_best, "{name}: nc_argmax_rows mismatch at row {i}");
+        assert!(spec_max < 2e-2, "{name}: GPU draft check vs CPU diff={spec_max}");
+        // the card's picks are the best of those logits; two of the rows hold
+        let st_gpu_sp = st_gpu_sp[1];
+        let said = check_rows(&g, &layers, &cfg, st_gpu_sp, prefix.len(), spec_batch, true);
+        for (i, &pick) in said.picks.iter().enumerate() {
+            let best = cortiq_engine::sampler::argmax(&spec_logits[i * vocab..(i + 1) * vocab]);
+            assert_eq!(pick, best, "{name}: nc_argmax_rows mismatch at row {i}");
         }
-
-        // Wait — restore to keep=2 (pos 10..12) from the snapshot taken before spec_batch!
-        // Note: the second greedy verify above ran at the same pos0=10, so its snapshot is identical.
-        let ok_rb = cortiq_engine::gpu::nemochonk_spec_restore(&cfg, st_gpu_sp.sequence_id, 2);
-        assert!(ok_rb, "{name}: GPU spec_restore failed");
+        cortiq_engine::gpu::nemochonk_drew(&g, &layers, &cfg, st_gpu_sp, 2);
         let mut gpu_after_rb = Vec::new();
         for (i, &tid) in tail.iter().enumerate() {
             let ok_t = cortiq_engine::gpu::nemochonk_forward(
                 &g,
                 &layers,
                 &cfg,
-                st_gpu_sp.sequence_id,
+                st_gpu_sp,
                 &[tid],
                 12 + i,
                 i + 1 == tail.len(),
@@ -1172,10 +1145,10 @@ fn two_conversations_share_the_card() {
     }
 }
 
-/// A conversation longer than the card's caches goes on on the processor with all of its past.
+/// A conversation longer than the card's caches ends there: the processor would read all of it again, in memory of its own.
 #[cfg(any(feature = "cuda", feature = "gpu"))]
 #[test]
-fn a_conversation_outgrows_the_card() {
+fn a_conversation_that_outgrows_the_card_ends() {
     use cortiq_engine::nemochonk::State;
     let Some(_turn) = card() else { return };
     let dir = std::env::temp_dir().join(format!("cmf_nc_long_{}", std::process::id()));
@@ -1185,15 +1158,78 @@ fn a_conversation_outgrows_the_card() {
     cfg.max_pos = 64;
     let (mut st, mut st_cpu) = (State::new(&layers, &cfg), State::new(&layers, &cfg));
     let (mut lg, mut lg_cpu) = (Vec::new(), Vec::new());
-    for p in 0..70usize {
+    for p in 0..64usize {
         let t = 16 + (p as u32 * 7) % 240;
-        cortiq_engine::qtensor::with_float_activations(|| {
-            forward_token(&g, &layers, &cfg, &mut st, t, p, None, &mut lg, true, None)
-        });
+        forward_token(&g, &layers, &cfg, &mut st, t, p, None, &mut lg, true, None);
         forward_token_cpu(&g, &layers, &cfg, &mut st_cpu, t, p, &mut lg_cpu, true);
-        assert_eq!(st.on_host, p >= 64, "position {p}");
+        assert!(!st.failed && !st.on_host, "position {p}");
         let d = max_diff(&lg, &lg_cpu);
         assert!(d < 2e-3, "position {p}: {d} off");
+    }
+    forward_token(&g, &layers, &cfg, &mut st, 16, 64, None, &mut lg, true, None);
+    assert!(st.failed && !st.on_host, "the processor has taken over");
+    // the next conversation has the card as before
+    let mut st = State::new(&layers, &cfg);
+    forward_token(&g, &layers, &cfg, &mut st, 16, 0, None, &mut lg, true, None);
+    assert!(!st.failed && !st.on_host);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Conversations that answer at the same time, with prompts of their own and drafts of which some hold, say what each says
+/// alone. With `CMF_NC_TALKS=4` they share the passes, without it they take turns.
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+#[test]
+fn conversations_answer_together() {
+    use cortiq_engine::nemochonk::State;
+    let Some(_turn) = card() else { return };
+    let dir = std::env::temp_dir().join(format!("cmf_nc_crowd_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut geom = card_geom("logit", Some(-20.0));
+    (geom.use_q4tp_experts, geom.narrow) = (true, true);
+    (geom.latent_dim, geom.exp_hidden_dim) = (256, 512);
+    let path = dir.join("model.cmf");
+    let (model, _) = build_synthetic_cmf(&path, &geom);
+    write_draft_layer(&path.with_extension("mtp.cmf"), &model, &geom);
+    let (g, layers, cfg, _) = load(&model, model.arch()).unwrap();
+    let texts: Vec<Vec<u32>> = [9usize, 70, 30, 21].iter().zip(1u32..).map(|(n, k)| (0..*n as u32 + 40).map(|i| 16 + (i * (5 + 2 * k) + k) % 240).collect()).collect();
+    // the prompt, then rounds of one to four rows, of which one or all but one hold; every row's logits
+    let talk = |ids: &[u32]| -> Vec<f32> {
+        let (mut st, mut lg, mut all) = (State::new(&layers, &cfg), Vec::new(), Vec::new());
+        let mut pos = ids.len() - 40;
+        assert_eq!(cortiq_engine::nemochonk::forward_prompt(&g, &layers, &cfg, &mut st, &ids[..pos], 0, None, &mut lg, None), pos);
+        assert!(!st.failed && !st.on_host);
+        all.extend_from_slice(&lg);
+        for r in 0..12 {
+            let n = 1 + r % 4;
+            // another one may have taken the only seat
+            while !cortiq_engine::gpu::nemochonk_holds(st.sequence_id) {
+                cortiq_engine::gpu::nemochonk_forward(&g, &layers, &cfg, st.sequence_id, &ids[..pos], 0, false, &mut lg, None);
+            }
+            let round = cortiq_engine::nemochonk::Round { seq: st.sequence_id, pos, ids: ids[pos..pos + n].to_vec(), own: 0, fixed: false, greedy: false };
+            let Ok(said) = cortiq_engine::gpu::nemochonk_round(&g, &layers, &cfg, round) else { continue };
+            let keep = if r % 3 == 0 { 1 } else { n.max(2) - 1 };
+            all.extend_from_slice(&said.logits[..keep * g.lm_head.rows()]);
+            drop(said);
+            cortiq_engine::gpu::nemochonk_drew(&g, &layers, &cfg, st.sequence_id, keep);
+            pos += keep;
+        }
+        all
+    };
+    let alone: Vec<Vec<f32>> = texts.iter().map(|t| talk(t)).collect();
+    if std::env::var("CMF_NC_TALKS").is_ok_and(|v| v != "1") {
+        let together: Vec<Vec<f32>> = std::thread::scope(|s| {
+            let all: Vec<_> = texts.iter().map(|t| s.spawn(|| talk(t))).collect();
+            all.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (k, (a, b)) in alone.iter().zip(&together).enumerate() {
+            assert_eq!(a.len(), b.len(), "conversation {k}");
+            let vocab = g.lm_head.rows();
+            let rows: Vec<f32> = a.chunks(vocab).zip(b.chunks(vocab)).map(|(a, b)| max_diff(a, b)).collect();
+            // which experts the host computes, with 8-bit inputs, depends on who came before; where two experts are as good
+            // as equal for a row, that decides which of them it gets
+            let (near, ties) = if std::env::var_os("CMF_NC_CACHE_SLOTS").is_some() { (0.1, 1) } else { (5e-3, 0) };
+            assert!(rows.iter().filter(|&&d| d >= near).count() <= ties, "conversation {k} beside the others is off by rows {rows:?}");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1336,20 +1372,9 @@ fn cache_spec_parity(name: &str, (q4, q2): (bool, bool), (latent_dim, exp_hidden
             &mut tmp,
             None,
         ));
-        let mut dev_ids = Vec::new();
-        let mut spec_logits = cortiq_engine::nemochonk::LogitRows::default();
-        assert!(cortiq_engine::gpu::nemochonk_spec_verify(
-            &g,
-            &layers,
-            &cfg,
-            st_gpu_sp.sequence_id,
-            &spec_batch[..rows],
-            prefix.len(),
-            false,
-            &mut dev_ids,
-            &mut spec_logits,
-            None,
-        ));
+        let said = check_rows(&g, &layers, &cfg, st_gpu_sp.sequence_id, prefix.len(), &spec_batch[..rows], false);
+        let spec_logits = said.logits.to_vec();
+        drop(said.logits);
         let vocab = g.lm_head.rows();
         let mut spec_max = 0.0f32;
         for (i, c_row) in cpu_rows[..rows].iter().enumerate() {
@@ -1358,7 +1383,7 @@ fn cache_spec_parity(name: &str, (q4, q2): (bool, bool), (latent_dim, exp_hidden
         }
         assert!(spec_max < 5e-2, "{name} cache, {rows} rows: spec_diff={spec_max}");
 
-        assert!(cortiq_engine::gpu::nemochonk_spec_restore(&cfg, st_gpu_sp.sequence_id, 2));
+        cortiq_engine::gpu::nemochonk_drew(&g, &layers, &cfg, st_gpu_sp.sequence_id, 2);
         let mut gpu_after_rb = Vec::new();
         for (i, &tid) in tail.iter().enumerate() {
             assert!(cortiq_engine::gpu::nemochonk_forward(
@@ -1496,8 +1521,6 @@ fn the_draft_layer_follows_the_conversation() {
     write_draft_layer(&path.with_extension("mtp.cmf"), &model, &geom);
     let (g, layers, cfg, _) = load(&model, model.arch()).unwrap();
     let mtp = g.mtp.clone().expect("the file beside the model");
-    let ids: Vec<u32> = (0..30u32).map(|i| 16 + (i * 7) % 240).collect();
-    let hidden: Vec<Vec<f32>> = (1..ids.len()).map(|n| reference_f64(&geom, &raw, &ids[..n]).1).collect();
     let emb = |t: u32| {
         let mut row = vec![0.0f32; geom.dim];
         g.embed.row_f32(t as usize, &mut row);
@@ -1506,21 +1529,20 @@ fn the_draft_layer_follows_the_conversation() {
     let id = State::new(&layers, &cfg).sequence_id;
     // CUDA's prompt blocks compute the experts that are on no card with 8-bit activations
     let near = if std::env::var_os("CMF_NC_CACHE_SLOTS").is_some() { 0.15 } else { 0.01 };
-    // the drafts after `ids[..=next]`, each within a hair of the processor's best token there and with its chance
-    let check = |next: usize, when: &str| {
-        let mut out = Vec::new();
-        assert!(gpu::nemochonk_mtp_draft(&g, &cfg, id, ids[next], next, 3, 0.0, &mut out), "{when}: no drafts");
-        assert!(!out.is_empty() && out.len() <= 3, "{when}: {out:?}");
+    // each draft after `text` is within a hair of the processor's best token there, and has its chance
+    let right = |text: &[u32], drafts: &[u32], chances: &[f32], when: &str| {
+        assert!(drafts.len() == 3 && chances.len() == 3, "{when}: {drafts:?} {chances:?}");
+        let next = text.len() - 1;
+        let hidden: Vec<Vec<f32>> = (1..text.len()).map(|n| reference_f64(&geom, &raw, &text[..n]).1).collect();
         let mut st = DsaState::default();
         let step = |st: &mut DsaState, h: &[f32], t: u32, pos: usize, want: bool| {
             cortiq_engine::qtensor::with_float_activations(|| mtp_step_cpu(&g, &mtp, &cfg, st, h, &emb(t), pos, None, want))
         };
         for p in 0..next - 1 {
-            step(&mut st, &hidden[p], ids[p + 1], p, false);
+            step(&mut st, &hidden[p], text[p + 1], p, false);
         }
-        let (mut h, mut tok) = (hidden[next - 1].clone(), ids[next]);
-        let mut chance = 1.0f32;
-        for (j, &(d, p)) in out.iter().enumerate() {
+        let (mut h, mut tok, mut chance) = (hidden[next - 1].clone(), text[next], 1.0f32);
+        for (j, (&d, &p)) in drafts.iter().zip(chances).enumerate() {
             let (x, logits) = step(&mut st, &h, tok, next - 1 + j, true);
             let best = logits.iter().cloned().fold(f32::MIN, f32::max);
             assert!(best - logits[d as usize] < near, "{when}: draft {j} is {d}, {} under the best", best - logits[d as usize]);
@@ -1528,33 +1550,46 @@ fn the_draft_layer_follows_the_conversation() {
             assert!((p / chance - 1.0).abs() < near, "{when}: draft {j} with the chance {p}, not {chance}");
             (h, tok) = (x, d);
         }
-        out
     };
-    let forward = |from: usize, to: usize| {
-        let mut lg = Vec::new();
-        assert!(gpu::nemochonk_forward(&g, &layers, &cfg, id, &ids[from..to], from, true, &mut lg, None));
-    };
-    let round = |pos: usize, n: usize, a: usize, own: bool| {
-        let mut picks = Vec::new();
-        assert!(gpu::nemochonk_spec_verify(&g, &layers, &cfg, id, &ids[pos..pos + n], pos, true, &mut picks, &mut Default::default(), None));
-        assert!(a + 1 == n || gpu::nemochonk_spec_restore(&cfg, id, a + 1));
-        assert!(gpu::nemochonk_mtp_commit(&g, &cfg, id, pos, &ids[pos..pos + n], a, own, None));
-    };
-    forward(0, 9);
+    let more = |n: usize| 16 + (n as u32 * 7) % 240;
+    let mut text: Vec<u32> = (0..10).map(more).collect();
+    let mut lg = Vec::new();
+    assert!(gpu::nemochonk_forward(&g, &layers, &cfg, id, &text[..9], 0, true, &mut lg, None));
     assert!(gpu::nemochonk_has_mtp(&g), "the draft layer is not on the card");
-    let mut seen = vec![check(9, "after the prompt")];
-    round(9, 4, 1, true);
-    seen.push(check(11, "one of its own drafts held"));
-    round(11, 3, 0, true);
-    seen.push(check(12, "none of its own drafts held"));
-    round(12, 4, 3, true);
-    round(16, 3, 1, false);
-    seen.push(check(18, "after drafts from the text"));
-    round(18, 2, 1, false);
-    round(20, 4, 2, false);
-    forward(23, 24);
-    forward(24, 25);
-    seen.push(check(25, "after plain tokens"));
+    // drafts from the text (none: the layer's own), and how many rows hold with the token at hand
+    let rounds: [(usize, usize, &str); 9] = [
+        (0, 2, "after the prompt"),
+        (0, 1, "one of its own drafts held"),
+        (0, 4, "none of its own drafts held"),
+        (2, 2, "drafts from the text"),
+        (0, 1, "after drafts from the text"),
+        (1, 2, "drafts from the text"),
+        (3, 3, "drafts from the text"),
+        (0, 0, "plain tokens"),
+        (0, 1, "after plain tokens"),
+    ];
+    for (given, keep, when) in rounds {
+        let pos = text.len() - 1;
+        if keep == 0 {
+            for _ in 0..2 {
+                let p = text.len() - 1;
+                assert!(gpu::nemochonk_forward(&g, &layers, &cfg, id, &text[p..], p, true, &mut lg, None));
+                text.push(more(p + 1));
+            }
+            continue;
+        }
+        let mut ids = vec![text[pos]];
+        ids.extend((0..given).map(|i| more(pos + 1 + i)));
+        let own = if given == 0 { 3 } else { 0 };
+        let round = cortiq_engine::nemochonk::Round { seq: id, pos, ids, own, fixed: true, greedy: true };
+        let said = gpu::nemochonk_round(&g, &layers, &cfg, round).expect("a round");
+        if own > 0 {
+            right(&text, &said.ids[1..], &said.chances, when);
+        }
+        gpu::nemochonk_drew(&g, &layers, &cfg, id, keep);
+        text.extend_from_slice(&said.ids[1..keep]);
+        text.push(more(text.len()));
+    }
     let _ = std::fs::remove_dir_all(&dir);
-    eprintln!("[PASS] draft layer: {seen:?}");
+    eprintln!("[PASS] draft layer over {} tokens", text.len());
 }

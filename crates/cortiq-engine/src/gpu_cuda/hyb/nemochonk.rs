@@ -16,17 +16,22 @@
 
 use super::super::htod;
 use super::*;
-use crate::nemochonk::{Cfg, FfnBlock, Globals, Layer, Mixer, clamped_relu2};
+use crate::glm_loop::No;
+use crate::nemochonk::{Cfg, Check, FfnBlock, Globals, Layer, LogitRows, Mixer, Round, clamped_relu2};
 use crate::nemochonk_host::{
     ExpertBytes, cpu_exact_decode, eval_host_split, hold_experts, host_pool, load_nc_profile, nc_profile_load_path, read_cold,
     release_experts, stage_in_turn,
 };
+use crate::nemochonk_talks::{self as talks, Card, Draft, Model, Part, Seg, Stack};
+use crate::glm_loop_talks::Seats;
 use crate::pool::Pool;
 use crate::qtensor::QTensor;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use lanes::Lane;
 use std::sync::atomic::Ordering;
 
+mod lanes;
 mod movers;
 mod pool;
 mod places;
@@ -39,7 +44,6 @@ pub(super) fn pin_held(model: &Arc<CmfModel>) {
 }
 
 const SRC: &str = include_str!("../nemochonk.cu");
-const SPEC_MAX: usize = 8;
 
 pub(crate) fn spec_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -636,7 +640,7 @@ fn prof_report_big(n: usize) {
 /// Nanoseconds: wait for the routed picks, page-in of cold host experts, host
 /// experts (page-in included), push of their sum, cache bookkeeping, tail
 /// wait, whole step.
-static STAT_NS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+static STAT_NS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 /// Steps, rows, picks, picks off the cards, host experts, layers with host
 /// work, promotions.
 static STAT_N: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
@@ -678,11 +682,11 @@ fn stat_each() -> bool {
 
 /// `CMF_NC_STAT=2`: what each step took, a line a step.
 fn stat_line(n: usize) {
-    static LAST: Mutex<[u64; 16]> = Mutex::new([0; 16]);
+    static LAST: Mutex<[u64; 17]> = Mutex::new([0; 17]);
     if !stat_each() {
         return;
     }
-    let mut now = [0u64; 16];
+    let mut now = [0u64; 17];
     now.iter_mut().zip(STAT_NS.iter().chain(&STAT_N)).for_each(|(a, v)| *a = v.load(Ordering::Relaxed));
     let mut last = LAST.lock().unwrap();
     let k = STAT_NS.len();
@@ -712,14 +716,16 @@ fn stat_step(n: usize, t: std::time::Instant) {
     let ns: Vec<f64> = STAT_NS.iter().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 64e6).collect();
     let c: Vec<u64> = STAT_N.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
     let per = |v: u64| v as f64 / 64.0;
+    // what the host's thread does goes on beside the step's own work: only the wait for it counts
+    let host = if ns[8] > 0.0 { ns[8] } else { ns[0] + ns[2] };
     let h: Vec<f64> = crate::qtensor::HOST_PROF.iter().map(|v| v.swap(0, Ordering::Relaxed) as f64).collect();
     tracing::info!(
         "nc host, per step: {:.1} jobs of {:.1} ms in all, {:.2} threads at work in them, a thread's first stretch {:.0} us after the start",
         h[3] / 64.0, h[0] / 64e6, h[1] / h[0].max(1.0), h[2] / h[3].max(1.0) / 1e3 / (host_pool().n_workers() + 1) as f64
     );
     tracing::info!(
-        "nc stat, per step of {:.2} rows: {:.1} ms = wait picks {:.1} + page-in {:.1} + host experts {:.1} + push {:.2} + cache {:.2} (and {:.2} beside) + tail {:.1} + rest {:.1} | hit {:.1}% | off the cards {:.1} picks, {:.1} experts in {:.1} layers | promotions {:.1}",
-        per(c[1]), ns[6], ns[0], ns[1], ns[2] - ns[1], ns[3], ns[4], KEEP_NS.swap(0, Ordering::Relaxed) as f64 / 64e6, ns[5], ns[6] - ns[0] - ns[2] - ns[3] - ns[4] - ns[5],
+        "nc stat, per step of {:.2} rows: {:.1} ms = wait picks {:.1} + page-in {:.1} + host experts {:.1} + push {:.2} + cache {:.2} (and {:.2} beside) + tail {:.1} + rest {:.1}, waited {:.1} for the host's thread | hit {:.1}% | off the cards {:.1} picks, {:.1} experts in {:.1} layers | promotions {:.1}",
+        per(c[1]), ns[6], ns[0], ns[1], ns[2] - ns[1], ns[3], ns[4], KEEP_NS.swap(0, Ordering::Relaxed) as f64 / 64e6, ns[5], ns[6] - host - ns[3] - ns[4] - ns[5], ns[8],
         100.0 * (1.0 - c[3] as f64 / c[2].max(1) as f64), per(c[3]), per(c[4]), per(c[5]), per(c[6])
     );
 }
@@ -1155,6 +1161,7 @@ struct Big {
     nk_max: usize,
 }
 
+#[derive(Default)]
 struct CpuOverflowScratch {
     pidx: Vec<i32>,
     pwt: Vec<f32>,
@@ -1209,8 +1216,8 @@ struct RemoteNc {
     tp_x16: Option<Buf>,
     tp_y: Option<Buf>,
     ev: cs::CUevent,
-    /// This card's rows of the shared expert's first and second matrix are done.
-    ev_sh: [cs::CUevent; 2],
+    /// By lane: this card's experts of a layer are done, and its rows of the shared expert's first and second matrix.
+    ev_lane: [[cs::CUevent; 3]; 2],
     big_on: bool,
 }
 
@@ -1232,7 +1239,7 @@ impl Drop for RemoteNc {
         self.tp_y = None;
         unsafe {
             let _ = cu::event::destroy(self.ev);
-            for ev in self.ev_sh {
+            for ev in self.ev_lane.into_iter().flatten() {
                 let _ = cu::event::destroy(ev);
             }
         }
@@ -1503,8 +1510,8 @@ struct MtpD {
     emb_mtp: Buf,
     lazy_h: Buf,
     lazy_e: Buf,
-    lazy_pos0: usize,
-    lazy_len: usize,
+    /// Of each seat, the position of the first row that waits in `lazy_h` and `lazy_e`, and how many do.
+    lazy: Vec<(usize, usize)>,
 }
 
 struct Dev {
@@ -1531,7 +1538,9 @@ struct Dev {
     norm: Buf,
     wide_readout: Buf,
     rows: usize,
+    /// Positions of one conversation at most, and of all together.
     cap: usize,
+    all: usize,
     big: Option<Big>,
     /// Long prompts by spans ([`span::span_rows`]).
     span: Option<span::Span>,
@@ -1539,6 +1548,10 @@ struct Dev {
     has_vram_overflow: bool,
     cpu_scr: Mutex<CpuOverflowScratch>,
     cpu_stage: Option<HostArena>,
+    /// Room for a second group of rows beside the first ([`lanes`]).
+    second: Option<lanes::Second>,
+    /// The thread for the host's experts.
+    host: Option<lanes::Host>,
     pf_target: Vec<Option<usize>>,
     pf_lg: Option<Buf>,
     pf_host: Option<HostArena>,
@@ -1606,18 +1619,22 @@ struct Dev {
     fin_p: [Buf; 2],
     logits: Buf,
     /// Where a check's logits go; taken anew while somebody still reads the last ones.
-    logits_host: Option<Arc<HostArena>>,
+    logits_host: Vec<Arc<HostArena>>,
+    seats: Seats,
+    /// Where each seat's recurrent state stands, and where it can go back to.
+    stood: Vec<usize>,
+    marks: Vec<Option<Mark>>,
+    /// A long prompt is between two of its layers; something else has run there.
+    spanning: bool,
+    mixed: bool,
+    /// The last part of a prompt that is not read to its end.
+    read_at: Option<std::time::Instant>,
     cr: Buf,
     vocab: usize,
     graphs: HashMap<(usize, usize, usize), GraphRec>,
     prof_step: u64,
 }
 unsafe impl Send for Dev {}
-
-static DEVICES: Mutex<Option<(u64, u64, Dev)>> = Mutex::new(None);
-static DECLINED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-/// The holder after a failed call: the caches belong to no conversation.
-const NOBODY: u64 = u64::MAX;
 
 fn admits(g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<()> {
     let ok_geom = cfg.dim % 32 == 0
@@ -1785,6 +1802,7 @@ fn plan_placement(
     cfg: &Cfg,
     rows: usize,
     cap: usize,
+    all: usize,
     big_on: bool,
 ) -> Res<Placement> {
     let mut dense = 0usize;
@@ -1909,17 +1927,17 @@ fn plan_placement(
         match &l.mixer {
             Mixer::Gdp(_) => {
                 kv_and_state += 4
+                    * talks::seats()
                     * ((q_dim + k_dim + v_dim) * hist
                         + cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd);
                 if use_spec {
                     kv_and_state += 4
-                        * (cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd
-                            + (q_dim + k_dim + v_dim) * (hist + SPEC_MAX)
-                            + (cfg.gdp_v_heads + cfg.gdp_v_heads * cfg.gdp_nh) * SPEC_MAX);
+                        * (talks::talks() * (cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd + (q_dim + k_dim + v_dim) * hist)
+                            + (q_dim + k_dim + v_dim + cfg.gdp_v_heads + cfg.gdp_v_heads * cfg.gdp_nh) * talks::rows());
                 }
             }
             Mixer::Dsa(d) => {
-                let cap = pool::first_positions(cap);
+                let cap = pool::first_positions(all);
                 kv_and_state += 2 * cap * cfg.mqa_kv_heads * cfg.mqa_hd * 2;
                 if d.indexer.is_some() {
                     kv_and_state += cap * cfg.ix_hd * 2;
@@ -1939,7 +1957,7 @@ fn plan_placement(
         + rows * cfg.dim * 64
         + rows * cfg.exp_hidden_dim * 16
         + dec_grp_bytes
-        + (if big_on { pool::score_bytes(span::score_rows(rows), cap, pool::first_positions(cap)) } else { cap * 4 })
+        + (if big_on { pool::score_bytes(span::score_rows(rows), cap, pool::first_positions(all)) } else { cap * 4 })
         + wd_cap_bytes
         + span::room(cfg, layers, rows, 0, super::super::device_list().len())
         + (576 << 20);
@@ -1958,7 +1976,7 @@ fn plan_placement(
     let mut peer_ctxs: Vec<(&'static Ctx, usize)> = Vec::new();
     let has_moe = all_exp > 0;
     // what the conversation and a long prompt may take later, from places of experts
-    let grows = pool::grows(cfg, layers, rows, cap);
+    let grows = pool::grows(cfg, layers, rows, all);
     if has_moe && cards_on() && (dense + all_exp + grows > room || spread_all()) {
         let nk_buf = if big_on { span::expert_rows(rows) * cfg.top_k } else { NMAX * cfg.top_k };
         let jmax = if big_on {
@@ -2019,7 +2037,7 @@ fn plan_placement(
     let (mtp_primary_reserve, mtp_peer_reserve) = if let Some(mtp) = mtp_cfg {
         let nc = 1 + peer_ctxs.len();
         let mqa_kv_dim = cfg.mqa_kv_heads * cfg.mqa_hd;
-        let cap = pool::first_positions(cap);
+        let cap = pool::first_positions(all);
         let mtp_kv = 2 * cap * mqa_kv_dim * 2
             + if mtp.dsa.indexer.is_some() { cap * cfg.ix_hd * 2 } else { 0 };
         let mut mtp_dense = dev_bytes(&mtp.linear)
@@ -2666,6 +2684,8 @@ impl Drop for Dev {
             let _ = c.current();
             let _ = c.sync();
         }
+        self.second = None;
+        self.host = None;
         self.remotes.clear();
         unsafe {
             let _ = cu::event::destroy(self.ev_route);
@@ -2851,7 +2871,8 @@ impl RemoteNc {
             (None, 0, None, None)
         };
         let new_ev = || cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr);
-        let (ev, ev_sh) = (new_ev()?, [new_ev()?, new_ev()?]);
+        let ev = new_ev()?;
+        let ev_lane = [[new_ev()?, new_ev()?, new_ev()?], [new_ev()?, new_ev()?, new_ev()?]];
         rc.sync()?;
 
         Ok(Self {
@@ -2883,7 +2904,7 @@ impl RemoteNc {
             tp_x16,
             tp_y,
             ev,
-            ev_sh,
+            ev_lane,
             big_on,
         })
     }
@@ -2934,6 +2955,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     let big_on = bmax() > NMAX && prec().0 == Gemm::Half;
     let rows = if big_on { bmax() } else { NMAX };
     let cap = crate::nemochonk::context().min(cfg.max_pos).max(16);
+    let all = talks::pool(cap, pool::on());
 
     struct ArenaEnd;
     impl Drop for ArenaEnd {
@@ -2945,7 +2967,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         }
     }
     let _arena_end = ArenaEnd;
-    let placement = plan_placement(c, st, g, layers, cfg, rows, cap, big_on)?;
+    let placement = plan_placement(c, st, g, layers, cfg, rows, cap, all, big_on)?;
 
     let mut remotes: Vec<RemoteNc> = if placement.peers.is_empty() {
         Vec::new()
@@ -3030,7 +3052,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     let ik_n_f = f4(rows * cfg.ix_hd)?;
     let iw_f = f4(rows * cfg.ix_nh)?;
     let ix_scores = if big_on && pool::on() {
-        own_pool.talk(c, span::score_rows(rows) * 4, NMAX * cap * 4, cap)?
+        own_pool.talk(c, span::score_rows(rows) * 4, NMAX * cap * 4, all)?
     } else {
         f4(if big_on { span::score_rows(rows) } else { rows } * cap)?
     };
@@ -3064,12 +3086,12 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     let dec_pos = f4(dec_nk)?;
     let dec_src = f4(dec_nk)?;
     let dec_xg = [h2(dec_nk * lat_dim)?, h2(dec_nk * lat_dim + dec_nk * lat_dim / 16)?];
-    let argmax_ids = f4(NMAX)?;
+    let argmax_ids = f4(2 * NMAX)?;
 
     let fin = f4(rows * dim)?;
     let fin_p = [h2(rows * dim)?, h2(rows * dim)?];
     let logits = f4(NMAX * vocab)?;
-    let cr = f4(4)?;
+    let cr = f4(4 * talks::rows())?;
 
     let head_spec = [(&g.lm_head, logits.ptr, vocab)];
     let head = Tp4Set::build(c, st, &hfx, &remotes, &g.model, &head_spec, false, placement.use_tp, None)?;
@@ -3139,15 +3161,15 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                 )?;
                 let spec = if spec_on() {
                     Some(GdpSpecBufs {
-                        s_snap: zeroed(cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd * 4, c.stream)?,
-                        conv_q_snap: zeroed(q_dim * hist * 4, c.stream)?,
-                        conv_k_snap: zeroed(k_dim * hist * 4, c.stream)?,
-                        conv_v_snap: zeroed(v_dim * hist * 4, c.stream)?,
-                        tape_q: f4(SPEC_MAX * q_dim)?,
-                        tape_k: f4(SPEC_MAX * k_dim)?,
-                        tape_v: f4(SPEC_MAX * v_dim)?,
-                        tape_decay: f4(SPEC_MAX * cfg.gdp_v_heads)?,
-                        tape_beta: f4(SPEC_MAX * cfg.gdp_v_heads * cfg.gdp_nh)?,
+                        s_snap: zeroed(talks::talks() * cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd * 4, c.stream)?,
+                        conv_q_snap: zeroed(talks::talks() * q_dim * hist * 4, c.stream)?,
+                        conv_k_snap: zeroed(talks::talks() * k_dim * hist * 4, c.stream)?,
+                        conv_v_snap: zeroed(talks::talks() * v_dim * hist * 4, c.stream)?,
+                        tape_q: f4(talks::rows() * q_dim)?,
+                        tape_k: f4(talks::rows() * k_dim)?,
+                        tape_v: f4(talks::rows() * v_dim)?,
+                        tape_decay: f4(talks::rows() * cfg.gdp_v_heads)?,
+                        tape_beta: f4(talks::rows() * cfg.gdp_v_heads * cfg.gdp_nh)?,
                     })
                 } else {
                     None
@@ -3163,10 +3185,10 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     o_norm: f32b(&gdp.o_norm)?,
                     a_log: f32b(&gdp.a_log)?,
                     dt_bias: f32b(&gdp.dt_bias)?,
-                    conv_q: zeroed(q_dim * hist * 4, c.stream)?,
-                    conv_k: zeroed(k_dim * hist * 4, c.stream)?,
-                    conv_v: zeroed(v_dim * hist * 4, c.stream)?,
-                    s: zeroed(cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd * 4, c.stream)?,
+                    conv_q: zeroed(talks::seats() * q_dim * hist * 4, c.stream)?,
+                    conv_k: zeroed(talks::seats() * k_dim * hist * 4, c.stream)?,
+                    conv_v: zeroed(talks::seats() * v_dim * hist * 4, c.stream)?,
+                    s: zeroed(talks::seats() * cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd * 4, c.stream)?,
                     spec,
                 }))
             }
@@ -3202,7 +3224,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                         let wqb = mat(c, st, &ix.wq_b)?;
                         drop_mmap_pages(&g.model, &ix.wq_b);
                         let wqb_set = mmaset(&[(&wqb, iq_f.ptr, 0, ix_q_dim, ix_q_dim)])?;
-                        let ik_cache = own_pool.talk(c, cfg.ix_hd * 2, 0, cap)?;
+                        let ik_cache = own_pool.talk(c, cfg.ix_hd * 2, 0, all)?;
                         c.kv_bytes.fetch_add(ik_cache.bytes as u64, Ordering::Relaxed);
                         Some(IndexerD {
                             wq_b: wqb_set,
@@ -3218,8 +3240,8 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     }
                     None => None,
                 };
-                let k_cache = own_pool.talk(c, mqa_kv_dim * 2, 0, cap)?;
-                let v_cache = own_pool.talk(c, mqa_kv_dim * 2, 0, cap)?;
+                let k_cache = own_pool.talk(c, mqa_kv_dim * 2, 0, all)?;
+                let v_cache = own_pool.talk(c, mqa_kv_dim * 2, 0, all)?;
                 c.kv_bytes
                     .fetch_add((k_cache.bytes + v_cache.bytes) as u64, Ordering::Relaxed);
                 MixerD::Dsa(Box::new(DsaD {
@@ -3509,10 +3531,8 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         rows
     );
 
-    let cpu_stage_bytes = (rows * top_k * 4).next_multiple_of(256) * 2
-        + (rows * lat_dim * 4).next_multiple_of(256) * 2;
     let cpu_stage = if has_cpu_overflow || has_vram_overflow {
-        HostArena::new(cpu_stage_bytes).ok()
+        HostArena::new(cpu_stage_bytes(rows, cfg)).ok()
     } else {
         None
     };
@@ -3570,14 +3590,14 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         EXPERT_MAT.with(|x| x.set(false));
 
         let n_cards = 1 + remotes.len();
-        let h_last = zeroed(dim * 4, c.stream)?;
+        let h_last = zeroed(talks::seats() * dim * 4, c.stream)?;
         let h_cur = zeroed(rows * dim * 4, c.stream)?;
         let h_batch = zeroed(NMAX * dim * 4, c.stream)?;
         let cat_p = [h2(NMAX * 2 * dim)?, h2(NMAX * 2 * dim)?];
         let fin_raw = zeroed(rows * dim * 4, c.stream)?;
         let emb_mtp = zeroed(rows * dim * 4, c.stream)?;
-        let lazy_h = zeroed(MTP_LAZY_CAP * dim * 4, c.stream)?;
-        let lazy_e = zeroed(MTP_LAZY_CAP * dim * 4, c.stream)?;
+        let lazy_h = zeroed(talks::seats() * lazy_cap() * dim * 4, c.stream)?;
+        let lazy_e = zeroed(talks::seats() * lazy_cap() * dim * 4, c.stream)?;
 
         let lin_mat = mat(c, st, &mtp.linear)?;
         drop_mmap_pages(&mtp.file, &mtp.linear);
@@ -3614,7 +3634,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                 let wqb = mat(c, st, &ix.wq_b)?;
                 drop_mmap_pages(&mtp.file, &ix.wq_b);
                 let wqb_set = mmaset(&[(&wqb, iq_f.ptr, 0, ix_q_dim, ix_q_dim)])?;
-                let ik_cache = own_pool.talk(c, cfg.ix_hd * 2, 0, cap)?;
+                let ik_cache = own_pool.talk(c, cfg.ix_hd * 2, 0, all)?;
                 c.kv_bytes.fetch_add(ik_cache.bytes as u64, Ordering::Relaxed);
                 Some(IndexerD {
                     wq_b: wqb_set,
@@ -3630,8 +3650,8 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
             }
             None => None,
         };
-        let mtp_k_cache = own_pool.talk(c, mqa_kv_dim * 2, 0, cap)?;
-        let mtp_v_cache = own_pool.talk(c, mqa_kv_dim * 2, 0, cap)?;
+        let mtp_k_cache = own_pool.talk(c, mqa_kv_dim * 2, 0, all)?;
+        let mtp_v_cache = own_pool.talk(c, mqa_kv_dim * 2, 0, all)?;
         c.kv_bytes
             .fetch_add((mtp_k_cache.bytes + mtp_v_cache.bytes) as u64, Ordering::Relaxed);
         let dsa = DsaD {
@@ -3829,8 +3849,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
             emb_mtp,
             lazy_h,
             lazy_e,
-            lazy_pos0: 0,
-            lazy_len: 0,
+            lazy: vec![(0, 0); talks::seats()],
         })
     } else {
         None
@@ -3848,7 +3867,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         remotes,
         cache_arena,
         pools: std::iter::once(own_pool).chain(more_pools).collect(),
-        held: pool::Held::new(cap),
+        held: pool::Held::new(all),
         topics: None,
         places: Mutex::default(),
         cache_stage,
@@ -3864,21 +3883,10 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         span: None,
         has_cpu_overflow,
         has_vram_overflow,
-        cpu_scr: Mutex::new(CpuOverflowScratch {
-            pidx: Vec::new(),
-            pwt: Vec::new(),
-            lat: Vec::new(),
-            extra: Vec::new(),
-            x_e: Vec::new(),
-            h_e: Vec::new(),
-            y_e: Vec::new(),
-            by_exp: Vec::new(),
-            picks_cpu: Vec::new(),
-            homes_snap: Vec::new(),
-            active_buf: Vec::new(),
-            prefault_exps: Vec::new(),
-        }),
+        cpu_scr: Mutex::default(),
         cpu_stage,
+        second: None,
+        host: None,
         pf_target,
         pf_lg,
         pf_host,
@@ -3940,7 +3948,14 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         fin,
         fin_p,
         logits,
-        logits_host: None,
+        logits_host: Vec::new(),
+        seats: Seats::new(talks::seats(), all, cap),
+        stood: vec![0; talks::seats()],
+        marks: (0..talks::seats()).map(|_| None).collect(),
+        spanning: false,
+        mixed: false,
+        read_at: None,
+        all,
         cr,
         vocab,
         graphs: HashMap::new(),
@@ -4095,24 +4110,6 @@ impl Dev {
     /// Scores of the index between one row and the next: a block's rows stand closer than a step's ([`pool::score_bytes`]).
     fn score_stride(&self, n: usize) -> i32 {
         (if n > NMAX { self.held.positions } else { self.cap }) as i32
-    }
-
-    fn zero_state(&mut self, c: &Ctx) -> Res<()> {
-        for l in &self.layers {
-            if let MixerD::Gdp(g) = &l.mixer {
-                unsafe {
-                    cu::memset_d8_async(g.conv_q.ptr, 0, g.conv_q.bytes, c.stream).map_err(derr)?;
-                    cu::memset_d8_async(g.conv_k.ptr, 0, g.conv_k.bytes, c.stream).map_err(derr)?;
-                    cu::memset_d8_async(g.conv_v.ptr, 0, g.conv_v.bytes, c.stream).map_err(derr)?;
-                    cu::memset_d8_async(g.s.ptr, 0, g.s.bytes, c.stream).map_err(derr)?;
-                }
-            }
-        }
-        if let Some(m) = &mut self.mtp {
-            m.lazy_pos0 = 0;
-            m.lazy_len = 0;
-        }
-        Ok(())
     }
 }
 
@@ -4570,6 +4567,27 @@ impl Tp4Set {
         Ok(Self { shards })
     }
 
+    /// The same rows of the same matrices, written elsewhere: to `y`, or to the planes of `relu2`.
+    fn beside(&self, y: u64, relu2: Option<(u64, u64, f32)>) -> Res<Self> {
+        let one = |s: &TpShard| {
+            let _on = s.rc.map(super::super::CardGuard::enter);
+            let set = match relu2 {
+                Some((p0, p1, lim)) => {
+                    let at = |p: u64, r0: usize| p + (r0 * 2) as u64;
+                    let specs: Vec<JobSpec> = s.slices.iter().map(|(dm, _, r0, rows)| (&**dm, at(p0, *r0), at(p1, *r0), *rows, dm.rows)).collect();
+                    mmaset_kind_lim(&specs, 6 | 0x8000, lim)?
+                }
+                None => {
+                    let specs: Vec<JobSpec> = s.slices.iter().map(|(dm, _, r0, rows)| (&**dm, y + (*r0 * 4) as u64, 0u64, *rows, dm.rows)).collect();
+                    mmaset(&specs)?
+                }
+            };
+            let slices = s.slices.iter().map(|(dm, _, r0, rows)| (dm.clone(), y, *r0, *rows)).collect();
+            Ok(TpShard { card: s.card, rc: s.rc, set: std::mem::ManuallyDrop::new(set), slices: std::mem::ManuallyDrop::new(slices) })
+        };
+        Ok(Self { shards: self.shards.iter().map(one).collect::<Res<_>>()? })
+    }
+
     /// All of it on the first card.
     fn on_first(&self) -> bool {
         self.shards.len() == 1 && self.shards[0].card == 0
@@ -4803,42 +4821,52 @@ impl Tp4Set {
     }
 }
 
-fn cpu_stage_offsets(rows: usize, cfg: &Cfg) -> (usize, usize, usize, usize) {
+/// Where the picks, their weights, the latent rows, the host's sums and the word that comes after the rows are in a stage.
+fn cpu_stage_offsets(rows: usize, cfg: &Cfg) -> (usize, usize, usize, usize, usize) {
     let nk_bytes = (rows * cfg.top_k * 4).next_multiple_of(256);
     let lat_bytes = (rows * cfg.latent_dim * 4).next_multiple_of(256);
     let pidx_off = 0usize;
     let pwt_off = pidx_off + nk_bytes;
     let lat_off = pwt_off + nk_bytes;
     let extra_off = lat_off + lat_bytes;
-    (pidx_off, pwt_off, lat_off, extra_off)
+    (pidx_off, pwt_off, lat_off, extra_off, extra_off + lat_bytes)
+}
+
+/// Bytes of a stage for `rows` rows.
+fn cpu_stage_bytes(rows: usize, cfg: &Cfg) -> usize {
+    cpu_stage_offsets(rows, cfg).4 + 256
 }
 
 /// Queue async DtoH copies of router picks and latent input into pinned `cpu_stage` and record `ev_cpu`.
-fn enqueue_cpu_overflow_inputs(c: &Ctx, d: &Dev, cfg: &Cfg, n: usize) -> Res<bool> {
-    if n <= d.rows
-        && let Some(st) = &d.cpu_stage
+fn enqueue_cpu_overflow_inputs(c: &Ctx, ln: &Lane, cfg: &Cfg, n: usize) -> Res<bool> {
+    if n <= ln.stage_rows
+        && let Some(st) = ln.stage
     {
         let nk = n * cfg.top_k;
         let lat_dim = cfg.latent_dim;
-        let (pidx_off, pwt_off, lat_off, _) = cpu_stage_offsets(d.rows, cfg);
+        let (pidx_off, pwt_off, lat_off, _, last_off) = cpu_stage_offsets(ln.stage_rows, cfg);
         unsafe {
             let p_buf = st.host_mut(pidx_off, nk * 4).ok_or("cpu_stage pidx")?;
             let w_buf = st.host_mut(pwt_off, nk * 4).ok_or("cpu_stage pwt")?;
             let l_buf = st.host_mut(lat_off, n * lat_dim * 4).ok_or("cpu_stage lat")?;
-            get_async(p_buf, d.pidx.ptr, c.stream)?;
-            get_async(w_buf, d.pwt.ptr, c.stream)?;
-            get_async(l_buf, d.lat_f.ptr, c.stream)?;
+            get_async(p_buf, ln.pidx, c.stream)?;
+            get_async(w_buf, ln.pwt, c.stream)?;
+            get_async(l_buf, ln.lat_f, c.stream)?;
+            // an expert's number takes the place of what is none: see `Lane::arrived`
+            let last = st.host_mut(last_off, 4).ok_or("cpu_stage last")?;
+            last.fill(0xFF);
+            get_async(last, ln.pidx, c.stream)?;
         }
-        c.record_event(d.ev_cpu)?;
+        c.record_event(ln.ev_cpu)?;
         return Ok(true);
     }
     Ok(false)
 }
 
-/// Wait for `ev_cpu` (when staged async) or fall back to stream sync, then copy into `scr`.
+/// Wait for the stage's last word (when staged async) or fall back to stream sync, then copy into `scr`.
 fn finish_cpu_overflow_inputs(
     c: &Ctx,
-    d: &Dev,
+    ln: &Lane,
     cfg: &Cfg,
     n: usize,
     staged: bool,
@@ -4850,11 +4878,11 @@ fn finish_cpu_overflow_inputs(
     scr.pwt.resize(nk, 0.0);
     scr.lat.resize(n * lat_dim, 0.0);
     if staged
-        && n <= d.rows
-        && let Some(st) = &d.cpu_stage
+        && n <= ln.stage_rows
+        && let Some(st) = ln.stage
     {
-        unsafe { cu::event::synchronize(d.ev_cpu) }.map_err(derr)?;
-        let (pidx_off, pwt_off, lat_off, _) = cpu_stage_offsets(d.rows, cfg);
+        ln.arrived(cfg)?;
+        let (pidx_off, pwt_off, lat_off, ..) = cpu_stage_offsets(ln.stage_rows, cfg);
         let p_buf = st.host_read(pidx_off, nk * 4).ok_or("cpu_stage pidx read")?;
         let w_buf = st.host_read(pwt_off, nk * 4).ok_or("cpu_stage pwt read")?;
         let l_buf = st.host_read(lat_off, n * lat_dim * 4).ok_or("cpu_stage lat read")?;
@@ -4869,9 +4897,9 @@ fn finish_cpu_overflow_inputs(
         return Ok(());
     }
     unsafe {
-        cu::memcpy_dtoh_async(&mut scr.pidx, d.pidx.ptr, c.stream).map_err(derr)?;
-        cu::memcpy_dtoh_async(&mut scr.pwt, d.pwt.ptr, c.stream).map_err(derr)?;
-        cu::memcpy_dtoh_async(&mut scr.lat, d.lat_f.ptr, c.stream).map_err(derr)?;
+        cu::memcpy_dtoh_async(&mut scr.pidx, ln.pidx, c.stream).map_err(derr)?;
+        cu::memcpy_dtoh_async(&mut scr.pwt, ln.pwt, c.stream).map_err(derr)?;
+        cu::memcpy_dtoh_async(&mut scr.lat, ln.lat_f, c.stream).map_err(derr)?;
     }
     c.sync()?;
     Ok(())
@@ -4881,7 +4909,7 @@ fn finish_cpu_overflow_inputs(
 #[allow(clippy::too_many_arguments)]
 fn finish_cpu_overflow_decode(
     c: &Ctx,
-    d: &Dev,
+    ln: &Lane,
     cfg: &Cfg,
     staged: bool,
     homes: &[ExpHome],
@@ -4901,11 +4929,11 @@ fn finish_cpu_overflow_decode(
     };
     scr.pidx.resize(nk, 0);
     if staged
-        && 1 <= d.rows
-        && let Some(st) = &d.cpu_stage
+        && 1 <= ln.stage_rows
+        && let Some(st) = ln.stage
     {
-        unsafe { cu::event::synchronize(d.ev_cpu) }.map_err(derr)?;
-        let (pidx_off, pwt_off, lat_off, _) = cpu_stage_offsets(d.rows, cfg);
+        ln.arrived(cfg)?;
+        let (pidx_off, pwt_off, lat_off, ..) = cpu_stage_offsets(ln.stage_rows, cfg);
         let p_buf = st.host_read(pidx_off, nk * 4).ok_or("cpu_stage pidx read")?;
         unsafe {
             let p_src = std::slice::from_raw_parts(p_buf.as_ptr().cast::<i32>(), nk);
@@ -4936,7 +4964,7 @@ fn finish_cpu_overflow_decode(
         }
         return Ok((true, picks_len));
     }
-    finish_cpu_overflow_inputs(c, d, cfg, 1, staged, scr)?;
+    finish_cpu_overflow_inputs(c, ln, cfg, 1, staged, scr)?;
     let picks_len = if want_picks {
         let k = nk.min(dec_picks_out.len());
         dec_picks_out[..k].copy_from_slice(&scr.pidx[..k]);
@@ -5445,22 +5473,22 @@ fn eval_cpu_overflow_moe(
 }
 
 /// The host's sums for the cards: the address where the launch that adds them reads them.
-fn push_extra_acc(c: &Ctx, d: &Dev, cfg: &Cfg, n: usize, extra: &[f32]) -> Res<u64> {
+fn push_extra_acc(c: &Ctx, ln: &Lane, cfg: &Cfg, n: usize, extra: &[f32]) -> Res<u64> {
     let bytes = n * cfg.latent_dim * 4;
-    if n <= d.rows
-        && let Some(st) = &d.cpu_stage
+    if n <= ln.stage_rows
+        && let Some(st) = ln.stage
     {
-        let (_, _, _, extra_off) = cpu_stage_offsets(d.rows, cfg);
+        let (_, _, _, extra_off, _) = cpu_stage_offsets(ln.stage_rows, cfg);
         let dst = st.host_mut(extra_off, bytes).ok_or("cpu_stage extra")?;
         unsafe {
             let f_dst = std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<f32>(), n * cfg.latent_dim);
             f_dst.copy_from_slice(&extra[..n * cfg.latent_dim]);
-            put_async(d.extra_acc.ptr, dst, c.stream)?;
+            put_async(ln.extra, dst, c.stream)?;
         }
-        return Ok(d.extra_acc.ptr);
+        return Ok(ln.extra);
     }
-    unsafe { htod(d.extra_acc.ptr, &extra[..n * cfg.latent_dim])? };
-    Ok(d.extra_acc.ptr)
+    unsafe { htod(ln.extra, &extra[..n * cfg.latent_dim])? };
+    Ok(ln.extra)
 }
 
 /// CPU fallback for Tier-3 overflow routed experts.
@@ -5473,11 +5501,12 @@ fn run_cpu_overflow_moe(
     cfg: &Cfg,
     n: usize,
 ) -> Res<()> {
-    let staged = enqueue_cpu_overflow_inputs(c, d, cfg, n)?;
+    let ln = &d.lane();
+    let staged = enqueue_cpu_overflow_inputs(c, ln, cfg, n)?;
     let mut scr = d.cpu_scr.lock().unwrap();
-    finish_cpu_overflow_inputs(c, d, cfg, n, staged, &mut scr)?;
+    finish_cpu_overflow_inputs(c, ln, cfg, n, staged, &mut scr)?;
     if eval_cpu_overflow_moe(&d.model, d.file.as_ref(), m_cpu, homes, true, cfg, n, &mut scr) {
-        push_extra_acc(c, d, cfg, n, &scr.extra)?;
+        push_extra_acc(c, ln, cfg, n, &scr.extra)?;
     } else {
         unsafe {
             cu::memset_d8_async(d.extra_acc.ptr, 0, n * cfg.latent_dim * 4, c.stream)
@@ -6507,6 +6536,8 @@ struct OvMoeState {
     bpj_w2: i32,
     kd_use: (Option<usize>, Option<usize>),
     pf_target: Option<usize>,
+    /// The host's thread has it.
+    asked: bool,
 }
 
 /// Launch MoE router gate, latent down-projection, top-k job setup, `ev_route`, and CPU staging.
@@ -6514,6 +6545,7 @@ struct OvMoeState {
 unsafe fn launch_moe_route_decode(
     c: &Ctx,
     d: &Dev,
+    ln: &Lane,
     li: usize,
     m: &MoeD,
     cfg: &Cfg,
@@ -6541,6 +6573,10 @@ unsafe fn launch_moe_route_decode(
     );
     let (one_f, nul) = (1.0f32, 0u64);
     let run_cpu_dec = m.has_cpu_dec;
+    if let (true, Some(cache)) = (run_cpu_dec, &m.cache) {
+        // where the experts are for these launches: whatever moves later, the host does the ones that are nowhere now
+        ln.scr.lock().unwrap().homes_snap.clone_from(&cache.lock().unwrap().homes);
+    }
     let gpu_runs_host = host_gpu_decode() && m.has_host_arena;
     let (w1_tab_ptr, w2_tab_ptr, kd_use) = if gpu_runs_host || !m.has_host_arena {
         (m.w1_tab.ptr, m.w2_tab.ptr, m.kd)
@@ -6556,17 +6592,17 @@ unsafe fn launch_moe_route_decode(
             0,
             kargs!(m.gate.ptr, e_i, dim_i, d.sc_x.ptr, d.lg.ptr, one_f, n_i),
         )?;
-        run_mmaset_nc(c, hfx, f, &m.down, sc_planes, dim, n)?;
+        run_mmaset_nc(c, hfx, f, ln.down(li, m), sc_planes, dim, n)?;
         let tot = (n * lat_dim) as u64;
         c.launch(
             f.to_planes,
             (tot.div_ceil(256) as u32, 1),
             256,
             0,
-            kargs!(d.lat_f.ptr, d.lat_p[0].ptr, d.lat_p[1].ptr, nul, tot),
+            kargs!(ln.lat_f, ln.lat_p[0], ln.lat_p[1], nul, tot),
         )?;
         let (w1_act_ptr, w2_act_ptr, qp0_ptr, qp1_ptr, y2_ptr) = if n == 1 {
-            (d.w1_act.ptr, d.w2_act.ptr, d.qp[0].ptr, d.qp[1].ptr, d.y2.ptr)
+            (d.w1_act.ptr, d.w2_act.ptr, d.qp[0].ptr, d.qp[1].ptr, ln.y2.ptr)
         } else {
             (nul, nul, nul, nul, nul)
         };
@@ -6580,8 +6616,8 @@ unsafe fn launch_moe_route_decode(
                 m.bias.ptr,
                 w1_tab_ptr,
                 w2_tab_ptr,
-                d.pidx.ptr,
-                d.pwt.ptr,
+                ln.pidx,
+                ln.pwt,
                 w1_act_ptr,
                 w2_act_ptr,
                 qp0_ptr,
@@ -6600,8 +6636,8 @@ unsafe fn launch_moe_route_decode(
             ),
         )?;
         if run_cpu_dec {
-            // Zero `d.y2` before recording `ev_route` so peer P2P writes never race with memset.
-            cu::memset_d8_async(d.y2.ptr, 0, nk * lat_dim * 4, c.stream).map_err(derr)?;
+            // Zero `y2` before recording `ev_route` so peer P2P writes never race with memset.
+            cu::memset_d8_async(ln.y2.ptr, 0, nk * lat_dim * 4, c.stream).map_err(derr)?;
         }
         if has_peers {
             c.record_event(d.ev_route)?;
@@ -6610,6 +6646,7 @@ unsafe fn launch_moe_route_decode(
     let mut pf_target = None;
     if run_cpu_dec
         && n <= NMAX
+        && !ln.two
         && let Some(target_li) = d.pf_target.get(li).copied().flatten()
         && d.promoter.is_some()
         && let (Some(pf_lg), Some(pf_host)) = (&d.pf_lg, &d.pf_host)
@@ -6632,7 +6669,7 @@ unsafe fn launch_moe_route_decode(
         }
     }
     let cpu_staged = if run_cpu_dec {
-        enqueue_cpu_overflow_inputs(c, d, cfg, n)?
+        enqueue_cpu_overflow_inputs(c, ln, cfg, n)?
     } else {
         false
     };
@@ -6645,6 +6682,7 @@ unsafe fn launch_moe_route_decode(
         bpj_w2,
         kd_use,
         pf_target,
+        asked: false,
     })
 }
 
@@ -6937,6 +6975,7 @@ unsafe fn launch_grouped_experts(
 unsafe fn launch_peer_moe_decode(
     c: &Ctx,
     d: &Dev,
+    ln: &Lane,
     li: usize,
     cfg: &Cfg,
     n: usize,
@@ -6968,11 +7007,11 @@ unsafe fn launch_peer_moe_decode(
         rm.c.wait_event(d.ev_route)?;
         if n == 1 {
             let (pidx_ptr, lp0, lp1) = if zc {
-                (d.pidx.ptr, d.lat_p[0].ptr, d.lat_p[1].ptr)
+                (ln.pidx, ln.lat_p[0], ln.lat_p[1])
             } else {
-                rm.c.copy_from(rm.lat_p[0].ptr, c, d.lat_p[0].ptr, n * lat_dim * 2)?;
-                rm.c.copy_from(rm.lat_p[1].ptr, c, d.lat_p[1].ptr, n * lat_dim * 2)?;
-                rm.c.copy_from(rm.pidx.ptr, c, d.pidx.ptr, nk * 4)?;
+                rm.c.copy_from(rm.lat_p[0].ptr, c, ln.lat_p[0], n * lat_dim * 2)?;
+                rm.c.copy_from(rm.lat_p[1].ptr, c, ln.lat_p[1], n * lat_dim * 2)?;
+                rm.c.copy_from(rm.pidx.ptr, c, ln.pidx, nk * 4)?;
                 (rm.pidx.ptr, rm.lat_p[0].ptr, rm.lat_p[1].ptr)
             };
             unsafe {
@@ -6989,7 +7028,7 @@ unsafe fn launch_peer_moe_decode(
                         rm.w2_act.ptr,
                         rm.qp[0].ptr,
                         rm.qp[1].ptr,
-                        d.y2.ptr,
+                        ln.y2.ptr,
                         n_i,
                         k_i,
                         lat_i,
@@ -7041,14 +7080,14 @@ unsafe fn launch_peer_moe_decode(
                         exp_i
                     ),
                 )?;
-                rm.c.record_event(rm.ev)?;
+                rm.c.record_event(rm.ev_lane[ln.id][0])?;
             }
         } else {
             let (pidx_ptr, lat_f_ptr) = if zc {
-                (d.pidx.ptr, d.lat_f.ptr)
+                (ln.pidx, ln.lat_f)
             } else {
-                rm.c.copy_from(rm.pidx.ptr, c, d.pidx.ptr, nk * 4)?;
-                rm.c.copy_from(rm.dec_lat_f.ptr, c, d.lat_f.ptr, n * lat_dim * 4)?;
+                rm.c.copy_from(rm.pidx.ptr, c, ln.pidx, nk * 4)?;
+                rm.c.copy_from(rm.dec_lat_f.ptr, c, ln.lat_f, n * lat_dim * 4)?;
                 (rm.pidx.ptr, rm.dec_lat_f.ptr)
             };
             unsafe {
@@ -7068,10 +7107,10 @@ unsafe fn launch_peer_moe_decode(
                         src: &rm.dec_src,
                         xg: &rm.dec_xg,
                         qp: &rm.qp,
-                        y2: &d.y2,
+                        y2: ln.y2,
                     },
                 )?;
-                rm.c.record_event(rm.ev)?;
+                rm.c.record_event(rm.ev_lane[ln.id][0])?;
             }
         }
     }
@@ -7082,6 +7121,7 @@ unsafe fn launch_peer_moe_decode(
 unsafe fn launch_primary_moe_decode(
     c: &Ctx,
     d: &Dev,
+    ln: &Lane,
     m: &MoeD,
     cfg: &Cfg,
     n: usize,
@@ -7116,9 +7156,9 @@ unsafe fn launch_primary_moe_decode(
                 kargs!(
                     d.w1_act.ptr,
                     nk as i32,
-                    d.lat_p[0].ptr,
-                    d.lat_p[1].ptr,
-                    d.lat_p[1].ptr,
+                    ln.lat_p[0],
+                    ln.lat_p[1],
+                    ln.lat_p[1],
                     lat_i,
                     one_i,
                     lat_i
@@ -7156,16 +7196,16 @@ unsafe fn launch_primary_moe_decode(
             cfg,
             n,
             ov.kd_use,
-            d.pidx.ptr,
+            ln.pidx,
             (w1_tab_ptr, w2_tab_ptr),
-            d.lat_f.ptr,
+            ln.lat_f,
             &GroupedRows {
                 act: [&d.w1_act, &d.w2_act],
-                pos: &d.dec_pos,
+                pos: ln.dec_pos,
                 src: &d.dec_src,
                 xg: &d.dec_xg,
                 qp: &d.qp,
-                y2: &d.y2,
+                y2: ln.y2,
             },
         )?;
     }
@@ -7173,36 +7213,38 @@ unsafe fn launch_primary_moe_decode(
 }
 
 /// The rows a shared expert on the other cards reads are complete at this point of the first card's stream.
-fn mark_shared_input(c: &Ctx, d: &Dev, m: &MoeD) -> Res<()> {
-    match &m.shared {
+fn mark_shared_input(c: &Ctx, d: &Dev, ln: &Lane, li: usize, m: &MoeD) -> Res<()> {
+    match ln.shared(li, m) {
         SharedD::Whole { .. } => Ok(()),
         SharedD::Split(_) => c.record_event(d.ev_tp),
     }
 }
 
-/// The first card needs `d.sh_out` from here on.
-fn wait_shared(c: &Ctx, d: &Dev, m: &MoeD) -> Res<()> {
-    if let SharedD::Split(s) = &m.shared {
+/// The first card needs the lane's `sh_out` from here on.
+fn wait_shared(c: &Ctx, d: &Dev, ln: &Lane, li: usize, m: &MoeD) -> Res<()> {
+    if let SharedD::Split(s) = ln.shared(li, m) {
         for sh in &s[1].shards {
-            c.wait_event(d.remotes[sh.card - 1].ev_sh[1])?;
+            c.wait_event(d.remotes[sh.card - 1].ev_lane[ln.id][2])?;
         }
     }
     Ok(())
 }
 
-/// Launch shared MoE decode path (`shared0 [fused 0x8000 relu2] -> shared1`) into `d.sh_out`: on the first card,
+/// Launch shared MoE decode path (`shared0 [fused 0x8000 relu2] -> shared1`) into the lane's `sh_out`: on the first card,
 /// or after `mark_shared_input` on the others, for `wait_shared` to collect.
 unsafe fn launch_shared_decode(
     c: &Ctx,
     d: &Dev,
+    ln: &Lane,
+    li: usize,
     m: &MoeD,
     cfg: &Cfg,
     x_planes: &Planes,
     n: usize,
 ) -> Res<()> {
     let (dim, exp_dim) = (cfg.dim, cfg.exp_hidden_dim);
-    let sh_pl = Planes { p0: d.sh_p[0].ptr, p1: d.sh_p[1].ptr, p2: d.sh_p[1].ptr, stride: exp_dim };
-    match &m.shared {
+    let sh_pl = Planes { p0: ln.sh_p[0], p1: ln.sh_p[1], p2: ln.sh_p[1], stride: exp_dim };
+    match ln.shared(li, m) {
         SharedD::Whole { s0, s1, .. } => unsafe {
             run_mmaset_nc(c, &d.hfx, &d.fx, s0, x_planes, dim, n)?;
             run_mmaset_nc(c, &d.hfx, &d.fx, s1, &sh_pl, exp_dim, n)?;
@@ -7218,11 +7260,11 @@ unsafe fn launch_shared_decode(
                     } else {
                         // every row of the second matrix reads the whole of the first one's output
                         for o in s[0].shards.iter().filter(|o| o.card != sh.card) {
-                            rm.c.wait_event(d.remotes[o.card - 1].ev_sh[0])?;
+                            rm.c.wait_event(d.remotes[o.card - 1].ev_lane[ln.id][1])?;
                         }
                     }
                     unsafe { run_mmaset_nc(rm.c, &rm.hfx, &rm.fx, &sh.set, planes, cols, n)? };
-                    rm.c.record_event(rm.ev_sh[stage])?;
+                    rm.c.record_event(rm.ev_lane[ln.id][1 + stage])?;
                 }
             }
         }
@@ -7253,11 +7295,102 @@ unsafe fn run_shared_big(c: &Ctx, d: &Dev, m: &MoeD, cfg: &Cfg, b: &Big, n: usiz
     }
 }
 
-/// Finish CPU overflow evaluation (zero-alloc on decode), sync peers, combine routed output, and update LRU cache.
+/// What the rows of a lane chose in a layer.
+struct Picked {
+    /// Some of it is with the host.
+    host: bool,
+    len: usize,
+    picks: [i32; 10 * NMAX],
+}
+
+impl Default for Picked {
+    fn default() -> Self {
+        Self { host: false, len: 0, picks: [0; 10 * NMAX] }
+    }
+}
+
+/// Waits for the choice of a layer's experts ([`launch_moe_route_decode`]) and for the rows the host needs with it.
 #[allow(clippy::too_many_arguments)]
-unsafe fn finish_moe_cpu_and_combine_decode(
+fn take_picks(
+    c: &Ctx,
+    ln: &Lane,
+    li: usize,
+    m: &MoeD,
+    cfg: &Cfg,
+    n: usize,
+    cpu_staged: bool,
+    gpu_runs_host: bool,
+) -> Res<Picked> {
+    let top_k = cfg.top_k;
+    let mut out = Picked::default();
+    let mut scr = ln.scr.lock().unwrap();
+    let snap = std::mem::take(&mut scr.homes_snap);
+    let homes: &[ExpHome] = if m.cache.is_some() { &snap } else { &m.homes };
+    let t_wait = std::time::Instant::now();
+    if n == 1 {
+        let mut one = [0i32; 32];
+        let need_picks = (prof() || m.cache.is_some()) && top_k <= one.len();
+        (out.host, out.len) = finish_cpu_overflow_decode(c, ln, cfg, cpu_staged, homes, gpu_runs_host, &mut scr, &mut one, need_picks)?;
+        out.picks[..out.len].copy_from_slice(&one[..out.len]);
+    } else {
+        finish_cpu_overflow_inputs(c, ln, cfg, n, cpu_staged, &mut scr)?;
+        if m.cache.is_some() {
+            out.len = (n * top_k).min(out.picks.len());
+            out.picks[..out.len].copy_from_slice(&scr.pidx[..out.len]);
+        }
+        let is_cpu = |h: ExpHome| h == ExpHome::CpuPool || !gpu_runs_host && h == ExpHome::HostArena;
+        out.host = scr.pidx[..n * top_k].iter().any(|&p| homes.get(p as usize).is_some_and(|&h| is_cpu(h)));
+    }
+    stat_ns(0, t_wait);
+    if stat_on() {
+        let off = |p: i32| (p as usize) < homes.len() && matches!(homes[p as usize], ExpHome::HostArena | ExpHome::CpuPool);
+        let picks = &scr.pidx[..n * top_k];
+        let mut cold: Vec<i32> = picks.iter().copied().filter(|&p| off(p)).collect();
+        stat_n(2, picks.len());
+        stat_n(3, cold.len());
+        stat_n(5, usize::from(!cold.is_empty()));
+        cold.sort_unstable();
+        cold.dedup();
+        stat_n(4, cold.len());
+        // the card with the most of the layer's experts
+        let mut by_card = [0usize; 9];
+        for (_, &p) in picks.iter().enumerate().filter(|(i, p)| !picks[..*i].contains(p)) {
+            match homes.get(p as usize) {
+                Some(ExpHome::PrimaryVram) => by_card[0] += 1,
+                Some(ExpHome::Peer(k)) => by_card[(k + 1).min(8)] += 1,
+                _ => {}
+            }
+        }
+        stat_n(7, by_card.into_iter().max().unwrap_or(0));
+    }
+    if n == 1 && prof() && out.len > 0 {
+        record_router_skew(li, &out.picks[..out.len], homes);
+    }
+    scr.homes_snap = snap;
+    Ok(out)
+}
+
+/// The host's experts of [`Picked`], their sums into the lane's scratch. `false`: there were none.
+fn host_sums(d: &Dev, scr: &Mutex<CpuOverflowScratch>, m: &MoeD, m_cpu: &crate::nemochonk::MoeLayer, cfg: &Cfg, n: usize, gpu_runs_host: bool) -> bool {
+    let t_host = std::time::Instant::now();
+    let mut scr = scr.lock().unwrap();
+    let snap = std::mem::take(&mut scr.homes_snap);
+    let homes: &[ExpHome] = if m.cache.is_some() { &snap } else { &m.homes };
+    movers::free(true);
+    let worked = eval_cpu_overflow_moe(&d.model, d.file.as_ref(), m_cpu, homes, gpu_runs_host, cfg, n, &mut scr);
+    movers::free(false);
+    scr.homes_snap = snap;
+    stat_ns(2, t_host);
+    worked
+}
+
+/// What the rows of a lane chose in a layer, and whether the host's experts among it have left sums: from the host's thread,
+/// or worked out here.
+#[allow(clippy::too_many_arguments)]
+fn host_part(
     c: &Ctx,
     d: &Dev,
+    ln: &Lane,
     li: usize,
     m: &MoeD,
     m_cpu: &crate::nemochonk::MoeLayer,
@@ -7265,128 +7398,45 @@ unsafe fn finish_moe_cpu_and_combine_decode(
     cfg: &Cfg,
     n: usize,
     ov: &OvMoeState,
-) -> Res<()> {
+) -> Res<(Picked, bool)> {
+    if let Some(host) = d.host.as_ref().filter(|_| ov.asked) {
+        return host.said(ln.id);
+    }
+    if !ov.run_cpu_dec {
+        return Ok((Picked::default(), false));
+    }
+    let p = take_picks(c, ln, li, m, cfg, n, ov.cpu_staged, ov.gpu_runs_host)?;
+    if let Some(target_li) = ov.pf_target
+        && let (Some(ld_next), Some(lc_next)) = (d.layers.get(target_li), layers_cpu.get(target_li))
+        && let (FfnD::Moe(m_next), FfnBlock::Moe(m_cpu_next)) = (&ld_next.ffn, &lc_next.ffn)
+    {
+        enqueue_lookahead_prefetch(c, d, target_li, m_next, m_cpu_next, cfg, n)?;
+    }
+    let summed = p.host && host_sums(d, ln.scr, m, m_cpu, cfg, n, ov.gpu_runs_host);
+    Ok((p, summed))
+}
+
+/// The experts' sums of a layer, the cards' and (`summed`) the host's, through the norm and the way up into `d.ffn_out`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn combine(c: &Ctx, d: &Dev, ln: &Lane, li: usize, m: &MoeD, cfg: &Cfg, n: usize, ov: &OvMoeState, summed: bool) -> Res<()> {
     let lat_dim = cfg.latent_dim;
-    let top_k = cfg.top_k;
-    let (n_i, k_i, lat_i) = (n as i32, top_k as i32, lat_dim as i32);
+    let (n_i, k_i, lat_i) = (n as i32, cfg.top_k as i32, lat_dim as i32);
     let eps = cfg.eps as f32;
     let nul = 0u64;
-    let mut dec_picks = [0i32; 32];
-    let mut dec_picks_len = 0usize;
-    let mut batch_picks = [0i32; 160];
-    let mut batch_picks_len = 0usize;
-    // the host's sums, for the launch that adds them
-    let mut extra_ptr = 0u64;
-    if ov.run_cpu_dec {
-        let mut scr = d.cpu_scr.lock().unwrap();
-        let snap = if let Some(mtx) = &m.cache {
-            let mut s = std::mem::take(&mut scr.homes_snap);
-            let cache = mtx.lock().unwrap();
-            s.resize(cache.homes.len(), ExpHome::CpuPool);
-            s.copy_from_slice(&cache.homes);
-            Some(s)
-        } else {
-            None
-        };
-        let homes_ref: &[ExpHome] = snap.as_deref().unwrap_or(&m.homes);
-        let t_wait = std::time::Instant::now();
-        let has_cpu = if n == 1 {
-            let need_picks = (prof() || m.cache.is_some()) && top_k <= dec_picks.len();
-            let (has_cpu, plen) = finish_cpu_overflow_decode(
-                c,
-                d,
-                cfg,
-                ov.cpu_staged,
-                homes_ref,
-                ov.gpu_runs_host,
-                &mut scr,
-                &mut dec_picks,
-                need_picks,
-            )?;
-            dec_picks_len = plen;
-            has_cpu
-        } else {
-            finish_cpu_overflow_inputs(c, d, cfg, n, ov.cpu_staged, &mut scr)?;
-            if m.cache.is_some() {
-                let nk_copy = (n * top_k).min(batch_picks.len());
-                batch_picks[..nk_copy].copy_from_slice(&scr.pidx[..nk_copy]);
-                batch_picks_len = nk_copy;
-            }
-            let is_cpu = |h: ExpHome| -> bool {
-                if ov.gpu_runs_host {
-                    h == ExpHome::CpuPool
-                } else {
-                    matches!(h, ExpHome::HostArena | ExpHome::CpuPool)
-                }
-            };
-            scr.pidx[..n * top_k]
-                .iter()
-                .any(|&p| (p as usize) < homes_ref.len() && is_cpu(homes_ref[p as usize]))
-        };
-        stat_ns(0, t_wait);
-        if stat_on() {
-            let off = |p: i32| (p as usize) < homes_ref.len() && matches!(homes_ref[p as usize], ExpHome::HostArena | ExpHome::CpuPool);
-            let picks = &scr.pidx[..n * top_k];
-            let mut cold: Vec<i32> = picks.iter().copied().filter(|&p| off(p)).collect();
-            stat_n(2, picks.len());
-            stat_n(3, cold.len());
-            stat_n(5, usize::from(!cold.is_empty()));
-            cold.sort_unstable();
-            cold.dedup();
-            stat_n(4, cold.len());
-            // the card with the most of the layer's experts
-            let mut by_card = [0usize; 9];
-            for (_, &p) in picks.iter().enumerate().filter(|(i, p)| !picks[..*i].contains(p)) {
-                match homes_ref.get(p as usize) {
-                    Some(ExpHome::PrimaryVram) => by_card[0] += 1,
-                    Some(ExpHome::Peer(k)) => by_card[(k + 1).min(8)] += 1,
-                    _ => {}
-                }
-            }
-            stat_n(7, by_card.into_iter().max().unwrap_or(0));
-        }
-        if n == 1 && prof() && dec_picks_len > 0 {
-            record_router_skew(li, &dec_picks[..dec_picks_len], homes_ref);
-        }
-        if let Some(target_li) = ov.pf_target
-            && let (Some(ld_next), Some(lc_next)) = (d.layers.get(target_li), layers_cpu.get(target_li))
-            && let (FfnD::Moe(m_next), FfnBlock::Moe(m_cpu_next)) = (&ld_next.ffn, &lc_next.ffn)
-        {
-            enqueue_lookahead_prefetch(c, d, target_li, m_next, m_cpu_next, cfg, n)?;
-        }
-        if has_cpu {
-            let t_host = std::time::Instant::now();
-            movers::free(true);
-            let had_cpu_work = eval_cpu_overflow_moe(
-                &d.model,
-                d.file.as_ref(),
-                m_cpu,
-                homes_ref,
-                ov.gpu_runs_host,
-                cfg,
-                n,
-                &mut scr,
-            );
-            movers::free(false);
-            stat_ns(2, t_host);
-            if had_cpu_work {
-                let t_push = std::time::Instant::now();
-                extra_ptr = push_extra_acc(c, d, cfg, n, &scr.extra)?;
-                stat_ns(3, t_push);
-            }
-        }
-        if let Some(s) = snap {
-            scr.homes_snap = s;
-        }
+    let mut extra_ptr = nul;
+    if summed {
+        let t_push = std::time::Instant::now();
+        extra_ptr = push_extra_acc(c, ln, cfg, n, &ln.scr.lock().unwrap().extra)?;
+        stat_ns(3, t_push);
     }
     if ov.has_peers {
         for rm in &d.remotes {
             if rm.layers[li].is_some() {
-                unsafe { c.wait_event(rm.ev)? };
+                c.wait_event(rm.ev_lane[ln.id][0])?;
             }
         }
     }
-    let pos_ptr = if n > 1 { d.dec_pos.ptr } else { nul };
+    let pos_ptr = if n > 1 { ln.dec_pos.ptr } else { nul };
     unsafe {
         c.launch(
             d.fx.moe_combine_norm,
@@ -7394,9 +7444,9 @@ unsafe fn finish_moe_cpu_and_combine_decode(
             256,
             0,
             kargs!(
-                d.y2.ptr,
+                ln.y2.ptr,
                 pos_ptr,
-                d.pwt.ptr,
+                ln.pwt,
                 extra_ptr,
                 m.norm.ptr,
                 eps,
@@ -7409,16 +7459,25 @@ unsafe fn finish_moe_cpu_and_combine_decode(
                 lat_i
             ),
         )?;
-        let acc_pl = Planes {
-            p0: d.acc_p[0].ptr,
-            p1: d.acc_p[1].ptr,
-            p2: d.acc_p[1].ptr,
-            stride: lat_dim,
-        };
-        run_mmaset_nc(c, &d.hfx, &d.fx, &m.up, &acc_pl, lat_dim, n)?;
+        let acc_pl = Planes { p0: d.acc_p[0].ptr, p1: d.acc_p[1].ptr, p2: d.acc_p[1].ptr, stride: lat_dim };
+        run_mmaset_nc(c, &d.hfx, &d.fx, &m.up, &acc_pl, lat_dim, n)
     }
+}
+
+/// Counts what a step has picked in a layer, and moves experts by it.
+#[allow(clippy::too_many_arguments)]
+fn count_picks(
+    c: &Ctx,
+    d: &Dev,
+    li: usize,
+    m: &MoeD,
+    m_cpu: &crate::nemochonk::MoeLayer,
+    layers_cpu: &[Layer],
+    cfg: &Cfg,
+    picks: &[i32],
+    n: usize,
+) -> Res<()> {
     let t_cache = std::time::Instant::now();
-    let picks = if n == 1 { &dec_picks[..dec_picks_len] } else { &batch_picks[..batch_picks_len] };
     if let Some(cache_mtx) = &m.cache
         && !picks.is_empty()
     {
@@ -7436,6 +7495,25 @@ unsafe fn finish_moe_cpu_and_combine_decode(
     Ok(())
 }
 
+/// The rest of a layer's routed experts after their launches: the host's, the sums, the count.
+#[allow(clippy::too_many_arguments)]
+unsafe fn finish_moe_cpu_and_combine_decode(
+    c: &Ctx,
+    d: &Dev,
+    ln: &Lane,
+    li: usize,
+    m: &MoeD,
+    m_cpu: &crate::nemochonk::MoeLayer,
+    layers_cpu: &[Layer],
+    cfg: &Cfg,
+    n: usize,
+    ov: &OvMoeState,
+) -> Res<()> {
+    let (p, summed) = host_part(c, d, ln, li, m, m_cpu, layers_cpu, cfg, n, ov)?;
+    unsafe { combine(c, d, ln, li, m, cfg, n, ov, summed)? };
+    count_picks(c, d, li, m, m_cpu, layers_cpu, cfg, &p.picks[..p.len], n)
+}
+
 /// The choice of a layer's experts ahead of its mixer's projection, so that
 /// the host's share of them has the projection's time too. `CMF_NC_ROUTE_FIRST=0`: after it.
 fn route_first() -> bool {
@@ -7444,13 +7522,16 @@ fn route_first() -> bool {
 }
 
 /// Choose the experts of a shortcut-MoE layer and send the choice to the
-/// host: the layer's mixer takes no part in it.
+/// host: the layer's mixer takes no part in it. The host's thread begins
+/// with its share as soon as the choice is there.
 #[allow(clippy::too_many_arguments)]
 fn start_route(
     c: &Ctx,
     d: &Dev,
+    ln: &Lane,
     li: usize,
     ffn: &FfnD,
+    ffn_cpu: &FfnBlock,
     cfg: &Cfg,
     sc_planes: &Planes,
     n: usize,
@@ -7466,7 +7547,11 @@ fn start_route(
         }
         // SAFETY: the buffers of `d` outlive the stream's work; the route
         // writes none that a mixer reads or writes.
-        let ov = unsafe { launch_moe_route_decode(c, d, li, m, cfg, sc_planes, n)? };
+        let mut ov = unsafe { launch_moe_route_decode(c, d, ln, li, m, cfg, sc_planes, n)? };
+        if let (Some(host), FfnBlock::Moe(m_cpu), true, true, None) = (&d.host, ffn_cpu, ov.run_cpu_dec, ov.cpu_staged, ov.pf_target) {
+            host.ask(lanes::Job { lane: ln.id, c, d, ln: (&raw const *ln).cast(), li, m: &**m, m_cpu, cfg, n, gpu_runs_host: ov.gpu_runs_host })?;
+            ov.asked = true;
+        }
         st(c, 5, is_big, tp)?;
         return Ok(Some(ov));
     }
@@ -7479,6 +7564,7 @@ fn start_route(
 fn start_peer_experts(
     c: &Ctx,
     d: &Dev,
+    ln: &Lane,
     li: usize,
     cfg: &Cfg,
     n: usize,
@@ -7488,27 +7574,64 @@ fn start_peer_experts(
 ) -> Res<()> {
     if let Some(ov) = ov.filter(|ov| ov.has_peers) {
         // SAFETY: as `start_route`; the cards wait for the route's event.
-        unsafe { launch_peer_moe_decode(c, d, li, cfg, n, ov.bpj_w1, ov.bpj_w2)? };
+        unsafe { launch_peer_moe_decode(c, d, ln, li, cfg, n, ov.bpj_w1, ov.bpj_w2)? };
         st(c, 5, is_big, tp)?;
     }
     Ok(())
 }
 
+/// The rows of a pass.
+fn rows_of(segs: &[Seg]) -> usize {
+    segs.last().map_or(0, |s| s.row + s.n)
+}
+
+/// `[pos, n]` of every segment, as the kernels read them.
+fn put_segs(c: &Ctx, d: &Dev, segs: &[Seg]) -> Res<()> {
+    let cr: Vec<i32> = segs.iter().flat_map(|s| [s.pos as i32, s.n as i32]).collect();
+    if cr.len() * 4 > d.cr.bytes {
+        return Err(format!("{} conversations in one pass", segs.len()));
+    }
+    // SAFETY: the driver has taken a copy of so few numbers when the call returns.
+    unsafe { cu::memcpy_htod_async(d.cr.ptr, &cr, c.stream).map_err(derr) }
+}
+
+/// `what` (and `extra`) of a layer's block into the residual streams of a lane.
+#[allow(clippy::too_many_arguments)]
+unsafe fn write_back(c: &Ctx, d: &Dev, ln: &Lane, cfg: &Cfg, n: usize, what: u64, extra: u64, wr: &WideD) -> Res<()> {
+    let (dim, nr) = (cfg.dim, cfg.num_residuals);
+    let wt = (n * nr * if dim & 3 == 0 { dim >> 2 } else { dim }) as u64;
+    let (n_i, dim_i, nr_i) = (n as i32, dim as i32, nr as i32);
+    unsafe {
+        c.launch(
+            d.fx.wide_write,
+            (wt.div_ceil(256) as u32, 1),
+            256,
+            0,
+            kargs!(ln.streams, what, extra, wr.write.ptr, wr.ret.ptr, cfg.max_forget, n_i, dim_i, nr_i),
+        )
+    }
+}
+
+/// The rows of `segs` through the model: the matrices, the experts and the head for all of them together, what depends on a
+/// conversation for each by itself. `grid`: attention for so many positions, whatever the position is (a recorded step).
+/// Begins at layer `from`. A lane of [`lanes::take_turns`] stops where its rows wait for the host, `Some` with the layer.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)]
-unsafe fn run_step(
+unsafe fn go(
     c: &Ctx,
     d: &Dev,
+    ln: &Lane,
     layers_cpu: &[Layer],
     cfg: &Cfg,
-    dsa_key_grid: usize,
-    n: usize,
-    want_logits: bool,
-    all_logits: bool,
+    segs: &[Seg],
+    grid: Option<usize>,
     record_tape: bool,
-) -> Res<()> {
+    from: usize,
+    tp: &mut std::time::Instant,
+) -> Res<Option<(usize, OvMoeState)>> {
     let f = &d.fx;
     let hfx = &d.hfx;
+    let n = rows_of(segs);
     let big = d.big.as_ref().filter(|_| n > NMAX);
     let is_big = big.is_some();
 
@@ -7520,30 +7643,20 @@ unsafe fn run_step(
     let cap_i = d.score_stride(n);
     let nul = 0u64;
 
-    if let Some(e) = d.keeper.as_ref().and_then(|k| k.failed.lock().unwrap().take()) {
-        return Err(e);
-    }
-    let _kept = KeeperIdle(d.keeper.as_ref());
-    let mut tp = std::time::Instant::now();
-    unsafe {
+    if from == 0 {
         let init_tot = (n * nr * dim) as u64;
-        c.launch(
-            f.wide_init,
-            (init_tot.div_ceil(256) as u32, 1),
-            256,
-            0,
-            kargs!(d.emb.ptr, d.streams.ptr, n_i, dim_i, nr_i),
-        )?;
+        let emb = d.emb.ptr + (ln.row * dim * 4) as u64;
+        unsafe { c.launch(f.wide_init, (init_tot.div_ceil(256) as u32, 1), 256, 0, kargs!(emb, ln.streams, n_i, dim_i, nr_i))? };
+        st(c, 0, is_big, tp)?;
     }
-    st(c, 0, is_big, &mut tp)?;
 
-    for (li, (l, l_cpu)) in d.layers.iter().zip(layers_cpu).enumerate() {
+    for (li, (l, l_cpu)) in d.layers.iter().zip(layers_cpu).enumerate().skip(from) {
         let (xp0, xp1, xf16) = if is_big {
             (0u64, 0u64, big.unwrap().x16.ptr)
         } else {
-            (d.xp[0].ptr, d.xp[1].ptr, 0u64)
+            (ln.xp[0], ln.xp[1], 0u64)
         };
-        let x_planes = Planes { p0: d.xp[0].ptr, p1: d.xp[1].ptr, p2: d.xp[1].ptr, stride: dim };
+        let x_planes = Planes { p0: ln.xp[0], p1: ln.xp[1], p2: ln.xp[1], stride: dim };
         let sc_planes = Planes { p0: d.sc_xp[0].ptr, p1: d.sc_xp[1].ptr, p2: d.sc_xp[1].ptr, stride: dim };
 
         unsafe {
@@ -7557,7 +7670,7 @@ unsafe fn run_step(
                         1024,
                         0,
                         kargs!(
-                            d.streams.ptr,
+                            ln.streams,
                             l.attn_wr.read.ptr,
                             l.input_norm.ptr,
                             d.x.ptr,
@@ -7584,7 +7697,7 @@ unsafe fn run_step(
                         1024,
                         0,
                         kargs!(
-                            d.streams.ptr,
+                            ln.streams,
                             l.attn_wr.read.ptr,
                             l.input_norm.ptr,
                             eps,
@@ -7600,7 +7713,7 @@ unsafe fn run_step(
                 }
             }
         }
-        st(c, 0, is_big, &mut tp)?;
+        st(c, 0, is_big, tp)?;
 
         // Mixer
         let mut ov_state: Option<OvMoeState> = None;
@@ -7613,7 +7726,7 @@ unsafe fn run_step(
             proj.mark(c, d.ev_tp)?;
         }
         if route_first() {
-            ov_state = start_route(c, d, li, &l.ffn, cfg, &sc_planes, n, is_big, &mut tp)?;
+            ov_state = start_route(c, d, ln, li, &l.ffn, &l_cpu.ffn, cfg, &sc_planes, n, is_big, tp)?;
         }
         if big.is_none() {
             unsafe { proj.send(c, &d.remotes, d.ev_tp, &x_planes, dim, n)? };
@@ -7655,57 +7768,65 @@ unsafe fn run_step(
                         g.proj.take(c, hfx, f, &d.remotes, &x_planes, dim, n, launch_fmv2)?;
                     }
                 }
-                st(c, 1, is_big, &mut tp)?;
+                st(c, 1, is_big, tp)?;
                 if record_tape
                     && let Some(sp) = &g.spec
                 {
+                    let tape = |b: &Buf, width: usize| b.ptr + (ln.row * width * 4) as u64;
                     unsafe {
-                        cu::memcpy_dtod_async(sp.tape_q.ptr, d.q_f.ptr, n * q_dim * 4, c.stream).map_err(derr)?;
-                        cu::memcpy_dtod_async(sp.tape_k.ptr, d.k_f.ptr, n * k_dim * 4, c.stream).map_err(derr)?;
-                        cu::memcpy_dtod_async(sp.tape_v.ptr, d.v_f.ptr, n * v_dim * 4, c.stream).map_err(derr)?;
-                        cu::memcpy_dtod_async(sp.tape_decay.ptr, d.decay_raw.ptr, n * cfg.gdp_v_heads * 4, c.stream).map_err(derr)?;
-                        cu::memcpy_dtod_async(sp.tape_beta.ptr, d.beta_raw.ptr, n * cfg.gdp_v_heads * cfg.gdp_nh * 4, c.stream).map_err(derr)?;
+                        cu::memcpy_dtod_async(tape(&sp.tape_q, q_dim), d.q_f.ptr, n * q_dim * 4, c.stream).map_err(derr)?;
+                        cu::memcpy_dtod_async(tape(&sp.tape_k, k_dim), d.k_f.ptr, n * k_dim * 4, c.stream).map_err(derr)?;
+                        cu::memcpy_dtod_async(tape(&sp.tape_v, v_dim), d.v_f.ptr, n * v_dim * 4, c.stream).map_err(derr)?;
+                        cu::memcpy_dtod_async(tape(&sp.tape_decay, cfg.gdp_v_heads), d.decay_raw.ptr, n * cfg.gdp_v_heads * 4, c.stream).map_err(derr)?;
+                        cu::memcpy_dtod_async(tape(&sp.tape_beta, cfg.gdp_v_heads * cfg.gdp_nh), d.beta_raw.ptr, n * cfg.gdp_v_heads * cfg.gdp_nh * 4, c.stream).map_err(derr)?;
                     }
                 }
                 if !route_first() {
-                    ov_state = start_route(c, d, li, &l.ffn, cfg, &sc_planes, n, is_big, &mut tp)?;
+                    ov_state = start_route(c, d, ln, li, &l.ffn, &l_cpu.ffn, cfg, &sc_planes, n, is_big, tp)?;
                 }
-                start_peer_experts(c, d, li, cfg, n, ov_state.as_ref(), is_big, &mut tp)?;
+                start_peer_experts(c, d, ln, li, cfg, n, ov_state.as_ref(), is_big, tp)?;
 
                 unsafe {
                     let ck_i = cfg.gdp_conv_k as i32;
                     let (qd_i, kd_i, vd_i) = (q_dim as i32, k_dim as i32, v_dim as i32);
                     let qkv_tot = (q_dim + k_dim + v_dim) as u64;
+                    let (hist, s_len) = (cfg.gdp_conv_k.saturating_sub(1), cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd);
+                    for sg in segs {
+                    // where the rows of this conversation begin, and its own state
+                    let at = |b: &Buf, width: usize| b.ptr + (sg.row * width * 4) as u64;
+                    let own = |b: &Buf, len: usize| b.ptr + (sg.seat * len * 4) as u64;
+                    let n_i = sg.n as i32;
                     c.launch(
                         f.gdp_conv_silu_qkv,
                         (qkv_tot.div_ceil(256) as u32, 1),
                         256,
                         0,
                         kargs!(
-                            d.q_f.ptr,
+                            at(&d.q_f, q_dim),
                             g.q_conv.ptr,
-                            g.conv_q.ptr,
-                            d.qc_f.ptr,
+                            own(&g.conv_q, q_dim * hist),
+                            at(&d.qc_f, q_dim),
                             qd_i,
-                            d.k_f.ptr,
+                            at(&d.k_f, k_dim),
                             g.k_conv.ptr,
-                            g.conv_k.ptr,
-                            d.kc_f.ptr,
+                            own(&g.conv_k, k_dim * hist),
+                            at(&d.kc_f, k_dim),
                             kd_i,
-                            d.v_f.ptr,
+                            at(&d.v_f, v_dim),
                             g.v_conv.ptr,
-                            g.conv_v.ptr,
-                            d.vc_f.ptr,
+                            own(&g.conv_v, v_dim * hist),
+                            at(&d.vc_f, v_dim),
                             vd_i,
                             n_i,
                             ck_i
                         ),
                     )?;
 
+                    let o_at = (sg.row * o_dim * 2) as u64;
                     let (op0, op1, of16) = if is_big {
-                        (0u64, 0u64, big.unwrap().m16.ptr)
+                        (0u64, 0u64, big.unwrap().m16.ptr + o_at)
                     } else {
-                        (d.gdp_op[0].ptr, d.gdp_op[1].ptr, 0u64)
+                        (d.gdp_op[0].ptr + o_at, d.gdp_op[1].ptr + o_at, 0u64)
                     };
                     let (has_lb, lb) = match cfg.decay_lower_bound {
                         Some(v) => (1i32, v),
@@ -7722,17 +7843,17 @@ unsafe fn run_step(
                         512,
                         0,
                         kargs!(
-                            d.qc_f.ptr,
-                            d.kc_f.ptr,
-                            d.vc_f.ptr,
-                            d.gate_f.ptr,
-                            d.decay_raw.ptr,
-                            d.beta_raw.ptr,
+                            at(&d.qc_f, q_dim),
+                            at(&d.kc_f, k_dim),
+                            at(&d.vc_f, v_dim),
+                            at(&d.gate_f, o_dim),
+                            at(&d.decay_raw, cfg.gdp_v_heads),
+                            at(&d.beta_raw, cfg.gdp_v_heads * cfg.gdp_nh),
                             g.a_log.ptr,
                             g.dt_bias.ptr,
                             g.o_norm.ptr,
-                            g.s.ptr,
-                            d.gdp_o.ptr,
+                            own(&g.s, s_len),
+                            at(&d.gdp_o, o_dim),
                             op0,
                             op1,
                             of16,
@@ -7745,6 +7866,7 @@ unsafe fn run_step(
                             lb
                         ),
                     )?;
+                    }
                     if let Some(b) = big {
                         g.wo.run_big(c, hfx, b, &d.remotes, d.ev_tp, b.m16.ptr, o_dim, n)?;
                     } else {
@@ -7757,7 +7879,7 @@ unsafe fn run_step(
                         g.wo.run(c, hfx, f, &d.remotes, d.ev_tp, &o_pl, o_dim, n)?;
                     }
                 }
-                st(c, 2, is_big, &mut tp)?;
+                st(c, 2, is_big, tp)?;
             }
             MixerD::Dsa(ds) => {
                 let mqa_q_dim = cfg.mqa_heads * cfg.mqa_hd;
@@ -7769,14 +7891,16 @@ unsafe fn run_step(
                         ds.qkv.take(c, hfx, f, &d.remotes, &x_planes, dim, n, || Ok(()))?;
                     }
                 }
-                st(c, 3, is_big, &mut tp)?;
+                st(c, 3, is_big, tp)?;
                 if !route_first() {
-                    ov_state = start_route(c, d, li, &l.ffn, cfg, &sc_planes, n, is_big, &mut tp)?;
+                    ov_state = start_route(c, d, ln, li, &l.ffn, &l_cpu.ffn, cfg, &sc_planes, n, is_big, tp)?;
                 }
-                start_peer_experts(c, d, li, cfg, n, ov_state.as_ref(), is_big, &mut tp)?;
+                start_peer_experts(c, d, ln, li, cfg, n, ov_state.as_ref(), is_big, tp)?;
 
                 unsafe {
-                    let run_sparse = ds.use_sparse && ds.indexer.is_some() && dsa_key_grid > cfg.ix_topk;
+                    // a conversation is read by its index once it is longer than what the index picks
+                    let sparse = |sg: &Seg| ds.use_sparse && ds.indexer.is_some() && grid.unwrap_or(sg.pos + sg.n) > cfg.ix_topk;
+                    let run_sparse = segs.iter().any(sparse);
                     let (ix_hd_i, has_ix_i, ik_ptr, ik_cache_ptr) = match &ds.indexer {
                         Some(ix) => {
                             if run_sparse {
@@ -7846,109 +7970,121 @@ unsafe fn run_step(
                         None => (0i32, 0i32, nul, nul),
                     };
 
-                    let kv_tot = ((n * mqa_kv_dim).max(n * cfg.ix_hd)) as u64;
                     let kvs_i = mqa_kv_dim as i32;
-                    c.launch(
-                        f.dsa_kv_put,
-                        (kv_tot.div_ceil(256) as u32, 1),
-                        256,
-                        0,
-                        kargs!(
-                            d.mk_f.ptr,
-                            d.mv_f.ptr,
-                            ik_ptr,
-                            ds.k_cache.ptr,
-                            ds.v_cache.ptr,
-                            ik_cache_ptr,
-                            d.cr.ptr,
-                            n_i,
-                            kvs_i,
-                            ix_hd_i,
-                            has_ix_i
-                        ),
-                    )?;
+                    for (i, sg) in segs.iter().enumerate() {
+                        let run_sparse = sparse(sg);
+                        // where the rows of this conversation begin, its keys and values, and its `[pos, n]`
+                        let at = |b: &Buf, width: usize| b.ptr + (sg.row * width * 4) as u64;
+                        let own = |b: &Buf, width: usize| b.ptr + (sg.base * width * 2) as u64;
+                        let cr = ln.cr + (i * 8) as u64;
+                        let (n, n_i) = (sg.n, sg.n as i32);
+                        let ik_ptr = if ik_ptr == 0 { 0 } else { at(&d.ik_n_f, cfg.ix_hd) };
+                        let ik_cache_ptr = if ik_cache_ptr == 0 { 0 } else { ik_cache_ptr + (sg.base * cfg.ix_hd * 2) as u64 };
+                        let dsa_key_grid = grid.unwrap_or(sg.pos + sg.n);
+                        let kv_tot = ((n * mqa_kv_dim).max(n * cfg.ix_hd)) as u64;
+                        c.launch(
+                            f.dsa_kv_put,
+                            (kv_tot.div_ceil(256) as u32, 1),
+                            256,
+                            0,
+                            kargs!(
+                                at(&d.mk_f, mqa_kv_dim),
+                                at(&d.mv_f, mqa_kv_dim),
+                                ik_ptr,
+                                own(&ds.k_cache, mqa_kv_dim),
+                                own(&ds.v_cache, mqa_kv_dim),
+                                ik_cache_ptr,
+                                cr,
+                                n_i,
+                                kvs_i,
+                                ix_hd_i,
+                                has_ix_i
+                            ),
+                        )?;
 
-                    if let Some(ix) = &ds.indexer {
-                        if run_sparse {
-                            let w_scale = ((cfg.ix_nh * cfg.ix_hd) as f32).sqrt().recip();
-                            let ih_i = cfg.ix_nh as i32;
-                            c.launch(
-                                f.fmv,
-                                (cfg.ix_nh.div_ceil(8) as u32, n as u32),
-                                256,
-                                0,
-                                kargs!(ix.weights_proj.ptr, ih_i, dim_i, d.x.ptr, d.iw_f.ptr, w_scale, n_i),
-                            )?;
-                            c.launch(
-                                f.dsa_indexer_score,
-                                (dsa_key_grid.div_ceil(8) as u32, n as u32),
-                                256,
-                                0,
-                                kargs!(
-                                    d.iq_f.ptr,
-                                    d.iw_f.ptr,
-                                    ix.ik_cache.ptr,
-                                    d.ix_scores.ptr,
-                                    d.cr.ptr,
-                                    n_i,
-                                    cap_i,
-                                    ih_i,
-                                    ix_hd_i
-                                ),
-                            )?;
-                            let topk_i = cfg.ix_topk as i32;
-                            c.launch(
-                                f.dsa_indexer_select,
-                                (n as u32, 1),
-                                256,
-                                0,
-                                kargs!(
-                                    d.ix_scores.ptr,
-                                    d.sel_pos.ptr,
-                                    d.sel_cnt.ptr,
-                                    d.cr.ptr,
-                                    n_i,
-                                    cap_i,
-                                    topk_i
-                                ),
-                            )?;
+                        if let Some(ix) = &ds.indexer {
+                            if run_sparse {
+                                let w_scale = ((cfg.ix_nh * cfg.ix_hd) as f32).sqrt().recip();
+                                let ih_i = cfg.ix_nh as i32;
+                                c.launch(
+                                    f.fmv,
+                                    (cfg.ix_nh.div_ceil(8) as u32, n as u32),
+                                    256,
+                                    0,
+                                    kargs!(ix.weights_proj.ptr, ih_i, dim_i, at(&d.x, dim), at(&d.iw_f, cfg.ix_nh), w_scale, n_i),
+                                )?;
+                                c.launch(
+                                    f.dsa_indexer_score,
+                                    (dsa_key_grid.div_ceil(8) as u32, n as u32),
+                                    256,
+                                    0,
+                                    kargs!(
+                                        at(&d.iq_f, cfg.ix_nh * cfg.ix_hd),
+                                        at(&d.iw_f, cfg.ix_nh),
+                                        ik_cache_ptr,
+                                        at(&d.ix_scores, cap_i as usize),
+                                        cr,
+                                        n_i,
+                                        cap_i,
+                                        ih_i,
+                                        ix_hd_i
+                                    ),
+                                )?;
+                                let topk_i = cfg.ix_topk as i32;
+                                c.launch(
+                                    f.dsa_indexer_select,
+                                    (n as u32, 1),
+                                    256,
+                                    0,
+                                    kargs!(
+                                        at(&d.ix_scores, cap_i as usize),
+                                        at(&d.sel_pos, cfg.ix_topk),
+                                        at(&d.sel_cnt, 1),
+                                        cr,
+                                        n_i,
+                                        cap_i,
+                                        topk_i
+                                    ),
+                                )?;
+                            }
                         }
-                    }
 
-                    let (dp0, dp1, df16) = if is_big {
-                        (0u64, 0u64, big.unwrap().m16.ptr)
-                    } else {
-                        (d.dsa_op[0].ptr, d.dsa_op[1].ptr, 0u64)
-                    };
-                    let (nh_i, kvh_i, topk_i, sparse_i) = (
-                        cfg.mqa_heads as i32,
-                        cfg.mqa_kv_heads as i32,
-                        cfg.ix_topk as i32,
-                        run_sparse as i32,
-                    );
-                    c.launch(
-                        f.dsa_attn,
-                        (cfg.mqa_heads as u32, n as u32),
-                        256,
-                        0,
-                        kargs!(
-                            d.mq_f.ptr,
-                            ds.k_cache.ptr,
-                            ds.v_cache.ptr,
-                            d.sel_pos.ptr,
-                            d.sel_cnt.ptr,
-                            d.dsa_o.ptr,
-                            dp0,
-                            dp1,
-                            df16,
-                            d.cr.ptr,
-                            n_i,
-                            nh_i,
-                            kvh_i,
-                            topk_i,
-                            sparse_i
-                        ),
-                    )?;
+                        let o_at = (sg.row * mqa_q_dim * 2) as u64;
+                        let (dp0, dp1, df16) = if is_big {
+                            (0u64, 0u64, big.unwrap().m16.ptr + o_at)
+                        } else {
+                            (d.dsa_op[0].ptr + o_at, d.dsa_op[1].ptr + o_at, 0u64)
+                        };
+                        let (nh_i, kvh_i, topk_i, sparse_i) = (
+                            cfg.mqa_heads as i32,
+                            cfg.mqa_kv_heads as i32,
+                            cfg.ix_topk as i32,
+                            run_sparse as i32,
+                        );
+                        c.launch(
+                            f.dsa_attn,
+                            (cfg.mqa_heads as u32, n as u32),
+                            256,
+                            0,
+                            kargs!(
+                                at(&d.mq_f, mqa_q_dim),
+                                own(&ds.k_cache, mqa_kv_dim),
+                                own(&ds.v_cache, mqa_kv_dim),
+                                at(&d.sel_pos, cfg.ix_topk),
+                                at(&d.sel_cnt, 1),
+                                at(&d.dsa_o, mqa_q_dim),
+                                dp0,
+                                dp1,
+                                df16,
+                                cr,
+                                n_i,
+                                nh_i,
+                                kvh_i,
+                                topk_i,
+                                sparse_i
+                            ),
+                        )?;
+                    }
 
                     if let Some(b) = big {
                         ds.wo.run_big(c, hfx, b, &d.remotes, d.ev_tp, b.m16.ptr, mqa_q_dim, n)?;
@@ -7962,7 +8098,7 @@ unsafe fn run_step(
                         ds.wo.run(c, hfx, f, &d.remotes, d.ev_tp, &o_pl, mqa_q_dim, n)?;
                     }
                 }
-                st(c, 4, is_big, &mut tp)?;
+                st(c, 4, is_big, tp)?;
             }
         }
 
@@ -7975,7 +8111,7 @@ unsafe fn run_step(
                     1024,
                     0,
                     kargs!(
-                        d.streams.ptr,
+                        ln.streams,
                         d.mix_out.ptr,
                         l.attn_wr.write.ptr,
                         l.attn_wr.ret.ptr,
@@ -7993,7 +8129,7 @@ unsafe fn run_step(
                     ),
                 )?;
             }
-            st(c, 0, is_big, &mut tp)?;
+            st(c, 0, is_big, tp)?;
 
             match (&l.ffn, &l_cpu.ffn) {
                 (FfnD::None, _) => {}
@@ -8017,24 +8153,28 @@ unsafe fn run_step(
                             w2.run(c, hfx, f, &d.remotes, d.ev_tp, &h_pl, inter, n)?;
                         }
                     }
-                    st(c, 8, is_big, &mut tp)?;
+                    st(c, 8, is_big, tp)?;
                 }
                 (FfnD::Moe(m), FfnBlock::Moe(m_cpu)) if ov_state.is_some() => {
                     let ov = ov_state.as_ref().unwrap();
                     unsafe {
-                        mark_shared_input(c, d, m)?;
-                        launch_primary_moe_decode(c, d, m, cfg, n, ov)?;
-                        if ov.run_cpu_dec || ov.has_peers {
-                            launch_shared_decode(c, d, m, cfg, &x_planes, n)?;
+                        mark_shared_input(c, d, ln, li, m)?;
+                        launch_primary_moe_decode(c, d, ln, m, cfg, n, ov)?;
+                        if ln.two || ov.run_cpu_dec || ov.has_peers {
+                            launch_shared_decode(c, d, ln, li, m, cfg, &x_planes, n)?;
                         }
-                        finish_moe_cpu_and_combine_decode(c, d, li, m, m_cpu, layers_cpu, cfg, n, ov)?;
-                        st(c, 6, is_big, &mut tp)?;
+                        if ln.two {
+                            // the card has the other lane's rows next: see `lanes::take_turns`
+                            return Ok(ov_state.map(|ov| (li, ov)));
+                        }
+                        finish_moe_cpu_and_combine_decode(c, d, ln, li, m, m_cpu, layers_cpu, cfg, n, ov)?;
+                        st(c, 6, is_big, tp)?;
                         if !(ov.run_cpu_dec || ov.has_peers) {
-                            launch_shared_decode(c, d, m, cfg, &x_planes, n)?;
+                            launch_shared_decode(c, d, ln, li, m, cfg, &x_planes, n)?;
                         }
-                        wait_shared(c, d, m)?;
+                        wait_shared(c, d, ln, li, m)?;
                     }
-                    st(c, 7, is_big, &mut tp)?;
+                    st(c, 7, is_big, tp)?;
                 }
                 (FfnD::Moe(m), FfnBlock::Moe(m_cpu)) => {
                     let e_cnt = cfg.num_experts;
@@ -8069,7 +8209,7 @@ unsafe fn run_step(
                             )?;
                             wmul(c, hfx, b, &m.mats[0], b.m16.ptr, d.lat_f.ptr, n)?;
                         }
-                        st(c, 5, is_big, &mut tp)?;
+                        st(c, 5, is_big, tp)?;
                         // Grouped prefill MoE using `hy_mmp_16_1_8` (rmax = 64)
                         let nk = n * top_k;
                         let rmax = 64usize;
@@ -8121,7 +8261,7 @@ unsafe fn run_step(
                                 c.record_event(d.ev_route)?;
                             }
                             let cpu_staged = if cpu_overflow {
-                                enqueue_cpu_overflow_inputs(c, d, cfg, n)?
+                                enqueue_cpu_overflow_inputs(c, ln, cfg, n)?
                             } else {
                                 false
                             };
@@ -8337,7 +8477,7 @@ unsafe fn run_step(
                                     None
                                 };
                                 let homes_ref: &[ExpHome] = snap.as_deref().unwrap_or(&m.homes);
-                                finish_cpu_overflow_inputs(c, d, cfg, n, cpu_staged, &mut scr)?;
+                                finish_cpu_overflow_inputs(c, ln, cfg, n, cpu_staged, &mut scr)?;
                                 let had_cpu_work = eval_cpu_overflow_moe(
                                     &d.model,
                                     d.file.as_ref(),
@@ -8359,7 +8499,7 @@ unsafe fn run_step(
                                     prefill_picks.extend_from_slice(&scr.pidx[..nk.min(scr.pidx.len())]);
                                 }
                                 if had_cpu_work {
-                                    extra_ptr = push_extra_acc(c, d, cfg, n, &scr.extra)?;
+                                    extra_ptr = push_extra_acc(c, ln, cfg, n, &scr.extra)?;
                                 }
                                 if let Some(s) = snap {
                                     scr.homes_snap = s;
@@ -8404,25 +8544,25 @@ unsafe fn run_step(
                             drain_ready_promos(c, d)?;
                         }
                         let ov = unsafe {
-                            launch_moe_route_decode(c, d, li, m, cfg, &sc_planes, n)?
+                            launch_moe_route_decode(c, d, ln, li, m, cfg, &sc_planes, n)?
                         };
                         if ov.has_peers {
                             unsafe {
-                                launch_peer_moe_decode(c, d, li, cfg, n, ov.bpj_w1, ov.bpj_w2)?
+                                launch_peer_moe_decode(c, d, ln, li, cfg, n, ov.bpj_w1, ov.bpj_w2)?
                             };
                         }
-                        st(c, 5, is_big, &mut tp)?;
+                        st(c, 5, is_big, tp)?;
                         unsafe {
-                            mark_shared_input(c, d, m)?;
-                            launch_primary_moe_decode(c, d, m, cfg, n, &ov)?;
+                            mark_shared_input(c, d, ln, li, m)?;
+                            launch_primary_moe_decode(c, d, ln, m, cfg, n, &ov)?;
                             if ov.run_cpu_dec || ov.has_peers {
-                                launch_shared_decode(c, d, m, cfg, &x_planes, n)?;
+                                launch_shared_decode(c, d, ln, li, m, cfg, &x_planes, n)?;
                                 shared_done = true;
                             }
-                            finish_moe_cpu_and_combine_decode(c, d, li, m, m_cpu, layers_cpu, cfg, n, &ov)?;
+                            finish_moe_cpu_and_combine_decode(c, d, ln, li, m, m_cpu, layers_cpu, cfg, n, &ov)?;
                         }
                     }
-                    st(c, 6, is_big, &mut tp)?;
+                    st(c, 6, is_big, tp)?;
 
                     // Shared expert + add to `ffn_out`
                     unsafe {
@@ -8430,76 +8570,60 @@ unsafe fn run_step(
                             if let Some(b) = big {
                                 run_shared_big(c, d, m, cfg, b, n)?;
                             } else {
-                                launch_shared_decode(c, d, m, cfg, &x_planes, n)?;
+                                launch_shared_decode(c, d, ln, li, m, cfg, &x_planes, n)?;
                             }
                         }
                         if big.is_none() {
-                            wait_shared(c, d, m)?;
+                            wait_shared(c, d, ln, li, m)?;
                         }
                     }
-                    st(c, 7, is_big, &mut tp)?;
+                    st(c, 7, is_big, tp)?;
                 }
                 _ => unreachable!(),
             }
 
             let ffn_extra = match &l.ffn {
-                FfnD::Moe(_) => d.sh_out.ptr,
+                FfnD::Moe(_) => ln.sh_out,
                 _ => nul,
             };
-            unsafe {
-                let wt = if (dim & 3) == 0 {
-                    (n * nr * (dim >> 2)) as u64
-                } else {
-                    (n * nr * dim) as u64
-                };
-                c.launch(
-                    f.wide_write,
-                    (wt.div_ceil(256) as u32, 1),
-                    256,
-                    0,
-                    kargs!(
-                        d.streams.ptr,
-                        d.ffn_out.ptr,
-                        ffn_extra,
-                        ffn_wr.write.ptr,
-                        ffn_wr.ret.ptr,
-                        cfg.max_forget,
-                        n_i,
-                        dim_i,
-                        nr_i
-                    ),
-                )?;
-            }
-            st(c, 0, is_big, &mut tp)?;
+            unsafe { write_back(c, d, ln, cfg, n, d.ffn_out.ptr, ffn_extra, ffn_wr)? };
+            st(c, 0, is_big, tp)?;
         } else {
-            unsafe {
-                let wt = if (dim & 3) == 0 {
-                    (n * nr * (dim >> 2)) as u64
-                } else {
-                    (n * nr * dim) as u64
-                };
-                c.launch(
-                    f.wide_write,
-                    (wt.div_ceil(256) as u32, 1),
-                    256,
-                    0,
-                    kargs!(
-                        d.streams.ptr,
-                        d.mix_out.ptr,
-                        nul,
-                        l.attn_wr.write.ptr,
-                        l.attn_wr.ret.ptr,
-                        cfg.max_forget,
-                        n_i,
-                        dim_i,
-                        nr_i
-                    ),
-                )?;
-            }
-            st(c, 0, is_big, &mut tp)?;
+            unsafe { write_back(c, d, ln, cfg, n, d.mix_out.ptr, nul, &l.attn_wr)? };
+            st(c, 0, is_big, tp)?;
         }
     }
 
+    Ok(None)
+}
+
+/// The rows of `segs` through the layers ([`go`], in two lanes where that is faster) and, with `want_logits`, the head: the
+/// last row's logits, or all of them.
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_step(
+    c: &Ctx,
+    d: &Dev,
+    layers_cpu: &[Layer],
+    cfg: &Cfg,
+    segs: &[Seg],
+    grid: Option<usize>,
+    want_logits: bool,
+    all_logits: bool,
+    record_tape: bool,
+) -> Res<()> {
+    if let Some(e) = d.keeper.as_ref().and_then(|k| k.failed.lock().unwrap().take()) {
+        return Err(e);
+    }
+    let _kept = KeeperIdle(d.keeper.as_ref());
+    let n = rows_of(segs);
+    let is_big = d.big.is_some() && n > NMAX;
+    let mut tp = std::time::Instant::now();
+    if let Some(cut) = lanes::cut(d, segs).filter(|_| grid.is_none() && want_logits && all_logits) {
+        return unsafe { lanes::take_turns(c, d, layers_cpu, cfg, segs, cut, record_tape) };
+    }
+    let ln = &d.lane();
+    let _idle = d.host.as_ref().map(lanes::Idle);
+    unsafe { go(c, d, ln, layers_cpu, cfg, segs, grid, record_tape, 0, &mut tp)? };
     if want_logits {
         let (out_n, row0) = if all_logits { (n, 0) } else { (1, n - 1) };
         unsafe { read_out(c, d, cfg, d.streams.ptr, row0, out_n)? };
@@ -8508,11 +8632,12 @@ unsafe fn run_step(
     Ok(())
 }
 
-/// Rows `row0..row0 + out_n` of `streams` through the final norm and the head: into `d.fin` and `d.logits`.
-unsafe fn read_out(c: &Ctx, d: &Dev, cfg: &Cfg, streams: u64, row0: usize, out_n: usize) -> Res<()> {
+/// Rows `row0..row0 + out_n` of `streams` through the final norm, into the rows of `d.fin` from `to` on.
+unsafe fn last_norm(c: &Ctx, d: &Dev, cfg: &Cfg, streams: u64, row0: usize, out_n: usize, to: usize) -> Res<()> {
     let (dim, eps, nul) = (cfg.dim, cfg.eps as f32, 0u64);
     let (dim_i, nr_i, row0) = (dim as i32, cfg.num_residuals as i32, row0 as i32);
-    let out_raw = d.mtp.as_ref().filter(|_| !mtp_h_post()).map_or(nul, |m| m.fin_raw.ptr);
+    let (wide, half) = ((to * dim * 4) as u64, (to * dim * 2) as u64);
+    let out_raw = d.mtp.as_ref().filter(|_| !mtp_h_post()).map_or(nul, |m| m.fin_raw.ptr + wide);
     unsafe {
         c.launch(
             d.fx.wide_readout_norm,
@@ -8524,10 +8649,10 @@ unsafe fn read_out(c: &Ctx, d: &Dev, cfg: &Cfg, streams: u64, row0: usize, out_n
                 d.wide_readout.ptr,
                 d.norm.ptr,
                 eps,
-                d.fin.ptr,
+                d.fin.ptr + wide,
                 out_raw,
-                d.fin_p[0].ptr,
-                d.fin_p[1].ptr,
+                d.fin_p[0].ptr + half,
+                d.fin_p[1].ptr + half,
                 nul,
                 row0,
                 dim_i,
@@ -8537,10 +8662,23 @@ unsafe fn read_out(c: &Ctx, d: &Dev, cfg: &Cfg, streams: u64, row0: usize, out_n
         if mtp_h_post()
             && let Some(m) = &d.mtp
         {
-            cu::memcpy_dtod_async(m.fin_raw.ptr, d.fin.ptr, out_n * dim * 4, c.stream).map_err(derr)?;
+            cu::memcpy_dtod_async(m.fin_raw.ptr + wide, d.fin.ptr + wide, out_n * dim * 4, c.stream).map_err(derr)?;
         }
-        let f_pl = Planes { p0: d.fin_p[0].ptr, p1: d.fin_p[1].ptr, p2: d.fin_p[1].ptr, stride: dim };
-        d.head.run(c, &d.hfx, &d.fx, &d.remotes, d.ev_tp, &f_pl, dim, out_n)
+    }
+    Ok(())
+}
+
+/// `n` rows of [`last_norm`] through the head, into `d.logits`.
+unsafe fn head(c: &Ctx, d: &Dev, cfg: &Cfg, n: usize) -> Res<()> {
+    let f_pl = Planes { p0: d.fin_p[0].ptr, p1: d.fin_p[1].ptr, p2: d.fin_p[1].ptr, stride: cfg.dim };
+    unsafe { d.head.run(c, &d.hfx, &d.fx, &d.remotes, d.ev_tp, &f_pl, cfg.dim, n) }
+}
+
+/// Rows `row0..row0 + out_n` of `streams` through the final norm and the head: into `d.fin` and `d.logits`.
+unsafe fn read_out(c: &Ctx, d: &Dev, cfg: &Cfg, streams: u64, row0: usize, out_n: usize) -> Res<()> {
+    unsafe {
+        last_norm(c, d, cfg, streams, row0, out_n, 0)?;
+        head(c, d, cfg, out_n)
     }
 }
 
@@ -8550,7 +8688,7 @@ fn mtp_cache_only() -> bool {
     *ON.get_or_init(|| std::env::var("CMF_NC_MTP_CACHE_ONLY").as_deref() != Ok("0"))
 }
 
-/// Run one native NemoChonk MTP step (`n <= NMAX`) at KV position `mtp_pos` with
+/// Run one native NemoChonk MTP step for the rows of `segs` (`NMAX` at most) at their positions with
 /// inputs `h_in_ptr[n, dim]` and `emb_ptr[n, dim]`. Updates `mtp.h_cur[0..n]` in place.
 /// All MTP experts reside permanently in VRAM across 1..N cards (zero CPU overflow).
 #[allow(clippy::too_many_arguments)]
@@ -8559,13 +8697,13 @@ unsafe fn run_mtp_step(
     d: &Dev,
     mtp: &MtpD,
     cfg: &Cfg,
-    mtp_pos: usize,
-    n: usize,
+    segs: &[Seg],
     h_in_ptr: u64,
     emb_ptr: u64,
     want_logits: bool,
 ) -> Res<()> {
-    debug_assert!(n >= 1 && n <= NMAX);
+    let n = rows_of(segs);
+    debug_assert!((1..=NMAX).contains(&n));
     let f = &d.fx;
     let hfx = &d.hfx;
     let dim = cfg.dim;
@@ -8585,11 +8723,8 @@ unsafe fn run_mtp_step(
     let bias_in_score = cfg.router_bias_in_score_space as i32;
     let h_first_i = mtp_h_first() as i32;
     let (one_f, one_i, nul) = (1.0f32, 1i32, 0u64);
-    let cr_host = [mtp_pos as i32, n as i32];
-    let dsa_grid = mtp_pos + n;
-
+    put_segs(c, d, segs)?;
     unsafe {
-        cu::memcpy_htod_async(d.cr.ptr, &cr_host, c.stream).map_err(derr)?;
         // 1. Concat + dual RMSNorm -> mtp.linear -> mtp.h_cur
         c.launch(
             f.mtp_cat_norm,
@@ -8642,7 +8777,8 @@ unsafe fn run_mtp_step(
 
         // without a draft to give, the step only leaves its row in the attention's cache: nothing reads what the layer adds
         let cache_only = !want_logits && mtp_cache_only();
-        let run_sparse = ds.use_sparse && ds.indexer.is_some() && dsa_grid > cfg.ix_topk && !cache_only;
+        let sparse = |sg: &Seg| ds.use_sparse && ds.indexer.is_some() && sg.pos + sg.n > cfg.ix_topk && !cache_only;
+        let run_sparse = segs.iter().any(sparse);
         let (ix_hd_i, has_ix_i, ik_ptr, ik_cache_ptr) = match &ds.indexer {
             Some(ix) => {
                 if run_sparse {
@@ -8697,105 +8833,117 @@ unsafe fn run_mtp_step(
             }
             None => (0i32, 0i32, nul, nul),
         };
-        let kv_tot = ((n * mqa_kv_dim).max(n * cfg.ix_hd)) as u64;
         let kvs_i = mqa_kv_dim as i32;
-        c.launch(
-            f.dsa_kv_put,
-            (kv_tot.div_ceil(256) as u32, 1),
-            256,
-            0,
-            kargs!(
-                d.mk_f.ptr,
-                d.mv_f.ptr,
-                ik_ptr,
-                ds.k_cache.ptr,
-                ds.v_cache.ptr,
-                ik_cache_ptr,
-                d.cr.ptr,
-                n_i,
-                kvs_i,
-                ix_hd_i,
-                has_ix_i
-            ),
-        )?;
+        for (i, sg) in segs.iter().enumerate() {
+            let run_sparse = sparse(sg);
+            let at = |b: &Buf, width: usize| b.ptr + (sg.row * width * 4) as u64;
+            let own = |b: &Buf, width: usize| b.ptr + (sg.base * width * 2) as u64;
+            let cr = d.cr.ptr + (i * 8) as u64;
+            let (n, n_i, dsa_grid) = (sg.n, sg.n as i32, sg.pos + sg.n);
+            let ik_ptr = if ik_ptr == 0 { 0 } else { at(&d.ik_n_f, cfg.ix_hd) };
+            let ik_cache_ptr = if ik_cache_ptr == 0 { 0 } else { ik_cache_ptr + (sg.base * cfg.ix_hd * 2) as u64 };
+            let kv_tot = ((n * mqa_kv_dim).max(n * cfg.ix_hd)) as u64;
+            c.launch(
+                f.dsa_kv_put,
+                (kv_tot.div_ceil(256) as u32, 1),
+                256,
+                0,
+                kargs!(
+                    at(&d.mk_f, mqa_kv_dim),
+                    at(&d.mv_f, mqa_kv_dim),
+                    ik_ptr,
+                    own(&ds.k_cache, mqa_kv_dim),
+                    own(&ds.v_cache, mqa_kv_dim),
+                    ik_cache_ptr,
+                    cr,
+                    n_i,
+                    kvs_i,
+                    ix_hd_i,
+                    has_ix_i
+                ),
+            )?;
+            if cache_only {
+                continue;
+            }
+            if let Some(ix) = &ds.indexer
+                && run_sparse
+            {
+                let w_scale = ((cfg.ix_nh * cfg.ix_hd) as f32).sqrt().recip();
+                let ih_i = cfg.ix_nh as i32;
+                c.launch(
+                    f.fmv,
+                    (cfg.ix_nh.div_ceil(8) as u32, n as u32),
+                    256,
+                    0,
+                    kargs!(ix.weights_proj.ptr, ih_i, dim_i, at(&d.x, dim), at(&d.iw_f, cfg.ix_nh), w_scale, n_i),
+                )?;
+                c.launch(
+                    f.dsa_indexer_score,
+                    (dsa_grid.div_ceil(8) as u32, n as u32),
+                    256,
+                    0,
+                    kargs!(
+                        at(&d.iq_f, cfg.ix_nh * cfg.ix_hd),
+                        at(&d.iw_f, cfg.ix_nh),
+                        ik_cache_ptr,
+                        at(&d.ix_scores, cap_i as usize),
+                        cr,
+                        n_i,
+                        cap_i,
+                        ih_i,
+                        ix_hd_i
+                    ),
+                )?;
+                let topk_i = cfg.ix_topk as i32;
+                c.launch(
+                    f.dsa_indexer_select,
+                    (n as u32, 1),
+                    256,
+                    0,
+                    kargs!(
+                        at(&d.ix_scores, cap_i as usize),
+                        at(&d.sel_pos, cfg.ix_topk),
+                        at(&d.sel_cnt, 1),
+                        cr,
+                        n_i,
+                        cap_i,
+                        topk_i
+                    ),
+                )?;
+            }
+            let (nh_i, kvh_i, topk_i, sparse_i) = (
+                cfg.mqa_heads as i32,
+                cfg.mqa_kv_heads as i32,
+                cfg.ix_topk as i32,
+                run_sparse as i32,
+            );
+            c.launch(
+                f.dsa_attn,
+                (cfg.mqa_heads as u32, n as u32),
+                256,
+                0,
+                kargs!(
+                    at(&d.mq_f, mqa_q_dim),
+                    own(&ds.k_cache, mqa_kv_dim),
+                    own(&ds.v_cache, mqa_kv_dim),
+                    at(&d.sel_pos, cfg.ix_topk),
+                    at(&d.sel_cnt, 1),
+                    at(&d.dsa_o, mqa_q_dim),
+                    d.dsa_op[0].ptr + (sg.row * mqa_q_dim * 2) as u64,
+                    d.dsa_op[1].ptr + (sg.row * mqa_q_dim * 2) as u64,
+                    nul,
+                    cr,
+                    n_i,
+                    nh_i,
+                    kvh_i,
+                    topk_i,
+                    sparse_i
+                ),
+            )?;
+        }
         if cache_only {
             return Ok(());
         }
-        if let Some(ix) = &ds.indexer
-            && run_sparse
-        {
-            let w_scale = ((cfg.ix_nh * cfg.ix_hd) as f32).sqrt().recip();
-            let ih_i = cfg.ix_nh as i32;
-            c.launch(
-                f.fmv,
-                (cfg.ix_nh.div_ceil(8) as u32, n as u32),
-                256,
-                0,
-                kargs!(ix.weights_proj.ptr, ih_i, dim_i, d.x.ptr, d.iw_f.ptr, w_scale, n_i),
-            )?;
-            c.launch(
-                f.dsa_indexer_score,
-                (dsa_grid.div_ceil(8) as u32, n as u32),
-                256,
-                0,
-                kargs!(
-                    d.iq_f.ptr,
-                    d.iw_f.ptr,
-                    ix.ik_cache.ptr,
-                    d.ix_scores.ptr,
-                    d.cr.ptr,
-                    n_i,
-                    cap_i,
-                    ih_i,
-                    ix_hd_i
-                ),
-            )?;
-            let topk_i = cfg.ix_topk as i32;
-            c.launch(
-                f.dsa_indexer_select,
-                (n as u32, 1),
-                256,
-                0,
-                kargs!(
-                    d.ix_scores.ptr,
-                    d.sel_pos.ptr,
-                    d.sel_cnt.ptr,
-                    d.cr.ptr,
-                    n_i,
-                    cap_i,
-                    topk_i
-                ),
-            )?;
-        }
-        let (nh_i, kvh_i, topk_i, sparse_i) = (
-            cfg.mqa_heads as i32,
-            cfg.mqa_kv_heads as i32,
-            cfg.ix_topk as i32,
-            run_sparse as i32,
-        );
-        c.launch(
-            f.dsa_attn,
-            (cfg.mqa_heads as u32, n as u32),
-            256,
-            0,
-            kargs!(
-                d.mq_f.ptr,
-                ds.k_cache.ptr,
-                ds.v_cache.ptr,
-                d.sel_pos.ptr,
-                d.sel_cnt.ptr,
-                d.dsa_o.ptr,
-                d.dsa_op[0].ptr,
-                d.dsa_op[1].ptr,
-                nul,
-                d.cr.ptr,
-                n_i,
-                nh_i,
-                kvh_i,
-                topk_i,
-                sparse_i
-            ),
-        )?;
         let o_pl = Planes { p0: d.dsa_op[0].ptr, p1: d.dsa_op[1].ptr, p2: d.dsa_op[1].ptr, stride: mqa_q_dim };
         ds.wo.run(c, hfx, f, &[], d.ev_tp, &o_pl, mqa_q_dim, n)?;
 
@@ -8980,9 +9128,11 @@ unsafe fn run_mtp_step(
             bpj_w2,
             kd_use: m.kd,
             pf_target: None,
+            asked: false,
         };
-        launch_primary_moe_decode(c, d, m, cfg, n, &ov_mtp)?;
-        launch_shared_decode(c, d, m, cfg, &sc_pl, n)?;
+        let ln = &d.lane();
+        launch_primary_moe_decode(c, d, ln, m, cfg, n, &ov_mtp)?;
+        launch_shared_decode(c, d, ln, 0, m, cfg, &sc_pl, n)?;
         if has_peers {
             for rm in &d.remotes {
                 if rm.mtp.is_some() {
@@ -9063,53 +9213,46 @@ unsafe fn run_mtp_step(
     Ok(())
 }
 
-/// Drain any deferred prompt-lookup `(h, e)` pairs queued in `mtp.lazy_h` / `mtp.lazy_e`.
-unsafe fn flush_lazy_mtp(c: &Ctx, d: &mut Dev, cfg: &Cfg) -> Res<()> {
-    let (p0, len) = match d.mtp.as_mut() {
-        Some(m) if m.lazy_len > 0 => {
-            let t = (m.lazy_pos0, m.lazy_len);
-            m.lazy_len = 0;
-            t
-        }
-        _ => return Ok(()),
-    };
-    let Some(mtp) = d.mtp.as_ref() else { return Ok(()) };
-    let dim = cfg.dim;
-    let mut done = 0usize;
-    while done < len {
-        let chunk = (len - done).min(4);
-        let h_ptr = mtp.lazy_h.ptr + (done * dim * 4) as u64;
-        let e_ptr = mtp.lazy_e.ptr + (done * dim * 4) as u64;
-        unsafe { run_mtp_step(c, d, mtp, cfg, p0 + done, chunk, h_ptr, e_ptr, false)? };
-        done += chunk;
+/// Rows of a conversation the draft layer has yet to see that may wait for its next draft.
+fn lazy_cap() -> usize {
+    if talks::talks() == 1 { MTP_LAZY_CAP } else { 32 }
+}
+
+/// The rows of `seat` that wait in `mtp.lazy_h` and `mtp.lazy_e` go through the draft layer.
+unsafe fn flush_lazy_mtp(c: &Ctx, d: &mut Dev, cfg: &Cfg, seat: usize, base: usize) -> Res<()> {
+    let Some(mtp) = &mut d.mtp else { return Ok(()) };
+    let (pos0, len) = std::mem::take(&mut mtp.lazy[seat]);
+    let Some(mtp) = &d.mtp else { return Ok(()) };
+    for done in (0..len).step_by(4) {
+        let at = ((seat * lazy_cap() + done) * cfg.dim * 4) as u64;
+        let seg = [Seg { seat, base, row: 0, n: (len - done).min(4), pos: pos0 + done }];
+        unsafe { run_mtp_step(c, d, mtp, cfg, &seg, mtp.lazy_h.ptr + at, mtp.lazy_e.ptr + at, false)? };
     }
     Ok(())
 }
 
-/// Warm the native MTP KV cache after a trunk `forward_` chunk `[cur_pos .. cur_pos + n]`.
-/// Reads the chunk's rows from `streams` and its embeddings from `d.emb`.
-/// Keeps `mtp.h_last` set to trunk hidden at `cur_pos + n - 1`.
+/// The draft layer sees the rows `sg` the model has read: their streams at `streams`, their embeddings at `emb`. The last
+/// one's hidden row waits in `mtp.h_last` for the token after it.
 unsafe fn warm_mtp_after_trunk(
     c: &Ctx,
     d: &mut Dev,
     cfg: &Cfg,
-    cur_pos: usize,
-    n: usize,
-    want_last: bool,
+    sg: &Seg,
     streams: u64,
+    emb: u64,
 ) -> Res<()> {
-    unsafe { flush_lazy_mtp(c, d, cfg)? };
+    let (cur_pos, n) = (sg.pos, sg.n);
+    unsafe { flush_lazy_mtp(c, d, cfg, sg.seat, sg.base)? };
     let Some(mtp) = d.mtp.as_ref() else { return Ok(()) };
     let dim = cfg.dim;
     let nr = cfg.num_residuals;
     let eps = cfg.eps as f32;
     let nul = 0u64;
+    let h_last = mtp.h_last.ptr + (sg.seat * dim * 4) as u64;
+    let seg = |pos: usize, n: usize| [Seg { row: 0, n, pos, ..*sg }];
     unsafe {
         if mtp_h_post() {
-            if n == 1 && want_last {
-                // `d.fin` already holds normalized hidden state for the single row.
-                cu::memcpy_dtod_async(mtp.fin_raw.ptr, d.fin.ptr, dim * 4, c.stream).map_err(derr)?;
-            } else {
+            {
                 c.launch(
                     d.fx.wide_readout_norm,
                     (n as u32, 1),
@@ -9131,7 +9274,7 @@ unsafe fn warm_mtp_after_trunk(
                     ),
                 )?;
             }
-        } else if !(n == 1 && want_last) {
+        } else {
             let tot = (n * dim) as u64;
             c.launch(
                 d.fx.wide_read_all,
@@ -9144,7 +9287,7 @@ unsafe fn warm_mtp_after_trunk(
 
         // First pair across chunk boundary: `(mtp.h_last, d.emb[0])` at `cur_pos - 1`.
         if cur_pos > 0 {
-            run_mtp_step(c, d, mtp, cfg, cur_pos - 1, 1, mtp.h_last.ptr, d.emb.ptr, false)?;
+            run_mtp_step(c, d, mtp, cfg, &seg(cur_pos - 1, 1), h_last, emb, false)?;
         }
         // Remaining pairs inside the chunk: `(fin_raw[i], d.emb[i + 1])` at `cur_pos + i`.
         let mut done = 0usize;
@@ -9152,13 +9295,13 @@ unsafe fn warm_mtp_after_trunk(
         while done < total_pairs {
             let chunk = (total_pairs - done).min(4);
             let h_ptr = mtp.fin_raw.ptr + (done * dim * 4) as u64;
-            let e_ptr = d.emb.ptr + ((done + 1) * dim * 4) as u64;
-            run_mtp_step(c, d, mtp, cfg, cur_pos + done, chunk, h_ptr, e_ptr, false)?;
+            let e_ptr = emb + ((done + 1) * dim * 4) as u64;
+            run_mtp_step(c, d, mtp, cfg, &seg(cur_pos + done, chunk), h_ptr, e_ptr, false)?;
             done += chunk;
         }
         // Save last trunk hidden for the next step.
         cu::memcpy_dtod_async(
-            mtp.h_last.ptr,
+            h_last,
             mtp.fin_raw.ptr + ((n - 1) * dim * 4) as u64,
             dim * 4,
             c.stream,
@@ -9168,23 +9311,33 @@ unsafe fn warm_mtp_after_trunk(
     Ok(())
 }
 
-unsafe fn snapshot_gdp_state(c: &Ctx, d: &Dev) -> Res<()> {
+/// The recurrent state's buffers with their copies, and the bytes one conversation has in each.
+fn gdp_state<'a>(g: &'a GdpD, sp: &'a GdpSpecBufs, cfg: &Cfg) -> [(&'a Buf, &'a Buf, usize); 4] {
+    let (hist, qk) = (cfg.gdp_conv_k.saturating_sub(1) * 4, cfg.gdp_qk_heads * cfg.gdp_qk_hd);
+    [
+        (&g.s, &sp.s_snap, cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd * 4),
+        (&g.conv_q, &sp.conv_q_snap, qk * hist),
+        (&g.conv_k, &sp.conv_k_snap, qk * cfg.gdp_nh * hist),
+        (&g.conv_v, &sp.conv_v_snap, cfg.gdp_v_heads * cfg.gdp_nh * cfg.gdp_v_hd * hist),
+    ]
+}
+
+/// A copy of the state of every conversation that has drafts in the pass: without any there is nothing to take back.
+unsafe fn snapshot_gdp_state(c: &Ctx, d: &Dev, cfg: &Cfg, segs: &[Seg]) -> Res<()> {
     for l in &d.layers {
-        if let MixerD::Gdp(g) = &l.mixer
-            && let Some(sp) = &g.spec
-        {
-            unsafe {
-                cu::memcpy_dtod_async(sp.s_snap.ptr, g.s.ptr, g.s.bytes, c.stream).map_err(derr)?;
-                cu::memcpy_dtod_async(sp.conv_q_snap.ptr, g.conv_q.ptr, g.conv_q.bytes, c.stream).map_err(derr)?;
-                cu::memcpy_dtod_async(sp.conv_k_snap.ptr, g.conv_k.ptr, g.conv_k.bytes, c.stream).map_err(derr)?;
-                cu::memcpy_dtod_async(sp.conv_v_snap.ptr, g.conv_v.ptr, g.conv_v.bytes, c.stream).map_err(derr)?;
+        let MixerD::Gdp(g) = &l.mixer else { continue };
+        let Some(sp) = &g.spec else { continue };
+        for (at, sg) in segs.iter().enumerate().filter(|(_, sg)| sg.n > 1) {
+            for (own, snap, len) in gdp_state(g, sp, cfg) {
+                unsafe { cu::memcpy_dtod_async(snap.ptr + (at * len) as u64, own.ptr + (sg.seat * len) as u64, len, c.stream).map_err(derr)? };
             }
         }
     }
     Ok(())
 }
 
-unsafe fn restore_gdp_prefix(c: &Ctx, d: &Dev, cfg: &Cfg, keep: usize) -> Res<()> {
+/// Of the rows of `sg`, conversation `at` of the last pass, the first `keep` stay in its state.
+unsafe fn restore_gdp_prefix(c: &Ctx, d: &Dev, cfg: &Cfg, sg: &Seg, at: usize, keep: usize) -> Res<()> {
     let f = &d.fx;
     let q_dim = cfg.gdp_qk_heads * cfg.gdp_qk_hd;
     let k_dim = cfg.gdp_qk_heads * cfg.gdp_nh * cfg.gdp_qk_hd;
@@ -9207,10 +9360,12 @@ unsafe fn restore_gdp_prefix(c: &Ctx, d: &Dev, cfg: &Cfg, keep: usize) -> Res<()
         if let MixerD::Gdp(g) = &l.mixer {
             let sp = g.spec.as_ref().ok_or("GDP spec buffers missing")?;
             unsafe {
-                cu::memcpy_dtod_async(g.s.ptr, sp.s_snap.ptr, g.s.bytes, c.stream).map_err(derr)?;
-                cu::memcpy_dtod_async(g.conv_q.ptr, sp.conv_q_snap.ptr, g.conv_q.bytes, c.stream).map_err(derr)?;
-                cu::memcpy_dtod_async(g.conv_k.ptr, sp.conv_k_snap.ptr, g.conv_k.bytes, c.stream).map_err(derr)?;
-                cu::memcpy_dtod_async(g.conv_v.ptr, sp.conv_v_snap.ptr, g.conv_v.bytes, c.stream).map_err(derr)?;
+                let state = gdp_state(g, sp, cfg);
+                for (own, snap, len) in state {
+                    cu::memcpy_dtod_async(own.ptr + (sg.seat * len) as u64, snap.ptr + (at * len) as u64, len, c.stream).map_err(derr)?;
+                }
+                let [s_own, q_own, k_own, v_own] = state.map(|(own, _, len)| own.ptr + (sg.seat * len) as u64);
+                let tape = |b: &Buf, width: usize| b.ptr + (sg.row * width * 4) as u64;
                 if keep > 0 {
                     c.launch(
                         f.gdp_conv_silu_qkv,
@@ -9218,19 +9373,19 @@ unsafe fn restore_gdp_prefix(c: &Ctx, d: &Dev, cfg: &Cfg, keep: usize) -> Res<()
                         256,
                         0,
                         kargs!(
-                            sp.tape_q.ptr,
+                            tape(&sp.tape_q, q_dim),
                             g.q_conv.ptr,
-                            g.conv_q.ptr,
+                            q_own,
                             d.qc_f.ptr,
                             qd_i,
-                            sp.tape_k.ptr,
+                            tape(&sp.tape_k, k_dim),
                             g.k_conv.ptr,
-                            g.conv_k.ptr,
+                            k_own,
                             d.kc_f.ptr,
                             kd_i,
-                            sp.tape_v.ptr,
+                            tape(&sp.tape_v, v_dim),
                             g.v_conv.ptr,
-                            g.conv_v.ptr,
+                            v_own,
                             d.vc_f.ptr,
                             vd_i,
                             keep_i,
@@ -9247,12 +9402,12 @@ unsafe fn restore_gdp_prefix(c: &Ctx, d: &Dev, cfg: &Cfg, keep: usize) -> Res<()
                             d.kc_f.ptr,
                             d.vc_f.ptr,
                             nul,
-                            sp.tape_decay.ptr,
-                            sp.tape_beta.ptr,
+                            tape(&sp.tape_decay, cfg.gdp_v_heads),
+                            tape(&sp.tape_beta, cfg.gdp_v_heads * cfg.gdp_nh),
                             g.a_log.ptr,
                             g.dt_bias.ptr,
                             g.o_norm.ptr,
-                            g.s.ptr,
+                            s_own,
                             nul,
                             nul,
                             nul,
@@ -9273,247 +9428,502 @@ unsafe fn restore_gdp_prefix(c: &Ctx, d: &Dev, cfg: &Cfg, keep: usize) -> Res<()
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn forward_(
-    c: &Ctx,
-    d: &mut Dev,
-    g: &Globals,
-    layers: &[Layer],
-    cfg: &Cfg,
-    ids: &[u32],
-    pos0: usize,
-    want: bool,
-    logits: &mut Vec<f32>,
-    media: Option<&crate::nemochonk_vision::Media>,
-) -> Res<()> {
-    let dim = cfg.dim;
-    let mut at = 0usize;
-    let mut emb_row = vec![0f32; dim];
-    let mut emb_batch = Vec::<f32>::new();
-    let mut cr_host: [i32; 2];
+/// The rows' embeddings: the tokens', or the pictures' where `pic` has one.
+fn embed<'a>(m: &Model, ids: &[u32], pic: impl Fn(usize) -> Option<&'a [f32]>) -> Vec<f32> {
+    let dim = m.cfg.dim;
+    let mut emb = vec![0f32; ids.len() * dim];
+    for (i, (&id, row)) in ids.iter().zip(emb.chunks_exact_mut(dim)).enumerate() {
+        match pic(i) {
+            Some(p) => row.copy_from_slice(p),
+            None => m.embed(id, row),
+        }
+    }
+    emb
+}
 
-    while at < ids.len() {
-        let t_step = std::time::Instant::now();
-        let big = d.big.is_some() && (ids.len() - at) > NMAX;
-        let span = d.span.as_ref().map_or(0, |s| s.rows).min(if big { usize::MAX } else { 0 });
-        let left = ids.len() - at;
-        let n = left.min(match span {
-            0 if big => span::score_rows(d.rows),
-            0 => NMAX,
-            // equal spans: a short last one would bring nearly as many experts as a long one
-            s => left.div_ceil(left.div_ceil(s)).next_multiple_of(d.rows).min(s),
-        });
-        let last = at + n == ids.len();
-        let want_last = want && last;
-        let cur_pos = pos0 + at;
+fn card() -> Res<&'static Ctx> {
+    let c = super::super::ctx().ok_or("no card")?;
+    c.current()?;
+    Ok(c)
+}
 
-        emb_batch.resize(n * dim, 0.0);
-        for (i, &id) in ids[at..at + n].iter().enumerate() {
-            if let Some(row) = media.and_then(|m| m.row(cur_pos + i)) {
-                emb_batch[i * dim..(i + 1) * dim].copy_from_slice(row);
-            } else {
-                emb_row.fill(0.0);
-                if (id as usize) < g.embed.rows() {
-                    g.embed.row_f32(id as usize, &mut emb_row);
-                }
-                emb_batch[i * dim..(i + 1) * dim].copy_from_slice(&emb_row);
+/// The recurrent state of a seat as it was behind the first `pos` tokens, in the host's memory.
+struct Mark {
+    pos: usize,
+    host: HostArena,
+}
+
+impl Dev {
+    /// What a seat has beside its keys and values: where it lies, and its bytes.
+    fn own_state(&self, cfg: &Cfg, seat: usize) -> Vec<(u64, usize)> {
+        let (hist, qk) = (cfg.gdp_conv_k.saturating_sub(1) * 4, cfg.gdp_qk_heads * cfg.gdp_qk_hd);
+        let mut all = Vec::new();
+        for l in &self.layers {
+            let MixerD::Gdp(g) = &l.mixer else { continue };
+            for (b, len) in [
+                (&g.s, cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd * 4),
+                (&g.conv_q, qk * hist),
+                (&g.conv_k, qk * cfg.gdp_nh * hist),
+                (&g.conv_v, cfg.gdp_v_heads * cfg.gdp_nh * cfg.gdp_v_hd * hist),
+            ] {
+                all.push((b.ptr + (seat * len) as u64, len));
             }
         }
-        if span > 0 {
-            if d.promoter.is_some() {
-                drain_ready_promos(c, d)?;
-            }
-            pool::prompt(c, d, layers, cfg, n)?;
-            unsafe { span::run(c, d, layers, cfg, &emb_batch[..n * dim], cur_pos, want_last)? };
-            for r0 in (0..n).step_by(d.rows) {
-                if d.mtp.is_none() {
-                    break;
-                }
-                let k = d.rows.min(n - r0);
-                let streams = span::streams_at(d, cfg, r0);
-                unsafe {
-                    cu::memcpy_htod_async(d.emb.ptr, &emb_batch[r0 * dim..(r0 + k) * dim], c.stream).map_err(derr)?;
-                    warm_mtp_after_trunk(c, d, cfg, cur_pos + r0, k, want_last && r0 + k == n, streams)?;
-                }
-            }
-            if want_last {
-                logits.resize(d.vocab, 0.0);
-                unsafe { cu::memcpy_dtoh_async(logits, d.logits.ptr, c.stream).map_err(derr)? };
-            }
-            // the rows of the next span take the place of these
-            c.sync()?;
-            at += n;
-            continue;
+        if let Some(m) = &self.mtp {
+            all.push((m.h_last.ptr + (seat * cfg.dim * 4) as u64, cfg.dim * 4));
         }
-        cr_host = [cur_pos as i32, n as i32];
-        unsafe {
-            cu::memcpy_htod_async(d.emb.ptr, &emb_batch[..n * dim], c.stream).map_err(derr)?;
-            cu::memcpy_htod_async(d.cr.ptr, &cr_host, c.stream).map_err(derr)?;
-        }
+        all.retain(|a| a.1 > 0);
+        all
+    }
 
-        let has_dsa = d.layers.iter().any(|l| matches!(l.mixer, MixerD::Dsa(_)));
-        let has_cpu_dec_path = d
-            .layers
-            .iter()
-            .any(|l| matches!(&l.ffn, FfnD::Moe(m) if m.has_cpu_dec));
-        let can_graph =
-            !big && n == 1 && !has_cpu_dec_path && d.remotes.is_empty() && nc_graphs_on();
-        let dsa_grid = if !has_dsa {
-            0
-        } else if can_graph {
-            (cur_pos + n).next_power_of_two().clamp(8, d.cap)
-        } else {
-            cur_pos + n
+    /// The conversation in `seat` can come back to where it stands now.
+    fn mark(&mut self, c: &Ctx, cfg: &Cfg, seat: usize) -> Res<()> {
+        let state = self.own_state(cfg, seat);
+        let pos = self.stood[seat];
+        if self.marks[seat].is_none() {
+            let host = HostArena::new(state.iter().map(|s| s.1).sum())?;
+            self.marks[seat] = Some(Mark { pos, host });
+        }
+        let Some(mark) = &mut self.marks[seat] else { return Ok(()) };
+        mark.pos = pos;
+        let mut at = 0;
+        for (from, len) in state {
+            // SAFETY: nobody reads it before the stream is through.
+            unsafe { get_async(mark.host.host_mut(at, len).ok_or("no room for a mark")?, from, c.stream)? };
+            at += len;
+        }
+        Ok(())
+    }
+
+    /// The keys and values of a conversation go to where its seat is now.
+    fn move_talk(&self, c: &Ctx, cfg: &Cfg, mv: &crate::glm_loop_talks::Move) -> Res<()> {
+        let kv = cfg.mqa_kv_heads * cfg.mqa_hd * 2;
+        let of = |ds: &DsaD| {
+            let ix = ds.indexer.as_ref().map(|ix| (ix.ik_cache.ptr, cfg.ix_hd * 2));
+            [Some((ds.k_cache.ptr, kv)), Some((ds.v_cache.ptr, kv)), ix].into_iter().flatten().collect::<Vec<_>>()
         };
+        let trunk = self.layers.iter().filter_map(|l| if let MixerD::Dsa(ds) = &l.mixer { Some(&**ds) } else { None });
+        for (ptr, per) in trunk.chain(self.mtp.iter().map(|m| &m.dsa)).flat_map(of) {
+            // it goes down, maybe into its own place: a piece no longer than the way never lies over itself
+            let piece = if mv.to < mv.from { (mv.from - mv.to).min(mv.len) } else { mv.len };
+            for at in (0..mv.len).step_by(piece.max(1)) {
+                let (n, by) = (piece.min(mv.len - at), |p: usize| ptr + ((p + at) * per) as u64);
+                unsafe { cu::memcpy_dtod_async(by(mv.to), by(mv.from), n * per, c.stream).map_err(derr)? };
+            }
+        }
+        Ok(())
+    }
+
+    /// Between two layers of a long prompt the cards have to be through with the first one.
+    fn aside(&mut self, c: &Ctx) -> Res<()> {
+        if self.spanning && !self.mixed {
+            span::still(c, self)?;
+            self.mixed = true;
+        }
+        Ok(())
+    }
+
+    /// Rows `rows` of a prompt, no more than go in one block: each segment by itself, all in the same launches.
+    #[allow(clippy::too_many_arguments)]
+    fn block(&mut self, c: &Ctx, m: &Model, segs: &[Seg], emb: &[f32], wants: &[bool], out: &mut [Vec<f32>]) -> Res<()> {
+        let (dim, wide) = (m.cfg.dim, m.cfg.num_residuals * m.cfg.dim * 4);
+        if self.promoter.is_some() {
+            drain_ready_promos(c, self)?;
+        }
+        unsafe {
+            cu::memcpy_htod_async(self.emb.ptr, emb, c.stream).map_err(derr)?;
+            put_segs(c, self, segs)?;
+            run_step(c, self, m.layers, m.cfg, segs, None, false, false, false)?;
+            for sg in segs {
+                let (streams, emb) = (self.streams.ptr + (sg.row * wide) as u64, self.emb.ptr + (sg.row * dim * 4) as u64);
+                warm_mtp_after_trunk(c, self, m.cfg, sg, streams, emb)?;
+            }
+            for (sg, (_, out)) in segs.iter().zip(wants.iter().zip(out)).filter(|(_, (w, _))| **w) {
+                read_out(c, self, m.cfg, self.streams.ptr, sg.row + sg.n - 1, 1)?;
+                out.resize(self.vocab, 0.0);
+                cu::memcpy_dtoh_async(out, self.logits.ptr, c.stream).map_err(derr)?;
+            }
+        }
+        // the next rows take the place of these
+        c.sync()?;
+        if prof() && rows_of(segs) > NMAX {
+            prof_report_big(rows_of(segs));
+        }
+        Ok(())
+    }
+
+    fn read_parts(&mut self, c: &Ctx, m: &Model, parts: &[(usize, usize, &Part)], between: &mut dyn FnMut(&mut Self) -> Res<()>) -> Res<Vec<Vec<f32>>> {
+        let (cfg, dim) = (m.cfg, m.cfg.dim);
+        let (mut segs, mut emb) = (Vec::new(), Vec::new());
+        for &(seat, base, p) in parts {
+            segs.push(Seg { seat, base, row: emb.len() / dim, n: p.ids.len(), pos: p.pos });
+            emb.extend(embed(m, &p.ids, |i| p.pics.iter().find(|r| r.0 == i).map(|r| &r.1[..])));
+        }
+        let n = rows_of(&segs);
+        let mut out = vec![Vec::new(); parts.len()];
+        if n > NMAX && self.span.is_some() && !self.spanning {
+            if self.promoter.is_some() {
+                drain_ready_promos(c, self)?;
+            }
+            pool::prompt(c, self, m.layers, cfg, n)?;
+            (self.spanning, self.mixed) = (true, false);
+            let ran = unsafe { span::run(c, self, m.layers, cfg, &emb, &segs, between) };
+            self.spanning = false;
+            ran?;
+            for (sg, (part, out)) in segs.iter().zip(parts.iter().zip(&mut out)) {
+                let follow = if self.mtp.is_some() { sg.n } else { 0 };
+                for r0 in (0..follow).step_by(self.rows) {
+                    let k = self.rows.min(sg.n - r0);
+                    let at = Seg { row: 0, n: k, pos: sg.pos + r0, ..*sg };
+                    unsafe {
+                        cu::memcpy_htod_async(self.emb.ptr, &emb[(sg.row + r0) * dim..(sg.row + r0 + k) * dim], c.stream).map_err(derr)?;
+                        let (streams, emb) = (span::streams_at(self, cfg, sg.row + r0), self.emb.ptr);
+                        warm_mtp_after_trunk(c, self, cfg, &at, streams, emb)?;
+                    }
+                }
+                if part.2.want {
+                    out.resize(self.vocab, 0.0);
+                    unsafe {
+                        read_out(c, self, cfg, span::streams_at(self, cfg, 0), sg.row + sg.n - 1, 1)?;
+                        cu::memcpy_dtoh_async(out, self.logits.ptr, c.stream).map_err(derr)?;
+                    }
+                }
+            }
+            c.sync()?;
+        } else {
+            let most = if self.big.is_some() { span::score_rows(self.rows) } else { NMAX };
+            let mut r0 = 0;
+            while r0 < n {
+                if r0 > 0 && !self.spanning {
+                    between(self)?;
+                }
+                // the last rows of a long one go as a small step, whose launches are other ones
+                let k = if n - r0 > NMAX { most.min(n - r0) } else { n - r0 };
+                let (mut at, mut wants, mut whose) = (Vec::new(), Vec::new(), Vec::new());
+                for (i, s) in segs.iter().enumerate() {
+                    let (a, z) = (s.row.max(r0), (s.row + s.n).min(r0 + k));
+                    if a < z {
+                        at.push(Seg { row: a - r0, n: z - a, pos: s.pos + a - s.row, ..*s });
+                        wants.push(parts[i].2.want && z == s.row + s.n);
+                        whose.push(i);
+                    }
+                }
+                let mut said = vec![Vec::new(); at.len()];
+                self.block(c, m, &at, &emb[r0 * dim..(r0 + k) * dim], &wants, &mut said)?;
+                for ((i, l), _) in whose.into_iter().zip(said).zip(wants).filter(|w| w.1) {
+                    out[i] = l;
+                }
+                r0 += k;
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Stack for Dev {
+    const NAME: &'static str = "mistral_large5 on CUDA";
+    type M<'a> = Model<'a>;
+
+    fn build(m: &Model<'_>) -> Res<Self> {
+        let c = card()?;
+        let mut d = build(c, &mut c.st.lock().unwrap(), m.g, m.layers, m.cfg)?;
+        d.host = lanes::host(&d);
+        d.second = lanes::second(c, &d, m.cfg);
+        Ok(d)
+    }
+
+    fn seats(&mut self) -> &mut Seats {
+        &mut self.seats
+    }
+
+    fn spans(&self) -> [usize; 2] {
+        match (&self.span, &self.big) {
+            (Some(s), _) => [s.rows, self.rows],
+            (None, Some(_)) => [span::score_rows(self.rows); 2],
+            (None, None) => [NMAX, 1],
+        }
+    }
+
+    fn drafts(&self) -> bool {
+        self.mtp.is_some() && spec_on()
+    }
+
+    fn sit(&mut self, m: &Model<'_>, seq: u64, fresh: bool, end: usize, keep: &[u64]) -> Res<Option<usize>> {
+        let Some((seat, mv)) = self.seats.take(seq, fresh, end, keep) else { return Ok(None) };
+        let c = card()?;
+        self.aside(c)?;
+        pool::talk(c, self, m.layers, m.cfg, self.seats.high(), fresh)?;
+        if let Some(mv) = mv {
+            self.move_talk(c, m.cfg, &mv)?;
+        }
+        if fresh {
+            for (at, len) in self.own_state(m.cfg, seat) {
+                unsafe { cu::memset_d8_async(at, 0, len, c.stream).map_err(derr)? };
+            }
+            self.stood[seat] = 0;
+            if let Some(mark) = &mut self.marks[seat] {
+                mark.pos = 0;
+            }
+            if let Some(mtp) = &mut self.mtp {
+                mtp.lazy[seat] = (0, 0);
+            }
+        }
+        Ok(Some(seat))
+    }
+
+    fn stands(&self, seat: usize) -> usize {
+        self.stood[seat]
+    }
+
+    fn back(&mut self, m: &Model<'_>, seat: usize, pos: usize) -> Res<bool> {
+        let state = self.own_state(m.cfg, seat);
+        let Some(mark) = self.marks[seat].as_ref().filter(|k| k.pos == pos && pos > 0) else { return Ok(false) };
+        let c = card()?;
+        let mut at = 0;
+        for (to, len) in state {
+            let from = mark.host.host_read(at, len).ok_or("a mark without its rows")?;
+            unsafe { cu::memcpy_htod_async(to, from, c.stream).map_err(derr)? };
+            at += len;
+        }
+        // the copy is written again as soon as the prompt is read
+        c.sync()?;
+        self.stood[seat] = pos;
+        if let Some(mtp) = &mut self.mtp {
+            mtp.lazy[seat] = (0, 0);
+        }
+        Ok(true)
+    }
+
+    fn draft(&mut self, m: &Model<'_>, rows: &[Draft]) -> Res<Vec<(u32, f32)>> {
+        let (c, n, dim) = (card()?, rows.len(), m.cfg.dim);
+        self.aside(c)?;
+        for r in rows.iter().filter(|r| r.after.is_none()) {
+            unsafe { flush_lazy_mtp(c, self, m.cfg, r.seat, r.base)? };
+        }
+        let d = &*self;
+        let mtp = d.mtp.as_ref().ok_or("no draft layer")?;
+        let ids: Vec<u32> = rows.iter().map(|r| r.token).collect();
+        let emb = embed(m, &ids, |_| None);
+        let segs: Vec<Seg> = rows.iter().enumerate().map(|(row, r)| Seg { seat: r.seat, base: r.base, row, n: 1, pos: r.pos }).collect();
+        let from = |r: &Draft| match r.after {
+            Some(j) => mtp.h_cur.ptr + (j * dim * 4) as u64,
+            None => mtp.h_last.ptr + (r.seat * dim * 4) as u64,
+        };
+        let mut said = vec![0u32; 2 * n];
+        unsafe {
+            cu::memcpy_htod_async(mtp.emb_mtp.ptr, &emb, c.stream).map_err(derr)?;
+            let h_in = if let [r] = rows {
+                from(r)
+            } else {
+                for (i, r) in rows.iter().enumerate() {
+                    cu::memcpy_dtod_async(mtp.h_batch.ptr + (i * dim * 4) as u64, from(r), dim * 4, c.stream).map_err(derr)?;
+                }
+                mtp.h_batch.ptr
+            };
+            run_mtp_step(c, d, mtp, m.cfg, &segs, h_in, mtp.emb_mtp.ptr, true)?;
+            let vocab = d.vocab as i32;
+            c.launch(d.fx.argmax_rows, (n as u32, 1), 1024, 0, kargs!(d.logits.ptr, d.argmax_ids.ptr, n as i32, vocab))?;
+            for i in 0..n {
+                let (row, id) = (d.logits.ptr + (i * d.vocab * 4) as u64, d.argmax_ids.ptr + (i * 4) as u64);
+                c.launch(d.fx.pick_chance, (1, 1), 1024, 0, kargs!(row, id, id + (n * 4) as u64, vocab))?;
+            }
+            cu::memcpy_dtoh_async(&mut said, d.argmax_ids.ptr, c.stream).map_err(derr)?;
+        }
+        c.sync()?;
+        Ok((0..n).map(|i| (said[i], f32::from_bits(said[n + i]))).collect())
+    }
+
+    fn check(&mut self, m: &Model<'_>, segs: &[Seg], ids: &[u32], greedy: bool) -> Res<(Vec<u32>, LogitRows)> {
+        let (c, d, cfg, n) = (card()?, self, m.cfg, ids.len());
+        d.aside(c)?;
+        // a prompt nobody reads on gives its memory back
+        if !d.spanning && d.read_at.is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(2)) {
+            pool::prompt_read(d)?;
+            d.read_at = None;
+        }
+        let t_step = std::time::Instant::now();
         if d.promoter.is_some() {
             drain_ready_promos(c, d)?;
         }
-        if can_graph {
-            let key = (n, want_last as usize, dsa_grid);
-            if !d.graphs.contains_key(&key) {
-                let dd: &Dev = d;
-                let exec = unsafe { capture(c, || run_step(c, dd, layers, cfg, dsa_grid, n, want_last, false, false))? };
-                d.graphs.insert(
-                    key,
-                    GraphRec {
-                        exec,
-                        sig: vec![n as u64, want_last as u64, dsa_grid as u64],
-                    },
-                );
+        let drafts = segs.iter().any(|s| s.n > 1);
+        if drafts && d.layers.iter().any(|l| matches!(&l.mixer, MixerD::Gdp(g) if g.spec.is_none())) {
+            return Err("drafts without a way back".into());
+        }
+        let emb = embed(m, ids, |_| None);
+        let has_cpu_dec_path = d.layers.iter().any(|l| matches!(&l.ffn, FfnD::Moe(m) if m.has_cpu_dec));
+        let can_graph = n == 1 && talks::talks() == 1 && !has_cpu_dec_path && d.remotes.is_empty() && nc_graphs_on();
+        let mut picks = Vec::new();
+        let mut logits = LogitRows::None;
+        unsafe {
+            cu::memcpy_htod_async(d.emb.ptr, &emb, c.stream).map_err(derr)?;
+            put_segs(c, d, segs)?;
+            if drafts {
+                snapshot_gdp_state(c, d, cfg, segs)?;
             }
-            unsafe { curesult(cs::cuGraphLaunch(d.graphs[&key].exec, c.stream), "graph launch")? };
-        } else {
-            unsafe { run_step(c, d, layers, cfg, dsa_grid, n, want_last, false, false)? };
-        }
-
-        if d.mtp.is_some() {
-            let streams = d.streams.ptr;
-            unsafe { warm_mtp_after_trunk(c, d, cfg, cur_pos, n, want_last, streams)? };
-        }
-
-        if want_last {
-            logits.resize(d.vocab, 0.0);
-            unsafe { cu::memcpy_dtoh_async(logits, d.logits.ptr, c.stream).map_err(derr)? };
+            let timed = kt_step();
+            if timed {
+                super::super::kt_start();
+            }
+            if can_graph {
+                let grid = (segs[0].pos + 1).next_power_of_two().clamp(8, d.cap);
+                let key = (n, 1, grid);
+                if !d.graphs.contains_key(&key) {
+                    let dd: &Dev = d;
+                    let exec = capture(c, || run_step(c, dd, m.layers, cfg, segs, Some(grid), true, false, false))?;
+                    d.graphs.insert(key, GraphRec { exec, sig: vec![n as u64, 1, grid as u64] });
+                }
+                curesult(cs::cuGraphLaunch(d.graphs[&key].exec, c.stream), "graph launch")?;
+            } else {
+                run_step(c, d, m.layers, cfg, segs, None, true, n > 1, drafts)?;
+            }
+            if greedy {
+                picks.resize(n, 0);
+                c.launch(d.fx.argmax_rows, (n as u32, 1), 1024, 0, kargs!(d.logits.ptr, d.argmax_ids.ptr, n as i32, d.vocab as i32))?;
+                cu::memcpy_dtoh_async(&mut picks, d.argmax_ids.ptr, c.stream).map_err(derr)?;
+            } else {
+                let t_copy = stat_each().then(|| c.sync().map(|()| std::time::Instant::now())).transpose()?;
+                logits = logits_to_host(c, d, n)?;
+                if let Some(t) = t_copy {
+                    c.sync()?;
+                    stat_ns(7, t);
+                }
+            }
             let t_tail = std::time::Instant::now();
             c.sync()?;
-            if !big {
-                stat_ns(5, t_tail);
-                stat_step(n, t_step);
+            if timed {
+                super::super::kt_stop_as("nemochonk");
             }
-        } else if !last {
-            // Drain `c.stream` before the next chunk overwrites `d.emb`/`d.cr` and host staging buffers.
-            c.sync()?;
+            stat_ns(5, t_tail);
         }
-
-        if prof() && big {
-            prof_report_big(n);
-        } else if prof() && n == 1 {
-            let k = DEC_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
-            if k % 64 == 0 {
-                prof_report_dec();
-            }
+        if let Some(p) = d.promoter.as_ref().filter(|_| stat_each()) {
+            eprint!("line={:?} ", p.inflight);
         }
-        at += n;
+        stat_step(n, t_step);
+        if prof() && n == 1 && (DEC_CALLS.fetch_add(1, Ordering::Relaxed) + 1) % 64 == 0 {
+            prof_report_dec();
+        }
+        for s in segs {
+            d.stood[s.seat] = s.pos + s.n;
+        }
+        maybe_save_profile(d, n);
+        Ok((picks, logits))
     }
 
-    if !want {
+    fn keep(&mut self, m: &Model<'_>, sg: &Seg, at: usize, keep: usize, own: bool) -> Res<()> {
+        let (c, d, cfg, dim) = (card()?, self, m.cfg, m.cfg.dim);
+        // it may lie elsewhere than when the pass ran
+        let sg = &Seg { base: d.seats.base(sg.seat), ..*sg };
+        if keep == 0 || keep > sg.n {
+            return Err(format!("{keep} of {} rows hold", sg.n));
+        }
+        if keep < sg.n {
+            unsafe { restore_gdp_prefix(c, d, cfg, sg, at, keep)? };
+        }
+        d.stood[sg.seat] = sg.pos + keep;
+        if d.mtp.is_none() {
+            return Ok(());
+        }
+        let row = |b: &Buf, r: usize| b.ptr + (r * dim * 4) as u64;
+        let copy = |to: u64, from: u64, n: usize| unsafe { cu::memcpy_dtod_async(to, from, n * dim * 4, c.stream).map_err(derr) };
+        // the hidden rows of the check, and the embeddings it took
+        if own {
+            let Some(mtp) = &d.mtp else { return Ok(()) };
+            // the first draft was made from the row before
+            if keep > 1 {
+                let seg = [Seg { row: 0, n: keep - 1, ..*sg }];
+                unsafe { run_mtp_step(c, d, mtp, cfg, &seg, row(&mtp.fin_raw, sg.row), row(&d.emb, sg.row + 1), false)? };
+            }
+        } else {
+            let (pos0, len) = d.mtp.as_ref().map_or((0, 0), |k| k.lazy[sg.seat]);
+            if len > 0 && (pos0 + len + 1 != sg.pos || len + keep > lazy_cap()) {
+                unsafe { flush_lazy_mtp(c, d, cfg, sg.seat, sg.base)? };
+            }
+            let Some(mtp) = &mut d.mtp else { return Ok(()) };
+            let (pos0, len) = mtp.lazy[sg.seat];
+            let to = sg.seat * lazy_cap() + len;
+            copy(row(&mtp.lazy_h, to), row(&mtp.h_last, sg.seat), 1)?;
+            if keep > 1 {
+                copy(row(&mtp.lazy_h, to + 1), row(&mtp.fin_raw, sg.row), keep - 1)?;
+            }
+            copy(row(&mtp.lazy_e, to), row(&d.emb, sg.row), keep)?;
+            mtp.lazy[sg.seat] = (if len == 0 { sg.pos - 1 } else { pos0 }, len + keep);
+        }
+        let Some(mtp) = &d.mtp else { return Ok(()) };
+        copy(row(&mtp.h_last, sg.seat), row(&mtp.fin_raw, sg.row + keep - 1), 1)
+    }
+
+    fn read(&mut self, m: &Model<'_>, parts: &[(usize, usize, &Part)], between: &mut dyn FnMut(&mut Self) -> Res<()>) -> Res<Vec<Vec<f32>>> {
+        let c = card()?;
+        self.aside(c)?;
+        let said = self.read_parts(c, m, parts, between)?;
+        for (seat, _, p) in parts {
+            self.stood[*seat] = p.pos + p.ids.len();
+            if p.want {
+                self.mark(c, m.cfg, *seat)?;
+            }
+        }
         c.sync()?;
+        if !self.spanning {
+            self.read_at = Some(std::time::Instant::now());
+            if parts.iter().all(|(_, _, p)| p.pos + p.ids.len() >= p.end) {
+                pool::prompt_read(self)?;
+                self.read_at = None;
+            }
+        }
+        maybe_save_profile(self, parts.iter().map(|p| p.2.ids.len()).sum());
+        Ok(said)
     }
-    Ok(())
+
+    fn rest(&mut self) {
+        self.spanning = false;
+        if let Ok(c) = card() {
+            let _ = span::still(c, self);
+        }
+    }
 }
+
+static CARD: Card<Dev> = Card::new();
 
 /// Room on a card for the pictures' tower ([`pool::pictures`]); before the model is on the cards there is enough.
 pub(in crate::gpu_cuda) fn picture_room(g: &Globals, layers: &[Layer], cfg: &Cfg, bytes: usize, at: Option<i32>) {
-    let Some(c) = super::super::ctx().filter(|c| c.current().is_ok()) else { return };
-    let mut guard = DEVICES.lock().unwrap();
-    let Some((_, _, d)) = guard.as_mut().filter(|(m, _, _)| *m == g.model.uid()) else { return };
-    if let Err(e) = pool::pictures(c, d, layers, cfg, bytes, at) {
-        tracing::warn!("mistral_large5 on CUDA: no room for a picture ({e})");
-    }
+    CARD.with(g.model.uid(), |d| {
+        if let Err(e) = card().and_then(|c| pool::pictures(c, d, layers, cfg, bytes, at)) {
+            tracing::warn!("mistral_large5 on CUDA: no room for a picture ({e})");
+        }
+    });
 }
 
-/// Forward `ids` starting at `pos0` on CUDA. Returns `false` if CUDA declined or failed
-/// (caller falls back to CPU cleanly).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::gpu_cuda) fn forward(
     g: &Globals,
     layers: &[Layer],
     cfg: &Cfg,
-    seq_id: u64,
+    seq: u64,
     ids: &[u32],
-    pos0: usize,
+    pos: usize,
     want: bool,
     logits: &mut Vec<f32>,
     media: Option<&crate::nemochonk_vision::Media>,
-) -> bool {
-    if ids.is_empty() || !super::super::enabled() {
-        return false;
+) -> Result<(), No> {
+    if !super::super::enabled() {
+        return Err(No::Card);
     }
-    if DECLINED.lock().unwrap().contains(&seq_id) {
-        return false;
+    CARD.forward(&Model { g, layers, cfg }, seq, ids, pos, want, logits, media)
+}
+
+pub(in crate::gpu_cuda) fn round(g: &Globals, layers: &[Layer], cfg: &Cfg, r: Round) -> Result<Check, No> {
+    if r.pos == 0 || !super::super::enabled() || !spec_on() {
+        return Err(No::Card);
     }
-    let Some(c) = super::super::ctx() else { return false };
-    if c.current().is_err() {
-        return false;
-    }
-    let uid = g.model.uid();
-    let mut guard = DEVICES.lock().unwrap();
-    // Caches of another conversation are no start for the middle of this one.
-    if pos0 > 0 && !guard.as_ref().is_some_and(|(m, holder, _)| *m == uid && *holder == seq_id) {
-        return false;
-    }
-    let need_rebuild = guard.as_ref().is_none_or(|(m_uid, _, _)| *m_uid != uid);
-    if need_rebuild {
-        *guard = None;
-        let built = {
-            let mut st = c.st.lock().unwrap();
-            build(c, &mut st, g, layers, cfg)
-        };
-        match built {
-            Ok(d) => *guard = Some((uid, seq_id, d)),
-            Err(e) => {
-                if std::env::var("CMF_NC_DEBUG").is_ok() {
-                    eprintln!("[nemochonk-cuda] build declined: {e}");
-                }
-                tracing::warn!("mistral_large5 on CUDA declined: {e}; CPU fallback");
-                DECLINED.lock().unwrap().push(seq_id);
-                return false;
-            }
-        }
-    }
-    let (_, holder_seq, d) = guard.as_mut().unwrap();
-    if pos0 == 0 {
-        *holder_seq = NOBODY;
-        if d.zero_state(c).is_err() {
-            return false;
-        }
-        *holder_seq = seq_id;
-    }
-    if pos0 + ids.len() > d.cap {
-        tracing::warn!(
-            "mistral_large5 on CUDA: position {} exceeds cache capacity {}",
-            pos0 + ids.len(),
-            d.cap
-        );
-        return false;
-    }
-    let ran = pool::talk(c, d, layers, cfg, pos0 + ids.len(), pos0 == 0)
-        .and_then(|()| forward_(c, d, g, layers, cfg, ids, pos0, want, logits, media))
-        .and_then(|()| pool::prompt_read(d));
-    match ran {
-        Ok(()) => {
-            maybe_save_profile(d, ids.len());
-            true
-        }
-        Err(e) => {
-            if std::env::var("CMF_NC_DEBUG").is_ok() {
-                eprintln!("[nemochonk-cuda] forward error: {e}");
-            }
-            tracing::error!("mistral_large5 on CUDA forward error: {e}");
-            *holder_seq = NOBODY;
-            false
-        }
-    }
+    CARD.round(&Model { g, layers, cfg }, r)
+}
+
+pub(in crate::gpu_cuda) fn drew(g: &Globals, layers: &[Layer], cfg: &Cfg, seq: u64, keep: usize) {
+    CARD.drew(&Model { g, layers, cfg }, seq, keep);
+}
+
+pub(in crate::gpu_cuda) fn holds(seq: u64) -> bool {
+    crate::glm_loop_talks::holds(seq)
 }
 
 impl crate::nemochonk::HostRows for HostArena {
@@ -9525,13 +9935,14 @@ impl crate::nemochonk::HostRows for HostArena {
 }
 
 /// The logits of `n` rows on their way to memory the card writes by itself: there once the stream is through.
-fn logits_to_host(c: &Ctx, d: &mut Dev, n: usize) -> Res<crate::nemochonk::LogitRows> {
-    use crate::nemochonk::LogitRows;
+fn logits_to_host(c: &Ctx, d: &mut Dev, n: usize) -> Res<LogitRows> {
     let len = n * d.vocab;
-    if d.logits_host.as_ref().is_none_or(|a| Arc::strong_count(a) > 1) {
-        d.logits_host = HostArena::new(SPEC_MAX * d.vocab * 4).ok().map(Arc::new);
-    }
-    let Some(host) = &d.logits_host else {
+    // a block nobody draws from any more, or one more
+    let free = d.logits_host.iter().position(|a| Arc::strong_count(a) == 1).or_else(|| {
+        d.logits_host.push(Arc::new(HostArena::new(talks::rows() * d.vocab * 4).ok()?));
+        Some(d.logits_host.len() - 1)
+    });
+    let Some(host) = free.map(|i| &d.logits_host[i]) else {
         let mut v = vec![0f32; len];
         // SAFETY: the numbers stay where they are until the caller has waited for the stream.
         unsafe { cu::memcpy_dtoh_async(&mut v, d.logits.ptr, c.stream) }.map_err(derr)?;
@@ -9539,125 +9950,7 @@ fn logits_to_host(c: &Ctx, d: &mut Dev, n: usize) -> Res<crate::nemochonk::Logit
     };
     // SAFETY: nobody else holds the block, which has room for the most rows a check takes.
     unsafe { get_async(host.host_mut(0, len * 4).ok_or("no room for the logits")?, d.logits.ptr, c.stream)? };
-    Ok(LogitRows::Held(host.clone(), len))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(in crate::gpu_cuda) fn spec_verify(
-    g: &Globals,
-    layers: &[Layer],
-    cfg: &Cfg,
-    seq_id: u64,
-    ids: &[u32],
-    pos0: usize,
-    greedy_only: bool,
-    out_ids: &mut Vec<u32>,
-    out_logits: &mut crate::nemochonk::LogitRows,
-    media: Option<&crate::nemochonk_vision::Media>,
-) -> bool {
-    let n = ids.len();
-    if n < 2 || n > SPEC_MAX || pos0 == 0 || !super::super::enabled() || !spec_on() {
-        return false;
-    }
-    let Some(c) = super::super::ctx() else { return false };
-    if c.current().is_err() {
-        return false;
-    }
-    let uid = g.model.uid();
-    let mut guard = DEVICES.lock().unwrap();
-    let Some((m_uid, holder_seq, d)) = guard.as_mut() else { return false };
-    if *m_uid != uid || *holder_seq != seq_id || pos0 + n > d.cap {
-        return false;
-    }
-    if let Err(e) = pool::talk(c, d, layers, cfg, pos0 + n, false) {
-        tracing::error!("mistral_large5 on CUDA: no room for position {}: {e}", pos0 + n);
-        *holder_seq = NOBODY;
-        return false;
-    }
-    let has_gdp_spec = d
-        .layers
-        .iter()
-        .all(|l| !matches!(&l.mixer, MixerD::Gdp(gd) if gd.spec.is_none()));
-    if !has_gdp_spec {
-        return false;
-    }
-    let dim = cfg.dim;
-    let mut emb_batch = vec![0f32; n * dim];
-    let mut emb_row = vec![0f32; dim];
-    for (i, &id) in ids.iter().enumerate() {
-        if let Some(row) = media.and_then(|m| m.row(pos0 + i)) {
-            emb_batch[i * dim..(i + 1) * dim].copy_from_slice(row);
-        } else {
-            emb_row.fill(0.0);
-            if (id as usize) < g.embed.rows() {
-                g.embed.row_f32(id as usize, &mut emb_row);
-            }
-            emb_batch[i * dim..(i + 1) * dim].copy_from_slice(&emb_row);
-        }
-    }
-    let cr_host = [pos0 as i32, n as i32];
-    let t_step = std::time::Instant::now();
-    let mut timed = false;
-    let res = (|| -> Res<()> {
-        if d.promoter.is_some() {
-            drain_ready_promos(c, d)?;
-        }
-        unsafe {
-            cu::memcpy_htod_async(d.emb.ptr, &emb_batch, c.stream).map_err(derr)?;
-            cu::memcpy_htod_async(d.cr.ptr, &cr_host, c.stream).map_err(derr)?;
-            snapshot_gdp_state(c, d)?;
-            let has_dsa = d.layers.iter().any(|l| matches!(l.mixer, MixerD::Dsa(_)));
-            let dsa_grid = if has_dsa { pos0 + n } else { 0 };
-            timed = kt_step();
-            if timed {
-                super::super::kt_start();
-            }
-            run_step(c, d, layers, cfg, dsa_grid, n, true, true, true)?;
-            if greedy_only {
-                out_ids.resize(n, 0);
-                c.launch(
-                    d.fx.argmax_rows,
-                    (n as u32, 1),
-                    1024,
-                    0,
-                    kargs!(d.logits.ptr, d.argmax_ids.ptr, n as i32, d.vocab as i32),
-                )?;
-                cu::memcpy_dtoh_async(&mut out_ids[..n], d.argmax_ids.ptr, c.stream).map_err(derr)?;
-            } else {
-                let t_copy = stat_each().then(|| c.sync().map(|()| std::time::Instant::now())).transpose()?;
-                *out_logits = logits_to_host(c, d, n)?;
-                if let Some(t) = t_copy {
-                    c.sync()?;
-                    stat_ns(7, t);
-                }
-            }
-        }
-        let t_tail = std::time::Instant::now();
-        c.sync()?;
-        if timed {
-            super::super::kt_stop_as("nemochonk");
-        }
-        stat_ns(5, t_tail);
-        if let Some(p) = d.promoter.as_ref().filter(|_| stat_each()) {
-            eprint!("line={:?} ", p.inflight);
-        }
-        stat_step(n, t_step);
-        Ok(())
-    })();
-    match res {
-        Ok(()) => {
-            maybe_save_profile(d, n);
-            true
-        }
-        Err(e) => {
-            if std::env::var("CMF_NC_DEBUG").is_ok() {
-                eprintln!("[nemochonk-cuda] spec_verify error: {e}");
-            }
-            tracing::error!("mistral_large5 on CUDA spec_verify error: {e}");
-            *holder_seq = NOBODY;
-            false
-        }
-    }
+    Ok(LogitRows::Held(host.clone(), 0, len))
 }
 
 fn maybe_save_profile(d: &mut Dev, n_toks: usize) {
@@ -9670,9 +9963,8 @@ fn maybe_save_profile(d: &mut Dev, n_toks: usize) {
 }
 
 pub(in crate::gpu_cuda) fn cache_stats() -> (u64, u64, u64, u64) {
-    let guard = DEVICES.lock().unwrap();
-    let (mut hits, mut misses, mut promos) = (0u64, 0u64, 0u64);
-    if let Some((_, _, d)) = guard.as_ref() {
+    let all = CARD.look(|d| {
+        let (mut hits, mut misses, mut promos) = (0u64, 0u64, 0u64);
         for ld in &d.layers {
             if let FfnD::Moe(m) = &ld.ffn
                 && let Some(cmtx) = &m.cache
@@ -9683,242 +9975,10 @@ pub(in crate::gpu_cuda) fn cache_stats() -> (u64, u64, u64, u64) {
                 promos += cache.promotions;
             }
         }
-    }
+        (hits, misses, promos)
+    });
+    let (hits, misses, promos) = all.unwrap_or_default();
     (hits, misses, promos, PREFETCH_SENT.load(Ordering::Relaxed))
-}
-
-pub(in crate::gpu_cuda) fn spec_restore(cfg: &Cfg, seq_id: u64, keep: usize) -> bool {
-    if keep > SPEC_MAX || !super::super::enabled() {
-        return false;
-    }
-    let Some(c) = super::super::ctx() else { return false };
-    if c.current().is_err() {
-        return false;
-    }
-    let mut guard = DEVICES.lock().unwrap();
-    let Some((_, holder_seq, d)) = guard.as_mut() else { return false };
-    if *holder_seq != seq_id {
-        return false;
-    }
-    let res = (|| -> Res<()> {
-        unsafe { restore_gdp_prefix(c, d, cfg, keep)? };
-        Ok(())
-    })();
-    match res {
-        Ok(()) => true,
-        Err(e) => {
-            if std::env::var("CMF_NC_DEBUG").is_ok() {
-                eprintln!("[nemochonk-cuda] spec_restore error: {e}");
-            }
-            tracing::error!("mistral_large5 on CUDA spec_restore error: {e}");
-            *holder_seq = NOBODY;
-            false
-        }
-    }
-}
-
-pub(in crate::gpu_cuda) fn mtp_draft(
-    g: &Globals,
-    cfg: &Cfg,
-    seq_id: u64,
-    anchor_tok: u32,
-    next_pos: usize,
-    k: usize,
-    go_on: f32,
-    out_drafts: &mut Vec<(u32, f32)>,
-) -> bool {
-    if k == 0 || next_pos == 0 || !super::super::enabled() || !spec_on() {
-        return false;
-    }
-    let Some(c) = super::super::ctx() else { return false };
-    if c.current().is_err() {
-        return false;
-    }
-    let uid = g.model.uid();
-    let mut guard = DEVICES.lock().unwrap();
-    let Some((m_uid, holder_seq, d)) = guard.as_mut() else { return false };
-    if *m_uid != uid || *holder_seq != seq_id || next_pos - 1 + k > d.cap {
-        return false;
-    }
-    if d.mtp.is_none() {
-        return false;
-    }
-    let dim = cfg.dim;
-    let mut emb_row = vec![0f32; dim];
-    let mut tok_buf = [0u32; 2];
-    let (mut cur_tok, mut chance) = (anchor_tok, 1.0f32);
-    out_drafts.clear();
-    let res = (|| -> Res<()> {
-        unsafe { flush_lazy_mtp(c, d, cfg)? };
-        let Some(mtp) = d.mtp.as_ref() else { return Ok(()) };
-        for j in 0..k {
-            emb_row.fill(0.0);
-            if (cur_tok as usize) < g.embed.rows() {
-                g.embed.row_f32(cur_tok as usize, &mut emb_row);
-            }
-            let h_in = if j == 0 { mtp.h_last.ptr } else { mtp.h_cur.ptr };
-            unsafe {
-                cu::memcpy_htod_async(mtp.emb_mtp.ptr, &emb_row, c.stream).map_err(derr)?;
-                run_mtp_step(c, d, mtp, cfg, next_pos - 1 + j, 1, h_in, mtp.emb_mtp.ptr, true)?;
-                c.launch(
-                    d.fx.argmax_rows,
-                    (1, 1),
-                    1024,
-                    0,
-                    kargs!(d.logits.ptr, d.argmax_ids.ptr, 1i32, d.vocab as i32),
-                )?;
-                c.launch(
-                    d.fx.pick_chance,
-                    (1, 1),
-                    1024,
-                    0,
-                    kargs!(d.logits.ptr, d.argmax_ids.ptr, d.argmax_ids.ptr + 4, d.vocab as i32),
-                )?;
-                cu::memcpy_dtoh_async(&mut tok_buf, d.argmax_ids.ptr, c.stream).map_err(derr)?;
-            }
-            c.sync()?;
-            cur_tok = tok_buf[0];
-            chance *= f32::from_bits(tok_buf[1]);
-            out_drafts.push((cur_tok, chance));
-            if chance < go_on {
-                break;
-            }
-        }
-        Ok(())
-    })();
-    match res {
-        Ok(()) => true,
-        Err(e) => {
-            if std::env::var("CMF_NC_DEBUG").is_ok() {
-                eprintln!("[nemochonk-cuda] mtp_draft error: {e}");
-            }
-            tracing::error!("mistral_large5 MTP draft error: {e}");
-            out_drafts.clear();
-            false
-        }
-    }
-}
-
-pub(in crate::gpu_cuda) fn mtp_commit(
-    g: &Globals,
-    cfg: &Cfg,
-    seq_id: u64,
-    pos0: usize,
-    ids: &[u32],
-    a: usize,
-    drafted_by_mtp: bool,
-    _media: Option<&crate::nemochonk_vision::Media>,
-) -> bool {
-    if pos0 == 0 || ids.len() <= a || !super::super::enabled() {
-        return false;
-    }
-    let Some(c) = super::super::ctx() else { return false };
-    if c.current().is_err() {
-        return false;
-    }
-    let uid = g.model.uid();
-    let mut guard = DEVICES.lock().unwrap();
-    let Some((m_uid, holder_seq, d)) = guard.as_mut() else { return false };
-    if *m_uid != uid || *holder_seq != seq_id || pos0 + a > d.cap {
-        return false;
-    }
-    if d.mtp.is_none() {
-        return true;
-    }
-    let dim = cfg.dim;
-    let res = (|| -> Res<()> {
-        if drafted_by_mtp {
-            let Some(mtp) = d.mtp.as_ref() else { return Ok(()) };
-            debug_assert_eq!(mtp.lazy_len, 0);
-            // Position `pos0 - 1` was already evaluated by `mtp_draft` step 0.
-            // `d.emb` already holds `emb(ids[0..=k])` on GPU from `spec_verify`.
-            if a >= 1 {
-                unsafe {
-                    run_mtp_step(c, d, mtp, cfg, pos0, a, mtp.fin_raw.ptr, d.emb.ptr + (dim * 4) as u64, false)?;
-                }
-            }
-            unsafe {
-                cu::memcpy_dtod_async(
-                    mtp.h_last.ptr,
-                    mtp.fin_raw.ptr + (a * dim * 4) as u64,
-                    dim * 4,
-                    c.stream,
-                )
-                .map_err(derr)?;
-            }
-        } else {
-            // Prompt-lookup round: defer MTP KV catch-up lazily via async DtoD into `lazy_h`/`lazy_e`.
-            let total = a + 1;
-            let need_flush = d.mtp.as_ref().is_some_and(|m| {
-                m.lazy_len > 0
-                    && (m.lazy_pos0 + m.lazy_len != pos0 - 1 || m.lazy_len + total > MTP_LAZY_CAP)
-            });
-            if need_flush {
-                unsafe { flush_lazy_mtp(c, d, cfg)? };
-            }
-            let Some(mtp) = d.mtp.as_mut() else { return Ok(()) };
-            if mtp.lazy_len == 0 {
-                mtp.lazy_pos0 = pos0 - 1;
-            }
-            let off = mtp.lazy_len;
-            unsafe {
-                cu::memcpy_dtod_async(
-                    mtp.lazy_h.ptr + (off * dim * 4) as u64,
-                    mtp.h_last.ptr,
-                    dim * 4,
-                    c.stream,
-                )
-                .map_err(derr)?;
-                if a >= 1 {
-                    cu::memcpy_dtod_async(
-                        mtp.lazy_h.ptr + ((off + 1) * dim * 4) as u64,
-                        mtp.fin_raw.ptr,
-                        a * dim * 4,
-                        c.stream,
-                    )
-                    .map_err(derr)?;
-                }
-                cu::memcpy_dtod_async(
-                    mtp.lazy_e.ptr + (off * dim * 4) as u64,
-                    d.emb.ptr,
-                    total * dim * 4,
-                    c.stream,
-                )
-                .map_err(derr)?;
-                mtp.lazy_len += total;
-                cu::memcpy_dtod_async(
-                    mtp.h_last.ptr,
-                    mtp.fin_raw.ptr + (a * dim * 4) as u64,
-                    dim * 4,
-                    c.stream,
-                )
-                .map_err(derr)?;
-            }
-        }
-        Ok(())
-    })();
-    match res {
-        Ok(()) => true,
-        Err(e) => {
-            if std::env::var("CMF_NC_DEBUG").is_ok() {
-                eprintln!("[nemochonk-cuda] mtp_commit error: {e}");
-            }
-            tracing::error!("mistral_large5 MTP commit error: {e}");
-            *holder_seq = NOBODY;
-            false
-        }
-    }
-}
-
-pub(in crate::gpu_cuda) fn holds(seq_id: u64) -> bool {
-    DEVICES.lock().unwrap().as_ref().is_some_and(|(_, holder, _)| *holder == seq_id)
-}
-
-pub(in crate::gpu_cuda) fn reset(seq_id: u64) {
-    DECLINED.lock().unwrap().retain(|&x| x != seq_id);
-    if prof() && DEC_CALLS.load(Ordering::Relaxed) > 0 {
-        prof_report_dec();
-    }
 }
 
 #[cfg(test)]

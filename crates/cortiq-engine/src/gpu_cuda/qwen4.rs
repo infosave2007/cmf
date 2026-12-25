@@ -147,6 +147,10 @@ impl VmMem {
         self.handles.len() * self.chunk
     }
 
+    pub(in crate::gpu_cuda) fn size(&self) -> usize {
+        self.size
+    }
+
     pub(in crate::gpu_cuda) fn ptr(&self) -> cs::CUdeviceptr {
         self.ptr
     }
