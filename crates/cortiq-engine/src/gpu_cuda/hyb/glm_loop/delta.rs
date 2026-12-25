@@ -99,7 +99,8 @@ pub(super) struct DeltaD {
     k: Arc<DevMat>,
     v: Arc<DevMat>,
     f: Arc<DevMat>,
-    b: Arc<DevMat>,
+    /// As many rows as heads: the file has them uncompressed.
+    beta: Buf,
     g: Arc<DevMat>,
     pub o: Arc<DevMat>,
     set_in: MmaSet,
@@ -117,7 +118,7 @@ pub(super) struct DeltaD {
 
 impl DeltaD {
     pub(super) fn mats(&self) -> Vec<&DevMat> {
-        [&self.q, &self.k, &self.v, &self.f, &self.b, &self.g, &self.o].map(|m| &**m).to_vec()
+        [&self.q, &self.k, &self.v, &self.f, &self.g, &self.o].map(|m| &**m).to_vec()
     }
 }
 
@@ -132,7 +133,7 @@ fn channels(cfg: &Cfg) -> usize {
 
 /// The matrices of a delta layer.
 pub(super) fn mats_of(w: &KdaWeights) -> Vec<&QTensor> {
-    let mut m = vec![&w.q_proj, &w.k_proj, &w.v_proj, &w.f_a, &w.b_proj, &w.o_proj];
+    let mut m = vec![&w.q_proj, &w.k_proj, &w.v_proj, &w.f_a, &w.o_proj];
     m.extend(&w.f_b);
     match &w.gate {
         KdaOutGate::Full(g) => m.push(g),
@@ -169,26 +170,29 @@ pub(super) fn delta_dev(c: &Ctx, st: &mut State, w: &KdaWeights, cfg: &Cfg, desk
     let (Some(kc), Some(o)) = (cfg.kda, desk) else { return Err("a delta layer without its heads".into()) };
     let (KdaOutGate::Full(g), None, Some(lower)) = (&w.gate, &w.f_b, w.gate_lower_bound) else { return Err("a delta layer of another kind".into()) };
     let (nh, kd, vd, cd, dim) = (kc.num_heads, kc.num_heads * XK, said(cfg), channels(cfg), cfg.dim);
-    let [q, k, v, f, b, g, out] = [&w.q_proj, &w.k_proj, &w.v_proj, &w.f_a, &w.b_proj, g, &w.o_proj].map(|t| tiles(c, st, t));
-    let (q, k, v, f, b, g, out) = (q?, k?, v?, f?, b?, g?, out?);
-    let rows = [(&q, kd), (&k, kd), (&v, vd), (&f, kd), (&b, nh), (&g, vd)];
-    if rows.iter().any(|(m, r)| m.rows != *r || m.cols != dim) || out.rows != dim || out.cols != vd || w.a_log.len() != nh || w.dt_bias.len() != kd || w.o_norm.len() != kc.head_v_dim {
+    let [q, k, v, f, g, out] = [&w.q_proj, &w.k_proj, &w.v_proj, &w.f_a, g, &w.o_proj].map(|t| tiles(c, st, t));
+    let (q, k, v, f, g, out) = (q?, k?, v?, f?, g?, out?);
+    let rows = [(&q, kd), (&k, kd), (&v, vd), (&f, kd), (&g, vd)];
+    let b = &w.b_proj;
+    if rows.iter().any(|(m, r)| m.rows != *r || m.cols != dim) || (b.rows(), b.cols()) != (nh, dim) || out.rows != dim || out.cols != vd || w.a_log.len() != nh || w.dt_bias.len() != kd || w.o_norm.len() != kc.head_v_dim {
         return Err("a delta layer outside the geometry".into());
     }
     let taps: Vec<f32> = [&w.conv_q, &w.conv_k, &w.conv_v].into_iter().flatten().copied().collect();
     if taps.len() != cd * kc.conv_kernel {
         return Err("a delta layer's convolutions outside the geometry".into());
     }
+    let mut beta = vec![0f32; nh * dim];
+    beta.chunks_exact_mut(dim).enumerate().for_each(|(r, row)| b.row_f32(r, row));
     let row = |b: &Buf, at: usize| b.ptr + (at * 4) as u64;
     let [s, ring] = state_bytes(cfg).map(|n| Buf::new(seats(cfg) * n + 64));
     Ok(DeltaD {
-        set_in: mmaset(&[(&q, row(&o.yc, 0), 0, cd, kd), (&k, row(&o.yc, kd), 0, cd, kd), (&v, row(&o.yc, 2 * kd), 0, cd, vd), (&f, o.yf.ptr, 0, kd, kd), (&g, o.yg.ptr, 0, vd, vd), (&b, o.yb.ptr, 0, nh, nh)])?,
+        set_in: mmaset(&[(&q, row(&o.yc, 0), 0, cd, kd), (&k, row(&o.yc, kd), 0, cd, kd), (&v, row(&o.yc, 2 * kd), 0, cd, vd), (&f, o.yf.ptr, 0, kd, kd), (&g, o.yg.ptr, 0, vd, vd)])?,
         set_o: mmaset(&[(&out, ya, 0, dim, dim)])?,
         q,
         k,
         v,
         f,
-        b,
+        beta: f32b(&beta)?,
         g,
         o: out,
         taps: f32b(&taps)?,
@@ -221,6 +225,8 @@ pub(super) unsafe fn delta(c: &Ctx, d: &Dev, cfg: &Cfg, l: &DeltaD, at: &Pass) -
     let vd = said(cfg);
     unsafe {
         l.set_in.run(c, &d.hfx, &d.px(cfg.dim), cfg.dim, at.n)?;
+        let (nh, dim) = (cfg.nh as i32, cfg.dim as i32);
+        c.launch(d.fx.fmv, (cfg.nh.div_ceil(8) as u32, at.n as u32), 256, 0, kargs!(l.beta.ptr, nh, dim, d.few.x.ptr, o.yb.ptr))?;
         rule(c, d, cfg, l, o, at, (0, at.n), (at.sg, at.segs), [d.po[0].ptr, d.po[1].ptr], 0)?;
         l.set_o.run(c, &d.hfx, &Planes { p0: d.po[0].ptr, p1: d.po[1].ptr, p2: d.po[1].ptr, stride: vd }, vd, at.n)
     }
@@ -236,9 +242,10 @@ pub(super) unsafe fn delta_big(c: &Ctx, d: &Dev, b: &Big, cfg: &Cfg, l: &DeltaD,
         let x = b.x16.ptr + (r0 * dim * 2) as u64;
         let segs = pieces(parts, r0, n, n).len();
         unsafe {
-            for (m, y, wide) in [(&l.q, o.yc.ptr, cd), (&l.k, o.yc.ptr + (kd * 4) as u64, cd), (&l.v, o.yc.ptr + (2 * kd * 4) as u64, cd), (&l.f, o.yf.ptr, kd), (&l.g, o.yg.ptr, l.g.rows), (&l.b, o.yb.ptr, l.b.rows)] {
+            for (m, y, wide) in [(&l.q, o.yc.ptr, cd), (&l.k, o.yc.ptr + (kd * 4) as u64, cd), (&l.v, o.yc.ptr + (2 * kd * 4) as u64, cd), (&l.f, o.yf.ptr, kd), (&l.g, o.yg.ptr, l.g.rows)] {
                 wmul_in(c, d, b, m, x, (y, wide), n, 1.0, 0.0)?;
             }
+            c.gemm(true, false, cfg.nh, n, dim, 1.0, l.beta.ptr, dim, b.desk.x.ptr + (r0 * dim * 4) as u64, dim, 0.0, o.yb.ptr, cfg.nh, Gemm::F32)?;
             rule(c, d, cfg, l, o, at, (r0, n), (sg, segs), [0; 2], b.o16.ptr)?;
             wmul(c, d, b, &l.o, b.o16.ptr, b.desk.ya.ptr + (r0 * dim * 4) as u64, n, 1.0, 0.0)?;
         }

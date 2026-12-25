@@ -52,9 +52,11 @@ impl Files {
     }
 
     fn delta(&mut self, a: &str) {
-        for (n, rows) in [("q_proj", 1024), ("k_proj", 1024), ("v_proj", 1024), ("f_proj", 1024), ("g_proj", 1024), ("b_proj", 8)] {
+        for (n, rows) in [("q_proj", 1024), ("k_proj", 1024), ("v_proj", 1024), ("f_proj", 1024), ("g_proj", 1024)] {
             self.mat(&format!("{a}{n}.weight"), rows, DIM, TensorDtype::Q4TiledP);
         }
+        let b = self.rng.normal(8 * DIM, self.spread * (DIM as f32).powf(-0.5));
+        self.vec(&format!("{a}b_proj.weight"), &b, &[8, DIM]);
         for n in ["q", "k", "v"] {
             let w = self.rng.normal(1024 * 4, 0.6);
             self.vec(&format!("{a}{n}_conv1d.weight"), &w, &[1024, 1, 4]);

@@ -111,6 +111,8 @@ fn header(o: &JoinOpts, config: &Value, n_exp: usize, kept_ids: serde_json::Map<
         "linear_conv_kernel_dim": g("short_conv_kernel_size")?,
         "linear_num_key_heads": g("num_attention_heads")?,
         "linear_num_value_heads": g("num_attention_heads")?,
+        "linear_key_head_dim": g("head_dim")?,
+        "linear_value_head_dim": g("head_dim")?,
         "kda_gate_lower_bound": tc["kda_lower_bound"].as_f64().ok_or_else(|| anyhow!("{ARCH_NAME}: no kda_lower_bound"))?,
         "mla": {
             "kv_lora_rank": g("kv_lora_rank")?,
