@@ -75,6 +75,7 @@ mod nvg_gpu;
 mod qwen_imagepack;
 mod s2vcmd;
 mod s2vpack;
+mod seedvr2pack;
 mod recall;
 mod requant;
 mod serve_settings;
@@ -4203,6 +4204,31 @@ enum Commands {
     /// image-to-3D .cmf (FLiTo). The picture's transparency marks the
     /// object: pass a PNG or WebP with the background cut out
     Sculpt(flitopack::SculptCli),
+    /// SeedVR2: pack the Comfy-Org fp16 single-file safetensors (DiT + VAE)
+    /// into ONE .cmf. The default codec is `raw`: the source dtype bytes are
+    /// kept untouched, no quantization (F16 stays F16, the BF16 conditioning
+    /// stays BF16). `--quant`/`--vae-quant` pick a codec for the 2-D weights.
+    Seedvr2Pack {
+        /// The DiT safetensors (e.g. seedvr2_7b_fp16.safetensors)
+        #[arg(long)]
+        dit: String,
+        /// The VAE safetensors (e.g. ema_vae_fp16.safetensors)
+        #[arg(long)]
+        vae: String,
+        /// Output .cmf path
+        #[arg(long)]
+        out: String,
+        /// DiT weight codec: raw (default, bit-exact), f16, f32, q8 (= q8_2f),
+        /// q4tp, …; a quant codec applies to the 2-D weights only
+        #[arg(long)]
+        quant: Option<String>,
+        /// VAE weight codec (default: the --quant value, else raw)
+        #[arg(long)]
+        vae_quant: Option<String>,
+        /// Skip hashing the source files into provenance
+        #[arg(long, default_value_t = false)]
+        no_source_sha: bool,
+    },
     /// Pack a diffusers Kandinsky S2V directory into one .cmf
     S2vPack {
         /// Diffusers root directory
@@ -7461,6 +7487,32 @@ async fn cortiq_main() -> anyhow::Result<()> {
         },
         Commands::SculptPack(args) => flitopack::run_pack(args),
         Commands::Sculpt(args) => flitopack::run_sculpt(args),
+        Commands::Seedvr2Pack {
+            dit,
+            vae,
+            out,
+            quant,
+            vae_quant,
+            no_source_sha,
+        } => {
+            let dit_codec = zimagepack::parse_codec(
+                quant.as_deref().unwrap_or(seedvr2pack::DEFAULT_CODEC),
+            )?;
+            let vae_codec = match vae_quant.as_deref() {
+                Some(v) => zimagepack::parse_codec(v)?,
+                None => dit_codec,
+            };
+            seedvr2pack::pack(
+                std::path::Path::new(&dit),
+                std::path::Path::new(&vae),
+                &out,
+                &seedvr2pack::PackOpts {
+                    dit: dit_codec,
+                    vae: vae_codec,
+                    source_sha: !no_source_sha,
+                },
+            )
+        }
         Commands::S2vPack {
             root,
             quant,
