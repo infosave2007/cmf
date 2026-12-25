@@ -259,6 +259,106 @@ pub unsafe fn caches(c: &Ctx, st: &mut State, fx: &HFuncs, ml: &MlaL, ds: &DsaL,
     Ok(())
 }
 
+/// Whether a pass over `plan` may hold rows of several conversations: every layer Hy4-flash's attention, in this form.
+pub fn shares(plan: &HPlan) -> bool {
+    let held = plan.dsa.as_ref().is_none_or(|d| d.held.is_some());
+    held && plan.dash.is_none() && plan.vres.is_none() && plan.layers.iter().all(|l| matches!(&l.mix, Mix::Attn(a) if a.ogate && a.mla.as_ref().is_some_and(|m| m.dsa.as_ref().is_none_or(|d| d.hy.is_some()))))
+}
+
+/// A call's rows into the caches: the latents and the rotated shared keys, the token keys, and the groups they complete.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn keys(c: &Ctx, fx: &HFuncs, (ml, ds, hx): (&MlaL, &DsaL, &HyIx), dc: &DsaCall, kva: u64, xk: u64, xs: usize, tab: u64, eps: f32, n: usize) -> Res<()> {
+    let (st_i, lora_i, rope_i) = ((ml.lora + ml.rope) as i32, ml.lora as i32, hx.rope as i32);
+    let (xs_i, id_i, pos_i) = (xs as i32, ds.id as i32, dc.pos0 as i32);
+    unsafe {
+        c.launch(fx.hy4_put, (n as u32, 1), 256, 0, kargs!(kva, st_i, ml.kv_a_norm.ptr, lora_i, rope_i, eps, xk, xs_i, ds.k_norm.ptr, id_i, tab, dc.lat, dc.ikc, pos_i))?;
+        let (p0, p1) = (dc.pos0 / ds.kp, (dc.pos0 + n) / ds.kp);
+        if p1 == p0 {
+            return Ok(());
+        }
+        let (p0_i, kp_i) = (p0 as i32, ds.kp as i32);
+        // beside pictures a group turns by its first position's place
+        let turns = match crate::hy4::picture_turns(&hx.inv, (p0..p1).map(|g| g * ds.kp)) {
+            Some(t) => {
+                cu::memcpy_htod_async(hx.turns.ptr, &t, c.stream).map_err(derr)?;
+                hx.turns.ptr
+            }
+            None => 0u64,
+        };
+        c.launch(
+            fx.hy4_pool,
+            ((p1 - p0) as u32, 1),
+            ds.id as u32,
+            ds.id * 4,
+            kargs!(dc.ikc, hx.kv.ptr, hx.kg.ptr, ds.ape.ptr, hx.knw.ptr, eps, hx.invf.ptr, turns, rope_i, dc.pooled, p0_i, kp_i, id_i),
+        )
+    }
+}
+
+/// The attention of a call that holds several conversations: the index's products over all the rows, then each one's
+/// rows into its own caches and over them, the heads' rows into the output planes. `at`: the layer, and its record.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn parts(c: &Ctx, fx: &HFuncs, plan: &HPlan, a: &AttnL, (ml, mb): (&MlaL, &MlaBufs), parts: &[Part], at: (usize, usize), tab: u64, qk_g: i32) -> Res<()> {
+    let (nh, nkv, hd, od, eps) = (a.nh, a.nkv, a.hd, a.nh * ml.vd, plan.eps);
+    let all: usize = parts.iter().map(|p| p.n).sum();
+    let index = match (&ml.dsa, &plan.dsa) {
+        (Some(ds), Some(db)) => {
+            let hx = ds.hy.as_ref().ok_or("an index of another kind")?;
+            let (Some(qa), Some((_, qp))) = (&ml.qa, &mb.qa) else { return Err("a compressed indexer without the low-rank query".into()) };
+            unsafe {
+                hx.over_input(c, false, plan.hidden, ds.id, ds.ih, plan.xn.ptr, db.xk.ptr, db.xstride, all)?;
+                ds.ms_iq.run(c, fx, &Planes { p0: qp[0].ptr, p1: qp[1].ptr, p2: qp[1].ptr, stride: qa.rank }, qa.rank, all)?;
+            }
+            Some((ds, db, hx))
+        }
+        _ => None,
+    };
+    let (nh_i, nkv_i, hd_i, half_i, vd_i, od_i) = (nh as i32, nkv as i32, hd as i32, a.half as i32, ml.vd as i32, od as i32);
+    let (qs_i, kvs_i, ps_i, nul) = (plan.qrow as i32, (nkv * hd) as i32, plan.pstride as i32, 0u64);
+    let sink = a.sink.as_ref().map_or(0u64, |b| b.ptr);
+    for p in parts {
+        // `buf` from the conversation's first row on, `row` bytes a row
+        let from = |buf: u64, row: usize| buf + (p.row * row) as u64;
+        let (n, tab) = (p.n, from(tab, a.half * 8));
+        let (q, gate) = (from(plan.q.ptr, plan.qrow * 4), from(plan.gate.ptr, od * 4));
+        let (o0, o1) = (from(mb.op[0].ptr, od * 2), from(mb.op[1].ptr, od * 2));
+        if let (Some((ds, db, hx)), Some(dc)) = (index, p.bk.dsa[at.0]) {
+            let xk = from(db.xk.ptr, db.xstride * 4);
+            unsafe { keys(c, fx, (ml, ds, hx), &dc, from(mb.kva.ptr, (ml.lora + ml.rope) * 4), xk, db.xstride, tab, eps, n)? };
+            if dc.mode {
+                let held = db.held.as_ref().ok_or("no room for the rows of an index")?;
+                let (sel, nsel) = if dc.sel == 0 { (db.sel.ptr, db.nsel.ptr) } else { (dc.sel, dc.nsel) };
+                let iq = from(db.iq.ptr, ds.ih * ds.id * 4);
+                let rows = Rows { n, pos0: dc.pos0, q, qs: plan.qrow, hd, iq, xk, xs: db.xstride, tab, gate, lat: dc.lat, pooled: dc.pooled, sel, nsel };
+                unsafe { attend(c, fx, &held.fx, &held.room, nh, ml, ds, hx, &rows, &Out::Planes(o0, o1, od))? };
+                continue;
+            }
+        }
+        let [kp, vp, ..] = p.bk.layers[at.0];
+        let [s, mx, pv, e] = p.bk.scratch;
+        let ci = p.cib + (at.1 * 8 * 4) as u64;
+        let w = &p.bk.ci[at.1 * 8..at.1 * 8 + 8];
+        let (n0, slot0, rb, ncap, nbcap, r0, n_i) = (w[0], w[1], w[2], w[3], w[4], 0i32, n as i32);
+        let (k, v) = (from(plan.k.ptr, nkv * hd * 4), from(plan.v.ptr, nkv * hd * 4));
+        let (p0, p1, p2) = (from(plan.pp[0].ptr, plan.pstride * 2), from(plan.pp[1].ptr, plan.pstride * 2), from(plan.pp[2].ptr, plan.pstride * 2));
+        let (zero, grid) = (0i32, (p.bk.grid as u32, nkv as u32, n as u32));
+        unsafe {
+            c.launch(
+                fx.qk,
+                ((nh + nkv) as u32, n as u32),
+                hd as u32,
+                0,
+                kargs!(q, qs_i, k, v, kvs_i, nul, nul, plan.qg.ptr, plan.gate.ptr, kp, vp, tab, nh_i, nkv_i, half_i, eps, qk_g, zero, slot0, n_i, ci, nul, nul, nul, nul),
+            )?;
+            c.launch_3d(fx.scores, grid, 256, 0, kargs!(plan.qg.ptr, kp, s, mx, n0, r0, nkv_i, ml.scale, rb, ncap, nbcap, n_i, ci, nul, zero, zero))?;
+            c.launch_3d(fx.values, grid, 256, 0, kargs!(s, mx, vp, pv, e, n0, r0, nkv_i, rb, ncap, nbcap, n_i, ci, sink, nul, zero, zero))?;
+            c.launch(fx.finish, (nh as u32, n as u32), 256, 0, kargs!(pv, e, gate, p0, p1, p2, ps_i, n0, rb, nh_i, nbcap, ci, nul))?;
+            c.launch(fx.mla_cut, ((n * od).div_ceil(256) as u32, 1), 256, 0, kargs!(p0, p1, ps_i, o0, o1, od_i, n_i, nh_i, hd_i, vd_i))?;
+        }
+    }
+    Ok(())
+}
+
 /// The rows' own choice of positions and the attention over them.
 pub unsafe fn attend(c: &Ctx, hfx: &HFuncs, fx: &Fx, room: &Room, nh: usize, ml: &MlaL, ds: &DsaL, hx: &HyIx, r: &Rows, out: &Out) -> Res<()> {
     let (rope, lora, vd, nope) = (hx.rope, ml.lora, ml.vd, ml.nope);

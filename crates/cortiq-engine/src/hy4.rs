@@ -780,8 +780,25 @@ static DRAFT_COST: std::sync::Mutex<crate::nemochonk::DraftCost> = std::sync::Mu
 /// `ids` from the sequence's position on in one pass of the card, every row's
 /// logits into `rows` and its state after the stack returned. None: declined
 /// (nothing moved), or lost and the host has taken the sequence over.
-fn step_rows(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32], rows: &mut Vec<f32>, pool: Option<&Pool>) -> Option<Vec<f32>> {
+#[allow(clippy::too_many_arguments)]
+pub fn step_rows(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32], rows: &mut Vec<f32>, pool: Option<&Pool>) -> Option<Vec<f32>> {
     use crate::gpu::{BatchGraphOutcome, SpecTail};
+    #[cfg(feature = "cuda")]
+    if let Some(p) = common::passes(g, cfg) {
+        match p.step(g, layers, cfg, st, ids) {
+            Ok((lg, h)) => {
+                *rows = lg;
+                st.tokens.extend_from_slice(ids);
+                st.pos += ids.len();
+                return Some(h);
+            }
+            Err(common::Not::Taken) => {}
+            Err(common::Not::Finished) => {
+                host_replay(g, layers, cfg, st, pool);
+                return None;
+            }
+        }
+    }
     let (n, start, dim) = (ids.len(), st.pos, cfg.dim);
     let mut all = st.tokens.clone();
     all.extend_from_slice(ids);
@@ -807,6 +824,135 @@ fn step_rows(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u3
         BatchGraphOutcome::Failed => {
             host_replay(g, layers, cfg, st, pool);
             None
+        }
+    }
+}
+
+/// Answers that are written at the same time in common passes of a CUDA card: a pass of eight rows takes about twice what
+/// one of a single row does. `CMF_HY4_SHARED=0`: each conversation has its own passes, by turns.
+#[cfg(feature = "cuda")]
+mod common {
+    use super::*;
+    use crate::gpu::{BatchGraphOutcome, SpecTail};
+    use crate::passes;
+    use std::sync::Mutex;
+
+    /// Rows of a pass (the small path's most).
+    const ROWS: usize = 16;
+
+    /// A step as its own thread has prepared it: the Engram rows, the embeddings, the pictures.
+    pub(super) struct Ready {
+        eng: Vec<(Vec<f32>, Vec<bool>)>,
+        h: Vec<f32>,
+        pics: Option<Arc<Media>>,
+    }
+
+    pub(super) enum Not {
+        /// Nothing has moved.
+        Taken,
+        /// The card has lost it.
+        Finished,
+    }
+
+    pub(super) struct Common {
+        uid: u64,
+        passes: passes::Passes<Ready>,
+        dev: Mutex<()>,
+    }
+
+    pub(super) fn passes(g: &Globals, cfg: &Cfg) -> Option<Arc<Common>> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static ALL: Mutex<Vec<Arc<Common>>> = Mutex::new(Vec::new());
+        if !crate::gpu::cuda_active() || !*ON.get_or_init(|| std::env::var("CMF_HY4_SHARED").as_deref() != Ok("0")) {
+            return None;
+        }
+        let (uid, mut all) = (g.model.uid(), ALL.lock().unwrap());
+        if let Some(c) = all.iter().find(|c| c.uid == uid) {
+            return Some(c.clone());
+        }
+        all.retain(|c| Arc::strong_count(c) > 1);
+        all.push(Arc::new(Common { uid, passes: passes::Passes::new(ROWS, g.lm_head.rows() + cfg.dim), dev: Mutex::new(()) }));
+        all.last().cloned()
+    }
+
+    impl Common {
+        /// Conversations beside `st` that are being answered now.
+        pub(super) fn others(&self, st: &State) -> usize {
+            self.passes.others(st.kv_id())
+        }
+
+        /// The logits of `ids` from the conversation's position on, and the rows' states after the stack.
+        pub(super) fn step(&self, g: &Globals, layers: &[Layer], cfg: &Cfg, st: &State, ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>), Not> {
+            let (n, start) = (ids.len(), st.pos);
+            let mut all = st.tokens.clone();
+            all.extend_from_slice(ids);
+            let eng = engram_rows(g, layers, cfg, &all, start..start + n).ok_or(Not::Taken)?;
+            let mut h = vec![0f32; n * cfg.dim];
+            st.embed(g, ids, start, &mut h);
+            let ready = Ready { eng, h, pics: st.pics.clone() };
+            // pictures have places of their own, which a call reads as one table: such a talk has its own passes
+            let alone = if st.pics.is_some() { st.kv_id() as usize } else { 0 };
+            let step = passes::Step { id: st.kv_id(), seq: Arc::new(Mutex::new(ready)), ids: ids.to_vec(), pos: start, loops: alone, snap: n > 1 };
+            let out = self.passes.step(step, &self.dev, |_, steps| run(g, layers, cfg, steps));
+            match out {
+                Ok(mut lg) => {
+                    let h = lg.split_off(n * g.lm_head.rows());
+                    Ok((lg, h))
+                }
+                Err(e) if e == LOST => Err(Not::Finished),
+                Err(_) => Err(Not::Taken),
+            }
+        }
+    }
+
+    const LOST: &str = "lost";
+
+    /// One pass: of every step its rows' logits, then its rows' states.
+    fn run(g: &Globals, layers: &[Layer], cfg: &Cfg, steps: &[passes::Step<Ready>]) -> Result<Vec<f32>, String> {
+        let no = || "declined".to_string();
+        let (dim, vocab) = (cfg.dim, g.lm_head.rows());
+        let mut ready: Vec<_> = steps.iter().map(|s| s.seq.lock().unwrap()).collect();
+        let mut eng = std::mem::take(&mut ready[0].eng);
+        let mut h = std::mem::take(&mut ready[0].h);
+        for r in &ready[1..] {
+            for (all, (mem, on)) in eng.iter_mut().zip(&r.eng) {
+                all.0.extend_from_slice(mem);
+                all.1.extend_from_slice(on);
+            }
+            h.extend_from_slice(&r.h);
+        }
+        let _turned = Turned::by(&ready[0].pics);
+        let positions: Vec<usize> = steps.iter().flat_map(|s| s.pos..s.pos + s.ids.len()).collect();
+        let (n, end) = (positions.len(), steps.iter().map(|s| s.pos + s.ids.len()).max().unwrap_or(0));
+        let gl = graph_layers(g, layers, cfg, &eng, end).ok_or_else(no)?;
+        let (nh, hd, scale, inter) = graph_geom(layers, cfg);
+        let o1: Vec<Option<Vec<crate::nystrom::O1DeviceView<'_>>>> = (0..gl.len()).map(|_| None).collect();
+        let mut lg = Vec::with_capacity(n * (vocab + dim));
+        let spec = SpecTail { lm: gw(&g.lm_head).ok_or_else(no)?, lm_rows: vocab, final_norm: &g.norm, logits_out: &mut lg, pick: None };
+        if steps.len() > 1 {
+            crate::gpu_cuda::shared_rows_arm(steps.iter().map(|s| (s.id, s.pos, s.ids.len())).collect());
+        }
+        let out = crate::gpu::forward_batch_graph_at(
+            &g.model, steps[0].id, 0, &gl, &cfg.invf_swa, &mut h, nh, nh, hd, cfg.rope, dim, inter, &positions, GRAPH_CAP, false, cfg.eps as f32, scale, n, &o1, 0, Some(spec), None,
+        );
+        crate::gpu_cuda::shared_rows_arm(Vec::new());
+        match out {
+            BatchGraphOutcome::Completed if steps.len() == 1 => {
+                lg.extend_from_slice(&h);
+                Ok(lg)
+            }
+            BatchGraphOutcome::Completed => {
+                let (mut out, mut at) = (Vec::with_capacity(n * (vocab + dim)), 0);
+                for s in steps {
+                    let to = at + s.ids.len();
+                    out.extend_from_slice(&lg[at * vocab..to * vocab]);
+                    out.extend_from_slice(&h[at * dim..to * dim]);
+                    at = to;
+                }
+                Ok(out)
+            }
+            BatchGraphOutcome::Declined => Err(no()),
+            BatchGraphOutcome::Failed => Err(LOST.into()),
         }
     }
 }
@@ -862,9 +1008,19 @@ pub fn spec_round(
     }
     let (looked_up, mut made, mut same, mut drew) = (!drafts.is_empty(), 0, 0, false);
     #[cfg(feature = "cuda")]
+    let beside = common::passes(g, cfg).map_or(0, |p| p.others(st));
+    #[cfg(not(feature = "cuda"))]
+    let beside = 0usize;
+    #[cfg(feature = "cuda")]
     if let (false, Some(d), true) = (looked_up, &g.dfly, most > 0 && fixed != Some(0) && !(fixed.is_none() && st.spec.pace.sits_out())) {
         drew = true;
-        let (row, draft, step) = DRAFT_COST.lock().unwrap().shares();
+        let (row, draft, step) = {
+            let cost = DRAFT_COST.lock().unwrap();
+            let (row, draft, step) = cost.shares();
+            // in a pass with others a token costs a part of its time, and a draft as much as before
+            let dear = if beside > 0 { (cost.row_beside(beside) / row).max(1.0) } else { 1.0 };
+            (row * dear, draft * dear, step * dear)
+        };
         let mut chance = 1.0f32;
         let mut told: Vec<f32> = Vec::new();
         let got = d.draft(g, cfg, st, token, fixed.unwrap_or(MOST).min(most), |d| {
@@ -937,12 +1093,13 @@ pub fn spec_round(
         let ms = check.elapsed().as_secs_f32() * 1e3;
         let plain = {
             let mut one = ONE_ROW_MS.lock().unwrap();
-            if k == 0 && (*one == 0.0 || ms < 4.0 * *one) {
+            if k == 0 && beside == 0 && (*one == 0.0 || ms < 4.0 * *one) {
                 *one = if *one == 0.0 || ms * 4.0 < *one { ms } else { 0.95 * *one + 0.05 * ms };
             }
             *one
         };
-        if drew {
+        // what a round costs is read off rounds of one's own
+        if drew && beside == 0 {
             DRAFT_COST.lock().unwrap().add(k + 1, ms, made, draft_ms, a + 1);
             st.spec.pace.add(ms + draft_ms, a + 1, plain);
         }
@@ -959,7 +1116,32 @@ fn inv_freq(theta: f64, rope: usize) -> Vec<f32> {
     (0..rope / 2).map(|i| (1.0 / theta.powf(2.0 * i as f64 / rope as f64)) as f32).collect()
 }
 
-pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Layer>, Cfg, State), CmfError> {
+/// A model's parts, the same for every conversation, and a fresh state.
+pub type Loaded = (Arc<Globals>, Arc<Vec<Layer>>, Arc<Cfg>, State);
+
+/// The parts are shared by the conversations of a server: the card's plan goes by their addresses, so a copy for each
+/// would have it built anew at every turn from one to another.
+pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<Loaded, CmfError> {
+    type Parts = (std::sync::Weak<Globals>, std::sync::Weak<Vec<Layer>>, std::sync::Weak<Cfg>);
+    static LOADED: std::sync::Mutex<Vec<(u64, Parts)>> = std::sync::Mutex::new(Vec::new());
+    let mut all = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(_, p)| p.0.strong_count() > 0);
+    let held = all.iter().find(|(uid, _)| *uid == model.uid()).and_then(|(_, p)| Some((p.0.upgrade()?, p.1.upgrade()?, p.2.upgrade()?)));
+    let (g, layers, cfg) = match held {
+        Some(p) => p,
+        None => {
+            let (g, layers, cfg) = parts(model, arch)?;
+            let p = (Arc::new(g), Arc::new(layers), Arc::new(cfg));
+            all.push((model.uid(), (Arc::downgrade(&p.0), Arc::downgrade(&p.1), Arc::downgrade(&p.2))));
+            p
+        }
+    };
+    let mut state = State { pos: 0, tokens: Vec::new(), layers: Vec::new(), sequence_id: 0, graph: None, pics: None, tail: None, spec: SpecState::default(), failed: false };
+    state.reset(layers.len());
+    Ok((g, layers, cfg, state))
+}
+
+fn parts(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Layer>, Cfg), CmfError> {
     let prov = model.header.provenance.as_ref().and_then(|p| p.get("hy4_flash")).ok_or_else(|| err("header has no hy4_flash record"))?;
     let tc = prov.get("text_config").ok_or_else(|| err("no text_config"))?;
     let u = |k: &str| -> Result<usize, CmfError> {
@@ -1190,9 +1372,7 @@ pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Lay
     if std::env::var("CMF_HY4_READ_COLD").as_deref() != Ok("0") {
         crate::gpu::read_cold_banks(model.uid());
     }
-    let mut state = State { pos: 0, tokens: Vec::new(), layers: Vec::new(), sequence_id: 0, graph: None, pics: None, tail: None, spec: SpecState::default(), failed: false };
-    state.reset(layers.len());
-    Ok((globals, layers, cfg, state))
+    Ok((globals, layers, cfg))
 }
 
 impl Engram {
@@ -1752,7 +1932,8 @@ fn gf(d: &[f32]) -> crate::gpu::GraphW<'_> {
 }
 
 /// The call's Engram memory rows of every Engram layer (the host's hash and
-/// table read), for the tokens at `positions` of `tokens`.
+/// table read), for the tokens at `positions` of `tokens`. None too when the
+/// client has left meanwhile: off a slow disk a chunk's rows take long.
 fn engram_rows(globals: &Globals, layers: &[Layer], cfg: &Cfg, tokens: &[u32], positions: std::ops::Range<usize>) -> Option<Vec<(Vec<f32>, Vec<bool>)>> {
     // the tables' rows are reads of a large mapping, a page each: they fault
     // in in parallel (`CMF_HY4_ENGRAM_THREADS`, 32; on a pod whose page cache
@@ -1760,6 +1941,9 @@ fn engram_rows(globals: &Globals, layers: &[Layer], cfg: &Cfg, tokens: &[u32], p
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let threads = *THREADS.get_or_init(|| std::env::var("CMF_HY4_ENGRAM_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32).max(1));
     let pos: Vec<usize> = positions.collect();
+    let stop = crate::glm_loop_talks::stop_flag();
+    ROWS_ASKED.store(SINCE.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    let left = || stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
     let mut out = Vec::new();
     // a token's 64 rows (and their scales) lie on pages of their own: asked for one after another, on a host that does not
     // hold the tables they were half the token's time
@@ -1781,9 +1965,13 @@ fn engram_rows(globals: &Globals, layers: &[Layer], cfg: &Cfg, tokens: &[u32], p
             let hs: Vec<_> = pos
                 .chunks(per)
                 .map(|ch| {
+                    let left = &left;
                     sc.spawn(move || {
                         let mut mem = Vec::with_capacity(ch.len() * width);
                         for &p in ch {
+                            if ch.len() > 1 && left() {
+                                return None;
+                            }
                             let rows = e.rows(tokens, p, cfg);
                             mem.extend(e.memory(&globals.model, &rows).ok()?);
                         }
@@ -2137,17 +2325,30 @@ fn prompt_rows(
     done
 }
 
+/// When a call last read Engram rows, in ms of `SINCE`.
+static ROWS_ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SINCE: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
 /// Read `names`' bytes into the page cache by four threads, a piece at a
-/// time; their size, None once the model is unloaded.
+/// time; their size, None once the model is unloaded. While an answer reads
+/// rows of its own, one thread goes on: a row behind 32 MB of others waits.
 fn read_ahead(model: &std::sync::Weak<CmfModel>, names: &[String]) -> Option<usize> {
-    const PIECE: usize = 8 << 20;
+    use std::sync::atomic::Ordering::Relaxed;
+    const PIECE: usize = 2 << 20;
     let sizes: Vec<usize> = names.iter().map(|n| Some(model.upgrade()?.tensor_bytes(n).ok()?.len())).collect::<Option<_>>()?;
     let pieces: Vec<(usize, usize)> = sizes.iter().enumerate().flat_map(|(i, &n)| (0..n.div_ceil(PIECE)).map(move |p| (i, p * PIECE))).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let busy = || SINCE.elapsed().as_millis() as u64 <= ROWS_ASKED.load(Relaxed) + 300;
+    let (next, pieces, busy) = (&next, &pieces, &busy);
     std::thread::scope(|sc| {
-        for _ in 0..4 {
-            sc.spawn(|| {
-                while let Some(&(i, at)) = pieces.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+        for t in 0..4 {
+            sc.spawn(move || {
+                while let Some(&(i, at)) = {
+                    while t > 0 && busy() && next.load(Relaxed) < pieces.len() {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    pieces.get(next.fetch_add(1, Relaxed))
+                } {
                     let Some(m) = model.upgrade() else { return };
                     let Ok(b) = m.tensor_bytes(&names[i]) else { return };
                     let b = &b[at..(at + PIECE).min(b.len())];
@@ -2170,12 +2371,15 @@ fn warm_engram(model: &Arc<CmfModel>, layers: &[Layer], tables: bool) {
         return;
     }
     let names: Vec<String> = layers.iter().filter_map(|l| l.engram.as_ref()).map(|e| if tables { e.table.clone() } else { e.table_scale.clone() }).collect();
+    // the drafter goes on the card at the first answer: before the tables, or it waits behind them
+    let drafter: Vec<String> = model.tensors.iter().filter(|e| tables && e.name.starts_with("model.dfly.")).map(|e| e.name.clone()).collect();
     let model = Arc::downgrade(model);
     let _ = std::thread::Builder::new().name("hy4-engram-warm".into()).spawn(move || {
         if !tables {
             let _ = read_ahead(&model, &names);
             return;
         }
+        let _ = read_ahead(&model, &drafter);
         let t0 = std::time::Instant::now();
         let size: usize = names.iter().filter_map(|n| Some(model.upgrade()?.tensor_bytes(n).ok()?.len())).sum();
         let room = crate::fcd::available_ram_bytes().unwrap_or(0) as usize;

@@ -216,6 +216,11 @@ pub(crate) fn stopped() -> bool {
     STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)))
 }
 
+/// The same for a thread that works for this one.
+pub(crate) fn stop_flag() -> Option<Arc<AtomicBool>> {
+    STOP.with_borrow(|s| s.clone())
+}
+
 pub(crate) enum Turn {
     Done(Said),
     /// A pass is due, and nobody runs one.

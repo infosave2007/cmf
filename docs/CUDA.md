@@ -96,7 +96,7 @@ see [Hybrids](#hybrids-the-qwen35-family). The Fast Code stack (`qwen4_exp`) has
 (`gpu_cuda/qwen4.rs`), and so does DeepSeek-V4.1-Flash (`gpu_cuda/hyb/dsv41.rs`, see
 [DeepSeek-V4.1-Flash](#deepseek-v41-flash-on-a-card-smaller-than-the-file)). Nemotron Labs Dory (`dory`, a looped nGPT) runs on the hybrid arm's kernels, its
 turbo files included, see [Dory](#dory-the-looped-ngpt). Dory 2.0 (`dory2`, a looped hybrid of Gated DeltaProduct and
-attention) runs there too, several conversations in common passes: [DORY2.md](DORY2.md). Muse Glimmer 1.5 30B (`muse_glimmer`: sandwich norms, an
+attention) runs there too, several conversations in common passes: [DORY2.md](DORY2.md). Tencent Hy4-flash and Hy4.1-flash (`hy_v4_flash`) do as well: [HY4.md](HY4.md). Muse Glimmer 1.5 30B (`muse_glimmer`: sandwich norms, an
 output gate, three sliding layers to a full one) runs there too, its DFlash-2 drafter beside the file. Anything else (other MoE stacks, sandwich norms, output gates other than these) is
 declined before any state changes, and the model runs on the CPU path; `CMF_CUDA_DEBUG=1` prints the
 reason.

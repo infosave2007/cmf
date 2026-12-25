@@ -4358,6 +4358,20 @@ fn verify_tree_take() -> Vec<(u32, u32)> {
     VERIFY_TREE.with(|t| std::mem::take(&mut *t.borrow_mut()))
 }
 
+thread_local! {
+    static SHARED: std::cell::RefCell<Vec<(u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The rows of this thread's next verify window belong to several conversations: of each its state's key, its position
+/// and its rows, one after another.
+pub fn shared_rows_arm(parts: Vec<(u64, usize, usize)>) {
+    SHARED.with(|t| *t.borrow_mut() = parts);
+}
+
+fn shared_rows_take() -> Vec<(u64, usize, usize)> {
+    SHARED.with(|t| std::mem::take(&mut *t.borrow_mut()))
+}
+
 /// After a tree's verify at `pos0`: the mirror rows of its `path` (the window's rows, ascending) moved together behind
 /// `pos0`, layer by layer; the rows past them are let go by `kv_set_stored`.
 pub fn kv_tree_keep(kv_id: u64, layers: usize, pos0: usize, path: &[usize]) -> bool {

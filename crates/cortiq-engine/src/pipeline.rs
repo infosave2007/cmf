@@ -293,14 +293,7 @@ pub struct Pipeline {
         )>,
     >,
     /// Hy4-flash owns four iHC streams, gated MLA/indexer state and Engram.
-    pub hy4: Option<
-        Box<(
-            crate::hy4::Globals,
-            Vec<crate::hy4::Layer>,
-            crate::hy4::Cfg,
-            crate::hy4::State,
-        )>,
-    >,
+    pub hy4: Option<Box<crate::hy4::Loaded>>,
     /// Maxwell-V1-Flash owns four mHC streams, its block router and a
     /// sigmoid-routed MoE.
     pub maxwell: Option<

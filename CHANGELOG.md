@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `q2tp`. On CUDA the file's own five-layer drafter (DFly2.1) guesses tokens ahead. [docs/HY4.md](docs/HY4.md)
 - Hy4-flash and Hy4.1-flash read a prompt many rows at a time (2,048 on CUDA from 32 GB of the card on, 512 on Vulkan) where they
   took a token at a time past 2,048 positions; the index of the sparse layers runs on the card on Vulkan too.
+- `cortiq serve` on CUDA answers several Hy4-flash conversations in common passes (`CMF_HY4_SHARED=0`: by turns).
 - `cortiq serve` counts how many Hy4-flash conversations the card has room for beside the weights on Vulkan, and says so.
 
 ### Changed
@@ -21,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Hy4-flash on CUDA lost the learned sinks of its sliding layers from position 576 of a conversation on, and its answers got
   worse: `q2tp` of Hy4.1-flash solves 143 problems of HumanEval's 164 without them and 153 with them.
+- Hy4-flash on CUDA kept two f32 matrices of its sparse layers' index in 8 bits and chose other positions past 2,048 than the
+  model does.
+- Hy4-flash's conversations each had a copy of the layers' small tables, and CUDA built its plan anew at every turn between them.
 - Hy4-flash's reasoning and tool calls came out of `cortiq serve` as plain text: its tags carry a suffix the server did not know.
 - `"enable_thinking": false` kept a model whose `<think>` is not one token from writing `<`, `>` and the word `think`.
 - Clients that left in the middle of a long prompt could stop the request thread with a panic.

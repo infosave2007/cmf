@@ -3626,7 +3626,7 @@ struct MlaL {
 /// key's LayerNorm, the pools' position embedding and kv_b in f32.
 struct DsaL {
     ms_iq: MmaSet,
-    ms_x: MmaSet,
+    ms_x: Option<MmaSet>,
     k_norm: Arc<Buf>,
     k_bias: Arc<Buf>,
     ape: Arc<Buf>,
@@ -3654,8 +3654,24 @@ struct HyIx {
     sink: Arc<Buf>,
     rope: usize,
     keep: usize,
-    /// The index query over q_a's normed rows, the token key and the heads' weights over the layer input.
-    mats: [Arc<DevMat>; 3],
+    /// The index query over q_a's normed rows.
+    q: Arc<DevMat>,
+    /// The token key and the heads' weights over the layer input: the file has them in f32, and int8 tiles of them
+    /// chose other groups near the edge. f32 for a few rows, f16 for a prompt's.
+    tk: [Arc<Buf>; 2],
+    hw: [Arc<Buf>; 2],
+}
+
+impl HyIx {
+    /// A row's `[token key | room | heads' weights]` (`xs` apart) from the layer input `x`, f32 rows or f16 ones.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn over_input(&self, c: &Ctx, half: bool, hidden: usize, id: usize, ih: usize, x: u64, xk: u64, xs: usize, n: usize) -> Res<()> {
+        let (k, kind) = if half { (1, Gemm::Half) } else { (0, Gemm::F32) };
+        unsafe {
+            c.gemm(true, false, id, n, hidden, 1.0, self.tk[k].ptr, hidden, x, hidden, 0.0, xk, xs, kind)?;
+            c.gemm(true, false, ih, n, hidden, 1.0, self.hw[k].ptr, hidden, x, hidden, 0.0, xk + (2 * id * 4) as u64, xs, kind)
+        }
+    }
 }
 
 /// The plan's DSA rows: the index queries, the `[key | gate | weights]`
@@ -7211,11 +7227,11 @@ fn build(
                         let xs = db.xstride;
                         Some(DsaL {
                             ms_iq: mmaset(&[(&iqm, db.iq.ptr, 0, d.ih * d.id, d.ih * d.id)])?,
-                            ms_x: mmaset(&[
+                            ms_x: Some(mmaset(&[
                                 (&ikm, db.xk.ptr, 0, xs, d.id),
                                 (&pgm, db.xk.ptr + (d.id * 4) as u64, 0, xs, d.id),
                                 (&iwm, db.xk.ptr + (2 * d.id * 4) as u64, 0, xs, d.ih),
-                            ])?,
+                            ])?),
                             k_norm: st.f32_buf(d.k_norm)?,
                             k_bias: st.f32_buf(d.k_bias)?,
                             ape: st.f32_buf(d.ape)?,
@@ -7235,16 +7251,17 @@ fn build(
                                 return Err(format!("layer {li}: a compressed indexer without the low-rank query"));
                             }
                             let iqm = hmat(c, st, model, &ix.q, ix.ih * ix.id, rank)?;
-                            // the f32 token key and head weights as int8 tiles (a tensor-core job's codec)
-                            let tkm = f32_q8(c, st, &[ix.tk], ix.id, hidden)?;
-                            let hwm = f32_q8(c, st, &[ix.hw], ix.ih, hidden)?;
-                            for x in [ix.tk_norm, ix.kv, ix.kg, ix.k_norm, ix.ape, ix.kv_b, y.sinks] {
+                            let halves = |x: &[f32]| -> Res<Arc<Buf>> {
+                                let h: Vec<u16> = x.iter().map(|&v| cortiq_core::quant::f32_to_f16(v)).collect();
+                                Ok(Arc::new(Buf::from_slice(&h)?))
+                            };
+                            for x in [ix.tk, ix.hw, ix.tk_norm, ix.kv, ix.kg, ix.k_norm, ix.ape, ix.kv_b, y.sinks] {
                                 note(x);
                             }
                             let xs = db.xstride;
                             Some(DsaL {
                                 ms_iq: mmaset(&[(&iqm, db.iq.ptr, 0, ix.ih * ix.id, ix.ih * ix.id)])?,
-                                ms_x: mmaset(&[(&tkm, db.xk.ptr, 0, xs, ix.id), (&hwm, db.xk.ptr + (2 * ix.id * 4) as u64, 0, xs, ix.ih)])?,
+                                ms_x: None,
                                 k_norm: st.f32_buf(ix.tk_norm)?,
                                 k_bias: st.f32_buf(ix.tk_norm)?,
                                 ape: st.f32_buf(ix.ape)?,
@@ -7263,7 +7280,9 @@ fn build(
                                     sink: st.f32_buf(y.sinks)?,
                                     rope,
                                     keep: ix.group_topk - 1,
-                                    mats: [iqm, tkm, hwm],
+                                    q: iqm,
+                                    tk: [st.f32_buf(ix.tk)?, halves(ix.tk)?],
+                                    hw: [st.f32_buf(ix.hw)?, halves(ix.hw)?],
                                 }),
                             })
                         }
@@ -8409,6 +8428,17 @@ struct Book {
     farp: Vec<(usize, f32, bool)>,
     /// Per layer: a DSA layer's call (`DsaCall`).
     dsa: Vec<Option<DsaCall>>,
+    /// The conversations of a call that holds several (`run_shared`); this record is then the first one's.
+    parts: Vec<Part>,
+}
+
+/// One conversation's rows in a small-path call of several: its own records and where they lie on the card, the call's
+/// rows before its own and their number.
+struct Part {
+    bk: Book,
+    cib: u64,
+    row: usize,
+    n: usize,
 }
 
 /// Rows a key block of the decode attention takes for `keys` keys (64 up to
@@ -8604,7 +8634,7 @@ fn book(
         st.scr(c, "hy_E", NMAX * nbc * nh * 4)?,
     ];
     let grid = ci.chunks(8).filter(|r| r[2] > 0).map(|r| (r[0] as usize + n).div_ceil(r[2] as usize)).max().unwrap_or(1).clamp(1, ATTN_NBLK);
-    Ok(Book { layers, ci, scratch, grid, far, farp, dsa })
+    Ok(Book { layers, ci, scratch, grid, far, farp, dsa, parts: Vec::new() })
 }
 
 /// The small path's launches over the rows in `plan.h` (`n <= NMAX`), as
@@ -8915,41 +8945,18 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                         // DSA: the indexer's rows, the caches at the rows'
                         // positions and the pools the call completes
                         if let (Some(ds), Some(db), Some(dc)) = (&ml.dsa, &plan.dsa, bk.dsa[li]) {
-                            ds.ms_x.run(c, fx, planes, hidden, n)?;
+                            match (&ds.ms_x, &ds.hy) {
+                                (Some(m), _) => m.run(c, fx, planes, hidden, n)?,
+                                (None, Some(hx)) => hx.over_input(c, false, hidden, ds.id, ds.ih, plan.xn.ptr, db.xk.ptr, db.xstride, n)?,
+                                _ => return Err("an indexer without its input rows".into()),
+                            }
                             if let (Some(qa), Some((_, qp))) = (&ml.qa, &mb.qa) {
                                 let qpl = Planes { p0: qp[0].ptr, p1: qp[1].ptr, p2: qp[1].ptr, stride: qa.rank };
                                 ds.ms_iq.run(c, fx, &qpl, qa.rank, n)?;
                             }
                             let (xs_i, id_i, pos_i) = (db.xstride as i32, ds.id as i32, dc.pos0 as i32);
                             if let Some(hx) = &ds.hy {
-                                // Hy4-flash: the latent and the rotated shared key, the token key
-                                let rope_i = hx.rope as i32;
-                                c.launch(
-                                    fx.hy4_put,
-                                    (n as u32, 1),
-                                    256,
-                                    0,
-                                    kargs!(mb.kva.ptr, st_i, ml.kv_a_norm.ptr, lora_i, rope_i, eps, db.xk.ptr, xs_i, ds.k_norm.ptr, id_i, tabl, dc.lat, dc.ikc, pos_i),
-                                )?;
-                                let (p0, p1) = (dc.pos0 / ds.kp, (dc.pos0 + n) / ds.kp);
-                                if p1 > p0 {
-                                    let (p0_i, kp_i) = (p0 as i32, ds.kp as i32);
-                                    // beside pictures a group turns by its first position's place
-                                    let turns = match crate::hy4::picture_turns(&hx.inv, (p0..p1).map(|g| g * ds.kp)) {
-                                        Some(t) => {
-                                            cu::memcpy_htod_async(hx.turns.ptr, &t, c.stream).map_err(derr)?;
-                                            hx.turns.ptr
-                                        }
-                                        None => 0u64,
-                                    };
-                                    c.launch(
-                                        fx.hy4_pool,
-                                        ((p1 - p0) as u32, 1),
-                                        ds.id as u32,
-                                        ds.id * 4,
-                                        kargs!(dc.ikc, hx.kv.ptr, hx.kg.ptr, ds.ape.ptr, hx.knw.ptr, eps, hx.invf.ptr, turns, rope_i, dc.pooled, p0_i, kp_i, id_i),
-                                    )?;
-                                }
+                                hy4_rows::keys(c, fx, (ml, ds, hx), &dc, mb.kva.ptr, db.xk.ptr, db.xstride, tabl, eps, n)?;
                             } else {
                             c.launch(
                                 fx.dsa_put,
@@ -8972,7 +8979,15 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                             }
                         }
                     }
-                    if let (Some(dc), Some(ml), Some(mb), Some(db)) = (bk.dsa[li].filter(|d| d.mode), &a.mla, &plan.mla, &plan.dsa) {
+                    if let (Some(ml), Some(mb), false) = (&a.mla, &plan.mla, bk.parts.is_empty()) {
+                        // each conversation's rows over its own keys
+                        hy4_rows::parts(c, fx, plan, a, (ml, mb), &bk.parts, (li, ai - 1), tabl, qk_g)?;
+                        hst(c, 5, &mut t0)?;
+                        let opl = Planes { p0: mb.op[0].ptr, p1: mb.op[1].ptr, p2: mb.op[1].ptr, stride: nh * ml.vd };
+                        a.ms_out.run(c, fx, &opl, nh * ml.vd, n)?;
+                        sub_out(c, fx, plan, pl, false, n)?;
+                        hst(c, 6, &mut t0)?;
+                    } else if let (Some(dc), Some(ml), Some(mb), Some(db)) = (bk.dsa[li].filter(|d| d.mode), &a.mla, &plan.mla, &plan.dsa) {
                         // DSA past its `topk`: a row at a time, the pools scored,
                         // the positions selected, the absorbed attention over
                         // their latents into the output planes
@@ -9934,6 +9949,8 @@ thread_local! {
     pub(super) static MOE_TAP: std::cell::RefCell<Option<(usize, usize, Vec<MoeTapRows>)>> = const { std::cell::RefCell::new(None) };
     /// The next small-path call's rows as a tree (`batch` checked it): each row's ancestors with itself, its depth.
     static TREE: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The next small-path call's rows are of several conversations (`batch` checked them): each one's state, position, rows.
+    static PARTS: std::cell::RefCell<Vec<(u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(super) static STREAMS_IN: std::cell::RefCell<Option<Vec<f32>>> = const { std::cell::RefCell::new(None) };
     pub(super) static STREAMS_WANT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static STREAMS_OUT: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -9953,6 +9970,31 @@ pub(super) fn route_set_stored(st: &mut State, kv_id: u64, layer: usize, stored:
     }
 }
 
+/// A small-path call over the rows of several conversations: the products and the experts take all of them at once, the
+/// attention goes over each one's own keys.
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_shared(c: &Ctx, st: &mut State, plan: &HPlan, layer_base: usize, parts: &[(u64, usize, usize)], head: bool, kcap: usize, sealed: &[bool], taps: &[(usize, u64)]) -> Res<usize> {
+    let books = parts.iter().map(|&(id, pos, n)| book(c, st, plan, id, layer_base, pos, n, true, kcap, sealed)).collect::<Res<Vec<_>>>()?;
+    let words = books[0].ci.len();
+    let ci: Vec<i32> = books.iter().flat_map(|b| b.ci.iter().copied()).collect();
+    let at = st.scr(c, "hy_parts", NMAX * words.max(1) * 4)?;
+    // the room grows as they are booked: what the last one was given holds for all
+    let scratch = books[books.len() - 1].scratch;
+    let b = &books[0];
+    let mut all = Book { layers: b.layers.clone(), ci: b.ci.clone(), scratch, grid: b.grid, far: b.far.clone(), farp: b.farp.clone(), dsa: vec![None; b.dsa.len()], parts: Vec::new() };
+    let mut row = 0;
+    for (i, (mut bk, &(_, _, n))) in books.into_iter().zip(parts).enumerate() {
+        bk.scratch = scratch;
+        all.parts.push(Part { bk, cib: at + (i * words * 4) as u64, row, n });
+        row += n;
+    }
+    unsafe {
+        cu::memcpy_htod_async(at, &ci, c.stream).map_err(derr)?;
+        launch(c, plan, &all, row, true, at, plan.tab.ptr, taps)?;
+        if head { head_launch(c, plan, row) } else { Ok(0) }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn run_small_inner(
     c: &Ctx,
@@ -9968,6 +10010,10 @@ unsafe fn run_small_inner(
     sealed: &[bool],
     taps: &[(usize, u64)],
 ) -> Res<usize> {
+    let parts = PARTS.with(|t| std::mem::take(&mut *t.borrow_mut()));
+    if !parts.is_empty() {
+        return unsafe { run_shared(c, st, plan, layer_base, &parts, head, kcap, sealed, taps) };
+    }
     let mut bk = book(c, st, plan, kv_id, layer_base, pos0, n, tape, kcap, sealed)?;
     let tree = TREE.with(|t| std::mem::take(&mut *t.borrow_mut()));
     if !tree.is_empty() {
@@ -10501,20 +10547,29 @@ pub(super) fn batch(
         decline("hybrid batch", "a sealed far field under a prompt chunk (CMF_O1_CHUNKS=0)");
         return BatchGraphOutcome::Declined;
     }
+    // rows of several conversations (`shared_rows_arm`)
+    let parts = super::shared_rows_take();
     if b == 0
         || positions.len() != b
         || h.len() != b * hidden
-        || positions.windows(2).any(|w| w[1] != w[0] + 1)
-        || positions[b - 1] >= cap
+        || (parts.is_empty() && positions.windows(2).any(|w| w[1] != w[0] + 1))
+        || positions.iter().any(|&p| p >= cap)
     {
         decline("hybrid batch", "rows not contiguous or past the context cap");
         return BatchGraphOutcome::Declined;
+    }
+    if !parts.is_empty() {
+        let rows = parts.iter().flat_map(|&(_, p, n)| p..p + n);
+        if spec.is_none() || b > NMAX || any_sealed || layer_base != 0 || !rows.eq(positions.iter().copied()) {
+            decline("hybrid batch", "rows of several conversations that are no short window");
+            return BatchGraphOutcome::Declined;
+        }
     }
     if spec.as_ref().is_some_and(|s| s.pick.is_some()) || (spec.is_some() && b > NMAX) {
         decline("hybrid batch", "a verify window longer than the small path, or a device pick");
         return BatchGraphOutcome::Declined;
     }
-    let pos0 = positions[0];
+    let pos0 = if parts.is_empty() { positions[0] } else { parts.iter().map(|p| p.1).max().unwrap_or(0) };
     // the rows as a tree of drafts (`verify_tree_arm`): row r sits in mirror row `positions[r]`, at position pos0 + depth
     let tree = super::verify_tree_take();
     if !tree.is_empty() && (spec.is_none() || any_sealed || tree.len() != b) {
@@ -10548,6 +10603,10 @@ pub(super) fn batch(
             return BatchGraphOutcome::Declined;
         }
     };
+    if !parts.is_empty() && !hy4_rows::shares(&plan) {
+        decline("hybrid batch", "rows of several conversations over a stack that takes one at a time");
+        return BatchGraphOutcome::Declined;
+    }
     // a routed FFN runs on the small path only (its rows' experts as slots):
     // a longer prompt goes through it NMAX rows at a time
     // what the prompt path has no kernels for (a routed FFN, sandwich norms, a
@@ -10610,9 +10669,13 @@ pub(super) fn batch(
         }
     }
     let hint = st.kv_hint;
-    if let Err((hard, e)) = admit(c, &mut st, &plan, layers, kv_id, layer_base, pos0, b, hint, &sealed) {
-        decline("hybrid batch", &e);
-        return if hard { BatchGraphOutcome::Failed } else { BatchGraphOutcome::Declined };
+    let one = [(kv_id, pos0, b)];
+    for &(id, pos, n) in if parts.is_empty() { &one[..] } else { &parts[..] } {
+        if let Err((hard, e)) = admit(c, &mut st, &plan, layers, id, layer_base, pos, n, hint, &sealed) {
+            decline("hybrid batch", &e);
+            // of several nothing has moved: each goes on its own, and the one that cannot fails there
+            return if hard && parts.is_empty() { BatchGraphOutcome::Failed } else { BatchGraphOutcome::Declined };
+        }
     }
     let mut spec = spec;
     // `CMF_HYB_KT_ROWS=<rows>:<which>`: the kernel times of the which-th window of that many rows
@@ -10800,6 +10863,7 @@ pub(super) fn batch(
                     cu::memcpy_htod_async(plan.tab.ptr, &tab, c.stream).map_err(derr)?;
                 }
                 TREE.with(|t| *t.borrow_mut() = tree.clone());
+                PARTS.with(|t| *t.borrow_mut() = parts.clone());
                 let taps = tap_slots(c, &mut st, layers.len(), layer_base, hidden)?;
                 let tl = taps.as_ref().map_or(&[][..], |t| &t.0[..]);
                 dash_upload(&plan, layers, pos0, 0, b)?;
@@ -11169,7 +11233,7 @@ unsafe fn dsa_rows(c: &Ctx, plan: &HPlan, pl: &HLayer, ds: &DsaL, ml: &MlaL, st:
                 0,
                 kargs!(bh + (at * hidden * 4) as u64, pl.in_norm.ptr, plan.xn.ptr, hid_i, eps, gemma_i, planes.p0, planes.p1, planes.p2, ps_i),
             )?;
-            ds.ms_x.run(c, fx, &planes, hidden, n)?;
+            ds.ms_x.as_ref().ok_or("an indexer without its input rows")?.run(c, fx, &planes, hidden, n)?;
             c.launch(
                 fx.dsa_put,
                 (n as u32, 1),
@@ -11248,7 +11312,7 @@ unsafe fn big(
                 Mix::Attn(a) => {
                     v.extend([(a.q.rows, a.q.cols), (a.k.rows, a.k.cols), (a.v.rows, a.v.cols), (a.o.rows, a.o.cols)]);
                     if let Some(m) = &a.mla {
-                        let hy = m.dsa.as_ref().and_then(|d| d.hy.as_ref()).map_or(&[][..], |h| &h.mats[..]);
+                        let hy = m.dsa.as_ref().and_then(|d| d.hy.as_ref()).map_or(&[][..], |h| std::slice::from_ref(&h.q));
                         v.extend(m.qa.iter().map(|q| &q.m).chain(&m.gate).chain(hy).map(|m| (m.rows, m.cols)));
                     }
                 }
@@ -11766,14 +11830,13 @@ unsafe fn big(
                             let xs = 2 * ds.id + ds.ih;
                             let xk = st.scr(c, "hb_xk", b * xs * 4)?;
                             let tabl = btab + (plan.tab_off(a.local, b) * 4) as u64;
-                            mul(&hx.mats[1], bxf, xk, xs, 1.0, 0.0)?;
+                            unsafe { hx.over_input(c, true, hidden, ds.id, ds.ih, bxf, xk, xs, b)? };
                             unsafe { hy4_rows::caches(c, st, fx, ml, ds, hx, key, kva, st_w, xk, xs, tabl, eps, pos0, b)? };
                             if pos0 + b > ds.topk {
                                 let rfx = plan.hy4.clone().ok_or("Hy4-flash's kernels for many rows")?;
                                 let geo = hy4_rows::Geo { nh, lora: ml.lora, rope: ml.rope, vd: ml.vd, ih: ds.ih, topk: ds.topk };
                                 let iq = st.scr(c, "hb_iq", b * ds.ih * ds.id * 4)?;
-                                mul(&hx.mats[2], bxf, xk + (2 * ds.id * 4) as u64, xs, 1.0, 0.0)?;
-                                mul(&hx.mats[0], qlat, iq, ds.ih * ds.id, 1.0, 0.0)?;
+                                mul(&hx.q, qlat, iq, ds.ih * ds.id, 1.0, 0.0)?;
                                 let room = hy4_rows::Room::prompt(c, st, &geo, b, pos0 + b, ds.kp)?;
                                 let sel = st.scr(c, "hb_sel", b * (ds.topk + ds.kp) * 4)?;
                                 let nsel = st.scr(c, "hb_nsel", b * 4)?;

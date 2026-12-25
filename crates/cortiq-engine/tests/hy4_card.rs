@@ -189,14 +189,14 @@ impl Two {
 }
 
 struct Side {
-    g: Globals,
-    layers: Vec<Layer>,
-    cfg: Cfg,
+    g: Arc<Globals>,
+    layers: Arc<Vec<Layer>>,
+    cfg: Arc<Cfg>,
 }
 
 impl Side {
     fn state(&self) -> State {
-        // the loader's own state is a fresh one
+        // the parts are the model's, the state is a new one
         hy4::load(&self.g.model, &self.g.model.header.arch).unwrap().3
     }
 }
@@ -283,7 +283,9 @@ impl Talk<'_> {
 }
 
 /// The rows' errors over the reference's spread. `choice`: past the index's dense range, where a random model has near ties
-/// at every choice and one that falls the other way is seen in all that follows.
+/// at every choice and one that falls the other way is seen in all that follows: the host itself, its embeddings moved by
+/// 4e-4 each (the cards' rounding, by what it does before), has 7e-3 there and 0.3 at worst. A card that kept two of the
+/// index's matrices in eight bits had 8e-2, and other best tokens in 6 rows of 40.
 fn check(bad: &mut usize, label: &str, got: &[f32], want: &[f32], choice: bool) {
     assert_eq!(got.len(), want.len(), "[{label}]");
     let best = |r: &[f32]| r.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
@@ -296,7 +298,7 @@ fn check(bad: &mut usize, label: &str, got: &[f32], want: &[f32], choice: bool) 
     }
     let n = errs.len();
     errs.sort_by(f32::total_cmp);
-    let (mid, worst, few) = if choice { (0.1, 0.6, n / 4) } else { (1e-2, 0.3, n / 16) };
+    let (mid, worst, few) = if choice { (if n > 8 { 2e-2 } else { 0.1 }, 0.6, n / 10) } else { (1e-2, 0.3, n / 16) };
     let fails = errs[n / 2] >= mid || errs[n - 1] >= worst || same + 1 + few < n;
     println!("hy4 [{label}]: median {:.2e}, worst {:.2e}, best tokens {same}/{n}{}", errs[n / 2], errs[n - 1], if fails { "  !!" } else { "" });
     *bad += usize::from(fails);
@@ -364,6 +366,39 @@ fn the_card_answers_as_the_host() {
         }
         check(&mut bad, &tag("the first of two"), &ga, rows(0, 100, 200), false);
         check(&mut bad, &tag("the second of two"), &gb, rows(1, 40, 140), false);
+        // four at once, a few rows a step: a CUDA card takes them in common passes, each at its own place in its own text,
+        // one past the dense range before the others
+        if std::env::var("CMF_GPU").as_deref() != Ok("cuda") {
+            continue;
+        }
+        let talks: Vec<_> = [(0usize, 200usize), (1, 40), (0, 130), (1, 254)].into_iter().map(|(t, at)| (t, at, fresh())).collect();
+        let said: Vec<(usize, usize, Vec<f32>)> = std::thread::scope(|sc| {
+            let runs: Vec<_> = talks
+                .into_iter()
+                .enumerate()
+                .map(|(i, (t, at, mut talk))| {
+                    let text = if t == 0 { &ids } else { &other };
+                    sc.spawn(move || {
+                        talk.read(text, at);
+                        let (mut p, mut all, mut lg) = (at, Vec::new(), Vec::new());
+                        while p < at + 90 {
+                            // a step ends where the dense range does, as the drafts' do
+                            let n = (1 + (p + i) % 4).min(if p < DENSE { DENSE - p } else { 4 });
+                            let s = talk.s;
+                            hy4::step_rows(&s.g, &s.layers, &s.cfg, &mut talk.st, &text[p..p + n], &mut lg, None).expect("a step on the card");
+                            all.extend_from_slice(&lg);
+                            p += n;
+                        }
+                        (t, at, all)
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        for (t, at, all) in said {
+            let n = all.len() / VOCAB;
+            check(&mut bad, &tag(&format!("one of four, from {at}")), &all, rows(t, at, at + n), at + n > DENSE);
+        }
     }
     assert_eq!(bad, 0, "checks failed");
 }

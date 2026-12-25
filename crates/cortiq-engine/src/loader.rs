@@ -2402,8 +2402,7 @@ impl Pipeline {
             pipeline.glm5_next = Some(Box::new((globals, layers, cfg, state)));
         }
         if arch.arch_name == crate::hy4::ARCH_NAME {
-            let (globals, layers, cfg, state) = crate::hy4::load(model, &arch)?;
-            pipeline.hy4 = Some(Box::new((globals, layers, cfg, state)));
+            pipeline.hy4 = Some(Box::new(crate::hy4::load(model, &arch)?));
         }
         if arch.arch_name == crate::maxwell::ARCH_NAME {
             let (globals, layers, cfg, state) = crate::maxwell::load(model, &arch)?;
