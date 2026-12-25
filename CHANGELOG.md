@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.70] — 2026-12-25
+
 ### Added
 - `CMF_GLM_KEEP=card`: GLM-5.4's routers on CUDA prefer the experts that have a place on the card, so that the processor has little
   left to compute. `glm54-code-q2tp.cmf` on a 96 GB card answers new coding questions at 38 tok/s for 28, four at once at 62 for 37.
