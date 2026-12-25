@@ -20,7 +20,10 @@ CMF_GPU=cuda cortiq run hy4.1-flash-q4tp.cmf --prompt "What does the chart say?"
 
 Vulkan, DX12 or Metal: `cargo install cortiq-cli` and the same commands without `CMF_GPU=cuda`.
 
-@FILES@
+| file | size | experts |
+|---|---:|---|
+| [`hy4.1-flash-q4tp.cmf`](https://huggingface.co/infosave/Hy4.1-flash-cmf/resolve/main/hy4.1-flash-q4tp.cmf) | 151.4 GB | 4 bits |
+| [`hy4.1-flash-q2tp.cmf`](https://huggingface.co/infosave/Hy4.1-flash-cmf/resolve/main/hy4.1-flash-q2tp.cmf) | 123.3 GB | 2 bits, their output matrix 4 |
 
 **Memory.** The file is mapped, not loaded. The card holds the attention and as many experts as fit; the others stay in host memory
 and cross the bus when they are picked. The Engram tables (63 GB) are read from the page cache: a token needs 128 small reads of
@@ -88,7 +91,53 @@ print(r.output_text)
 
 ## Numbers
 
-@NUMBERS@
+Measured on an RTX PRO 6000 Blackwell (96 GB) with 176 GB of system memory; smaller cards by a limit on its memory.
+
+CUDA:
+
+| card, GB | `q4tp`, tok/s | `q4tp`, without drafts | `q4tp`, first word | `q4tp`, card memory used, GB | `q2tp`, tok/s | `q2tp`, without drafts | `q2tp`, first word | `q2tp`, card memory used, GB |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 96 | **119** | 56.4 | 0.71 s | 86.4 | **139** | 67.2 | 0.71 s | 63.2 |
+| 48 | **54.6** | 38.4 | 1.8 s | 43.2 | **75.0** | 51.1 | 1.2 s | 47.2 |
+| 24 | **24.2** | 23.9 | 4.7 s | 23.2 | **39.8** | 34.5 | 3.7 s | 23.7 |
+| 16 | **17.5** | 17.5 | 4.9 s | 15.2 | **27.1** | 27.2 | 4.0 s | 15.6 |
+| 12 | – | – | – | – | **21.2** | 21.6 | 4.1 s | 11.6 |
+
+1,084 tokens in, up to 256 out, one conversation, greedy, the Engram tables in memory; the first word includes reading the prompt. Long prompts on 96 GB: 25,196 tokens in 17.0 s with `q4tp`. By kind of text:
+
+| `q4tp`, 96 GB | sampled at 0.9, tok/s | without drafts |
+|---|---:|---:|
+| a story | **60.2** | 58.3 |
+| Russian prose | **62.2** | 58.2 |
+| Chinese prose | **50.8** | 58.5 |
+| a calculation | **129** | 58.6 |
+| new code | **98.4** | 58.5 |
+| code to print again with a change | **191** | 56.7 |
+| a summary of a long text | **103** | 55.0 |
+
+Vulkan:
+
+| card, GB | `q4tp`, tok/s | `q4tp`, first word | `q4tp`, card memory used, GB | `q2tp`, tok/s | `q2tp`, first word | `q2tp`, card memory used, GB |
+|---:|---:|---:|---:|---:|---:|---:|
+| 96 | **35.8** | 1.9 s | 86.3 | **39.0** | 1.4 s | 60.5 |
+| 48 | **29.3** | 7.1 s | 46.1 | **36.5** | 5.0 s | 46.1 |
+| 24 | **19.3** | 7.1 s | 23.3 | **27.7** | 5.0 s | 23.4 |
+| 16 | **11.2** | 7.1 s | 15.6 | **21.9** | 5.0 s | 15.8 |
+
+The same prompt and answer length, greedy, no drafts. The memory column is the whole card's use.
+
+On 96 GB through CUDA one, two, three and four conversations get 119, 134, 146, 124 tok/s together with `q4tp` and 143, 114, 132, 110 with `q2tp`, sampled at 0.9. On Vulkan `q2tp` gives 45, 46, 45, 43. A long prompt goes on in shorter pieces while another conversation waits for room on the card.
+
+| | the original weights | `q4tp` | `q2tp` |
+|---|---:|---:|---:|
+| HumanEval, solved of 164 | – | **150** | **153** |
+| WikiText-2 | 25.14 | 24.43 | 14.79 |
+| chat, code answers | 7.85 | 7.52 | 5.60 |
+| chat, prose answers | 28.73 | 29.36 | 23.01 |
+| Rust source | 3.50 | 3.53 | 3.97 |
+| Chinese | 13.52 | 13.45 | 15.30 |
+
+HumanEval: no reasoning, greedy, up to 1,024 tokens an answer, through CUDA. The other rows are perplexities over 2,048 tokens: the closer to the original weights, the better, not the lower.
 
 ## Conversion
 
