@@ -80,6 +80,7 @@ print(r.output_text)
 | `CMF_HY4_DRAFTS=N` | the most guessed tokens a check takes along |
 | `CMF_HY4_DFLY=0\|1` | the file's drafter off or on; by itself it is on from 20 GB of the card on, CUDA only |
 | `CMF_HY4_SHARED=0` | CUDA: conversations take turns instead of common passes |
+| `CMF_HY4_WGPU_STAGE=0` | Vulkan, DX12: a prompt reads the experts of system memory in place instead of a layer's copied to the card whole |
 | `CMF_HY4_ENGRAM_WARM=0` | the Engram tables are not read into memory ahead |
 | `CMF_HY4_PROMPT_CHUNK=N` | rows of a prompt a pass takes: 2,048 on CUDA from 32 GB on, else 512 |
 

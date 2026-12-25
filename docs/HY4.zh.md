@@ -76,6 +76,7 @@ print(r.output_text)
 | `CMF_HY4_DRAFTS=N` | 一次校验最多带上的猜测词元数 |
 | `CMF_HY4_DFLY=0\|1` | 关闭或开启文件自带的草稿网络；显存 20 GB 以上自动开启，仅限 CUDA |
 | `CMF_HY4_SHARED=0` | CUDA：各对话轮流计算，不合并为共同的批次 |
+| `CMF_HY4_WGPU_STAGE=0` | Vulkan、DX12：读入提示时直接读取系统内存中的专家，而不是把整层专家复制到显卡 |
 | `CMF_HY4_ENGRAM_WARM=0` | 不预先把 Engram 表读入内存 |
 | `CMF_HY4_PROMPT_CHUNK=N` | 每次处理的提示行数：CUDA 32 GB 以上为 2048，否则 512 |
 
