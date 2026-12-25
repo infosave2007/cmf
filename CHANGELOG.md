@@ -27,6 +27,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1.2e-5 on the 3B, the decoded picture 4.0e-6 and 7.4e-6; the final LAB picture 5e-3 (histogram matching
   assigns the reference's sorted values among tied LAB pixels in another order than torch's unstable sort).
   82–97 s a 704×480 frame with the 7B on a 20-thread CPU (the host path; the node on an RTX 5090 takes 22 s).
+- SeedVR2 runs on the card as well: the NaDiT (f16 weights, own kernels for the norms, Q/K head norms, the
+  window attention and gather/scatter) and the 3-D VAE (NHWC f32 activations, 3×3 convolutions as nine
+  shifted patch GEMMs, group norms, mid attention) are device programs in both backends — Vulkan/wgpu and CUDA
+  — beside the host path, which stays the reference and the `--check` gate. `CMF_SEEDVR2_WGPU=0` and
+  `CMF_SEEDVR2_CUDA=0` turn a backend off; a failed or non-finite GPU pass falls back to the host path.
+  Weights load once and stay on the card (`SvState`; on Vulkan the 15 GB of the 7B are staged in batches so
+  the first submit does not run out of device memory). Against the host path a 704×480 frame with the supplied
+  noise: velocity 7.6e-4 / 1.5e-3 (CUDA / Vulkan) and the final picture 5.1e-3 / 5.5e-3 (PSNR 56.9 dB and 55.6 dB
+  on the 3B, 56.4 and 55.6 on the 7B). One frame on an RTX 5090 against the 20-thread host path: 3B 4.1 s
+  (CUDA, load 1.1 s + encode 0.26 + DiT 3.5 + decode 0.24) and 7.8 s (Vulkan, load 1.5 + DiT 7.2) against 52 s
+  on the host; 7B 20.8 s (CUDA, DiT 20.1) and 13.7 s (Vulkan, DiT 13.1) against 82 s; a second frame on the same
+  resident weights 0.5–0.65 s. Peak device memory 8.4–8.8 GB (3B) and 17.5–18.5 GB (7B).
 
 ## [0.9.70] — 2026-12-25
 

@@ -1178,6 +1178,10 @@ pub mod nvgt;
 /// under a memory ceiling; declared after `kargs!`, which it uses.
 mod dsv41_vit;
 pub use dsv41_vit::{dsv41_vit_cached, dsv41_vit_encode};
+/// SeedVR2's transformer stack and VAE halves (the DiT and the autoencoder as
+/// resident device programs); declared after `kargs!`, which it uses.
+mod seedvr2;
+pub use seedvr2::{seedvr2_available, seedvr2_dit, seedvr2_release, seedvr2_vae};
 mod h3;
 pub use h3::{
     h3_attention, h3_chain, h3_conv1d, h3_conv_chain, h3_gemm_nt, h3_matmat, h3_music3_ffn, h3_plane_fits, h3_plane_ready, h3_planes_grow, h3_prof_report, h3_release, h3_resident_bytes, vision_release,
