@@ -724,6 +724,8 @@ pub(crate) fn whose(loan: &Loan) -> usize {
 pub(crate) enum Keep {
     /// `fit`: those the cards and the memory hold.
     Fit,
+    /// `card`: as many as have a place on the cards, the warmest, so that the processor and the bus have little to do.
+    Card,
     /// `N`: these and the next warmest, N in all.
     Most(usize),
 }
@@ -738,7 +740,8 @@ impl Keep {
         match std::env::var("CMF_GLM_KEEP").as_deref().map(str::trim) {
             Err(_) | Ok("" | "all") => Ok(None),
             Ok("fit") => Ok(Some(Self::Fit)),
-            Ok(n) => n.parse().map(|n| Some(Self::Most(n))).map_err(|_| format!("CMF_GLM_KEEP={n}: fit, all or a number of experts")),
+            Ok("card") => Ok(Some(Self::Card)),
+            Ok(n) => n.parse().map(|n| Some(Self::Most(n))).map_err(|_| format!("CMF_GLM_KEEP={n}: card, fit, all or a number of experts")),
         }
     }
 }

@@ -1310,6 +1310,10 @@ const PROMPT_USE: [f32; 2] = [0.3, 0.1];
 /// perplexity was 10.02 without any of the others, 8.23 at 30, 7.95 at 15, 7.86 at 5 and 7.56 with all; read were 0, 5, 13, 37
 /// experts a row.
 fn keep_to(devs: &mut [Dev], g: &Globals, layers: &[Layer], cfg: &Cfg, keep: Keep) -> Res<()> {
+    let keep = match keep {
+        Keep::Card => Keep::Most(devs.iter().map(|d| d.places.slots().min(d.places.count())).sum()),
+        k => k,
+    };
     let heat: Vec<f32> = devs.iter().flat_map(|d| (0..d.places.ids.len()).map(|e| d.places.heat_of(e))).collect();
     let mut home: Vec<bool> = devs.iter().flat_map(|d| d.places.permanent_placed()).collect();
     if let Some(kept) = crate::expert_shelf::of(g.model.uid()) {

@@ -1210,13 +1210,13 @@ fails on ends with an error: the processor does not start such a conversation ag
 
 `glm54-code-q2tp.cmf` (192 of 256 experts a layer, 207 GB), RTX PRO 6000 Blackwell 96 GB, 176 GB RAM, 48 threads, window 32,768 (Vulkan: 16,640), the model's own sampling:
 
-| backend | new coding questions, tok/s | first word, s | prompts of 1,324 / 5,204 / 17,876 tokens, tok/s | 2 / 4 requests at once, tok/s together | experts on the card, of 14592 |
+| backend | new coding questions, tok/s | first word, s | prompts of 1,324 / 5,177 / 17,926 tokens, tok/s | 2 / 4 requests at once, tok/s together | experts on the card, of 14592 |
 |---|---:|---:|---:|---:|---:|
-| CUDA | 20.4 | 0.67 | 403 / 690 / 550 | 17.7 / 21.8 | 6068 |
-| Vulkan | 16.3 | 0.92 | 47 / 47 / — | 12.3 / 16.6 | 6302 |
+| CUDA | 27.1 | 0.51 | 406 / 760 / 562 | 31.6 / 37.0 | 6524 |
+| Vulkan | 17.6 | 0.84 | 55 / 56 / — | 21.4 / 24.5 | 6302 |
 
 The first picture after a start waits another 40–50 s (measured on this stand), while the vision part is loaded; after that the first word
-of an answer about a 448×448 picture comes in 2.7 s on CUDA and 5.8 s on Vulkan.
+of an answer about a 448×448 picture comes in 2.2 s on CUDA and 5.0 s on Vulkan.
 
 ### GLM-5.4 over several cards, and a file larger than cards and memory
 
@@ -1312,7 +1312,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_GLM_CTX=N` | GLM-5.4's window, on the card (CUDA and Vulkan) and in the server: else `CMF_MAX_SEQ`, 32 768 by default. A longer one takes room from the experts |
 | `CMF_GLM_PROFILE=<path>` | how often GLM-5.4's router picks each expert: lines of layer, expert and count, the layers with experts numbered from 0, the draft layer last. By default `<model>.profile` beside the file; the most used experts go to the card first |
 | `CMF_GLM_SLOTS=N` | places for GLM-5.4's experts on the card: at most N, by default as many as fit |
-| `CMF_GLM_MOVES=N` | GLM-5.4's experts on their way to the card at once: after a step those it missed take the places of colder ones. 32 by default on CUDA, 0 keeps the first placement |
+| `CMF_GLM_MOVES=N` | GLM-5.4's experts on their way to the card at once: after a step those it missed take the places of colder ones. 12 by default on CUDA, 0 keeps the first placement |
 | `CMF_GLM_TALKS=N` | how many conversations GLM-5.4 answers at once (8 at most), each with its own caches on the card; the next token of every one of them comes out of one common pass. 1 by default, `cortiq serve` sets it to its slots |
 | `CMF_GLM_POOL=N` | positions of all those conversations together: one window by default, so a prompt that does not fit beside those being answered waits for them. On Vulkan the caches are one buffer of 4 GB, 16,640 positions with the draft layer, which is also the longest window there. A larger pool takes room from the experts |
 | `CMF_GLM_ROWS=N` | rows of a GLM-5.4 prompt that go through a layer at once: 8192 on CUDA (the most there), 256 on Vulkan (the most there). The experts without a place are brought in anew for every pass, so fewer rows read a prompt slower; 2048 give the experts some 100 places more |
