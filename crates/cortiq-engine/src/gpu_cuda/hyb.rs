@@ -246,6 +246,7 @@ pub(super) struct HFuncs {
     moe_gather_h1_jobs: cs::CUfunction,
     f32_to_h1_jobs: cs::CUfunction,
     moe_filter_jobs: cs::CUfunction,
+    moe_filter_jobs_n: cs::CUfunction,
     q24_wmma_g: cs::CUfunction,
 
     split: cs::CUfunction,
@@ -472,6 +473,7 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
         moe_gather_h1_jobs: func(module, "hy_moe_gather_h1_jobs")?,
         f32_to_h1_jobs: func(module, "hy_f32_to_h1_jobs")?,
         moe_filter_jobs: func(module, "hy_moe_filter_jobs")?,
+        moe_filter_jobs_n: func(module, "hy_moe_filter_jobs_n")?,
         q24_wmma_g: func(module, "hy_q24_wmma_g_4_8")?,
 
         moe_topk: func(module, "hy_moe_topk")?,
@@ -2674,6 +2676,34 @@ impl Drop for PeerExec {
             g.free_all();
         }
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HyFilterCard {
+    dst_gu: u64,
+    dst_dn: u64,
+    arena_lo: u64,
+    arena_hi: u64,
+    qq0_new: u64,
+    qq1_new: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HyFilterPack {
+    c: [HyFilterCard; 8],
+}
+
+fn moe_ks() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("CMF_HYB_MOE_KS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&k| k == 8 || k == 16)
+            .unwrap_or(if super::cc_major() == 7 { 8 } else { 16 })
+    })
 }
 
 fn peer_exec_on() -> bool {
@@ -9887,8 +9917,9 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
             let gu_under = std::mem::take(&mut normed) || norm_into(&pl.ms_gu, pl.moe.is_none(), pl.post_norm.ptr, xn32)?;
             prism_planes(c, plan, pp0, pp1, plan.pstride, hidden, n)?;
             hst(c, 0, &mut t0)?;
+            let mut peer_pending = false;
             if let (Some(m), Some(mb)) = (&pl.moe, &plan.moe) {
-                moe_routed(c, fx, plan, m, mb, n)?;
+                peer_pending = moe_routed_launch(c, fx, plan, m, mb, n)?;
                 if hy4_cap_armed() {
                     let k = plan.layers[..li].iter().filter(|l| l.moe.is_some()).count();
                     hy4_cap_put(c, k, m, mb, n)?;
@@ -9896,7 +9927,7 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
             }
             // gate/up with silu(gate) * up made in its epilogue, into the
             // middle's planes; down reads them (a routed FFN: its shared expert,
-            // when it has one)
+            // when it has one — overlaps Peers 1..3 routed MoE on Card 0!)
             let dense_pair = pl.moe.as_ref().is_none_or(|m| m.shared);
             if dense_pair {
                 match pl.turn.zip(plan.turns.as_deref()) {
@@ -9929,6 +9960,9 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                 } else {
                     pl.ms_dn.run(c, fx, &mid, pl.inter, n)?;
                 }
+            }
+            if peer_pending {
+                moe_routed_wait(c, plan)?;
             }
             // under mHC a routed FFN's mixture is the product the merge takes:
             // into a zeroed `yo` first, the stream's own rows untouched
@@ -10122,10 +10156,18 @@ unsafe fn sandwich_add(c: &Ctx, fx: &HFuncs, plan: &HPlan, w: Option<&Buf>, n: u
     unsafe { c.launch(fx.norm_add, (n as u32, 1), 256, 0, kargs!(plan.h.ptr, plan.yo.ptr, w.ptr, hi, plan.eps, gi)) }
 }
 
+unsafe fn moe_routed_wait(c: &Ctx, plan: &HPlan) -> Res<()> {
+    for pe in plan.peer_exec.iter() {
+        c.wait_event(pe.ev_done)?;
+    }
+    Ok(())
+}
+
 /// A routed FFN's experts for the call's `n` rows: the router's logits (and
 /// the shared gate), the picks and their union as slots, every slot's gate/up
-/// and down on the tensor cores. The mixture is added by `hy_moe_combine`.
-unsafe fn moe_routed(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &MoeBufs, n: usize) -> Res<()> {
+/// and down on the tensor cores. Returns `true` when peer card waits remain
+/// pending (caller must call `moe_routed_wait` before reading `mb.dns`).
+unsafe fn moe_routed_launch(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &MoeBufs, n: usize) -> Res<bool> {
     let hidden = plan.hidden;
     let s_n = (n * m.k).min(m.e).min(mb.smax);
     // latent experts (Hy4-flash) read the latent rows' planes and write rows of their width
@@ -10195,9 +10237,12 @@ unsafe fn moe_routed(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &MoeBufs,
         // (an L4 under Maxwell's 4-bit experts: 8 warps a tile for either launch, or two
         // tiles a block for a decode row, moved nothing: 53.9–54.6 tok/s against 54.1)
         // every slot's gate/up and down: across Card 0 + P2P peers in parallel when `peer_exec` is active.
+        let ks = moe_ks();
+        let ks_idx = usize::from(ks == 16);
+        let threads = (32 * ks) as u32;
         let pick = |fx_: &HFuncs, kd: Option<usize>| match kd {
-            Some(d) => fx_.mmpk[nt_of(n)][t][1][d],
-            None => fx_.mmp[nt_of(n)][t][1],
+            Some(d) => fx_.mmpk[nt_of(n)][t][ks_idx][d],
+            None => fx_.mmp[nt_of(n)][t][ks_idx],
         };
         let (xp0, xp1) = match compact {
             Some((srow, _, _, cp)) => {
@@ -10213,37 +10258,44 @@ unsafe fn moe_routed(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &MoeBufs,
                 let (c0_lo, c0_hi) = plan.c0_arena;
                 let (z64, zi) = (0u64, 0i32);
                 let ev_go = plan.peer_exec[0].ev_go;
-                c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(mb.gu_a.ptr, mb.dn_a.ptr, c0_gu.ptr, c0_dn.ptr, si, c0_lo, c0_hi, q0, q1, z64, z64, zi))?;
-                for pe in plan.peer_exec.iter() {
-                    c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(mb.gu_a.ptr, mb.dn_a.ptr, pe.gu_a, pe.dn_a, si, pe.arena_lo, pe.arena_hi, q0, q1, pe.qq0, pe.qq1, zi))?;
+                let n_cards = 1 + plan.peer_exec.len();
+                if n_cards <= 8 {
+                    let mut pack = HyFilterPack::default();
+                    pack.c[0] = HyFilterCard { dst_gu: c0_gu.ptr, dst_dn: c0_dn.ptr, arena_lo: c0_lo, arena_hi: c0_hi, qq0_new: 0, qq1_new: 0 };
+                    for (pi, pe) in plan.peer_exec.iter().enumerate() {
+                        pack.c[pi + 1] = HyFilterCard { dst_gu: pe.gu_a, dst_dn: pe.dn_a, arena_lo: pe.arena_lo, arena_hi: pe.arena_hi, qq0_new: pe.qq0, qq1_new: pe.qq1 };
+                    }
+                    c.launch(fx.moe_filter_jobs_n, (n_cards as u32, 1), 256, 0, kargs!(mb.gu_a.ptr, mb.dn_a.ptr, pack, si, q0, q1, zi))?;
+                } else {
+                    c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(mb.gu_a.ptr, mb.dn_a.ptr, c0_gu.ptr, c0_dn.ptr, si, c0_lo, c0_hi, q0, q1, z64, z64, zi))?;
+                    for pe in plan.peer_exec.iter() {
+                        c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(mb.gu_a.ptr, mb.dn_a.ptr, pe.gu_a, pe.dn_a, si, pe.arena_lo, pe.arena_hi, q0, q1, pe.qq0, pe.qq1, zi))?;
+                    }
                 }
                 c.record_event(ev_go)?;
                 for pe in plan.peer_exec.iter() {
                     pe.pc.current()?;
                     pe.pc.wait_event(ev_go)?;
-                    pe.pc.launch(pick(&pe.fx, m.kd.0), (s_n as u32 * bpg, 1), 32 * 16, 0, kargs!(pe.gu_a, si, xp0, xp1, xp1, xs_i, ni, hi))?;
-                    pe.pc.launch(pick(&pe.fx, m.kd.1), (s_n as u32 * bpd, 1), 32 * 16, 0, kargs!(pe.dn_a, si, pe.qq0, pe.qq1, pe.qq1, ps_i, ni, inter_i))?;
+                    pe.pc.launch(pick(&pe.fx, m.kd.0), (s_n as u32 * bpg, 1), threads, 0, kargs!(pe.gu_a, si, xp0, xp1, xp1, xs_i, ni, hi))?;
+                    pe.pc.launch(pick(&pe.fx, m.kd.1), (s_n as u32 * bpd, 1), threads, 0, kargs!(pe.dn_a, si, pe.qq0, pe.qq1, pe.qq1, ps_i, ni, inter_i))?;
                     pe.pc.record_event(pe.ev_done)?;
                 }
                 c.current()?;
-                c.launch(pick(fx, m.kd.0), (s_n as u32 * bpg, 1), 32 * 16, 0, kargs!(c0_gu.ptr, si, xp0, xp1, xp1, xs_i, ni, hi))?;
+                c.launch(pick(fx, m.kd.0), (s_n as u32 * bpg, 1), threads, 0, kargs!(c0_gu.ptr, si, xp0, xp1, xp1, xs_i, ni, hi))?;
                 moe_t(c, 2, &mut tm)?;
-                c.launch(pick(fx, m.kd.1), (s_n as u32 * bpd, 1), 32 * 16, 0, kargs!(c0_dn.ptr, si, q0, q1, q1, ps_i, ni, inter_i))?;
-                for pe in plan.peer_exec.iter() {
-                    c.wait_event(pe.ev_done)?;
-                }
+                c.launch(pick(fx, m.kd.1), (s_n as u32 * bpd, 1), threads, 0, kargs!(c0_dn.ptr, si, q0, q1, q1, ps_i, ni, inter_i))?;
                 moe_t(c, 3, &mut tm)?;
-                return Ok(());
+                return Ok(true);
             }
         }
         // every slot's gate/up from the normed rows (or their latent)
-        c.launch(pick(fx, m.kd.0), (s_n as u32 * bpg, 1), 32 * 16, 0, kargs!(mb.gu_a.ptr, si, xp0, xp1, xp1, xs_i, ni, hi))?;
+        c.launch(pick(fx, m.kd.0), (s_n as u32 * bpg, 1), threads, 0, kargs!(mb.gu_a.ptr, si, xp0, xp1, xp1, xs_i, ni, hi))?;
         moe_t(c, 2, &mut tm)?;
         // every slot's down from its own planes (the job's `xoff`)
-        c.launch(pick(fx, m.kd.1), (s_n as u32 * bpd, 1), 32 * 16, 0, kargs!(mb.dn_a.ptr, si, q0, q1, q1, ps_i, ni, inter_i))?;
+        c.launch(pick(fx, m.kd.1), (s_n as u32 * bpd, 1), threads, 0, kargs!(mb.dn_a.ptr, si, q0, q1, q1, ps_i, ni, inter_i))?;
         moe_t(c, 3, &mut tm)?;
     }
-    Ok(())
+    Ok(false)
 }
 
 /// A layer the prompt path has no kernels for (a routed FFN's sandwich, mHC
@@ -11802,8 +11854,7 @@ unsafe fn moe_grouped(c: &Ctx, st: &mut State, plan: &HPlan, fx: &HFuncs, m: &Mo
             let f32_gu = use_wmma as i32;
             let (c0_q0, c0_q1) = if use_wmma { (qq_f32, 0u64) } else { (0u64, 0u64) };
             let ev_go = plan.peer_exec[0].ev_go;
-            c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(gu_a, dn_a, c0_gu_a, c0_dn_a, jmax_i, c0_lo, c0_hi, qq0, qq1, c0_q0, c0_q1, f32_gu))?;
-            // Ensure each peer's grouped scratch is big enough and filter its jobs.
+            // Ensure each peer's grouped scratch is big enough.
             let mut p_ptrs = Vec::with_capacity(plan.peer_exec.len());
             for pe in plan.peer_exec.iter() {
                 let mut pg = pe.grouped.lock().unwrap();
@@ -11813,7 +11864,21 @@ unsafe fn moe_grouped(c: &Ctx, st: &mut State, plan: &HPlan, fx: &HFuncs, m: &Mo
                 }
                 p_ptrs.push((pg.gu_a, pg.dn_a, pg.xe, pg.src, pg.xg0, pg.xg_sc, pg.qq0, pg.qq1, pg.qq_h1, pg.qq_sc));
                 drop(pg);
-                c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(gu_a, dn_a, p_ptrs.last().unwrap().0, p_ptrs.last().unwrap().1, jmax_i, pe.arena_lo, pe.arena_hi, qq0, qq1, p_ptrs.last().unwrap().6, p_ptrs.last().unwrap().7, f32_gu))?;
+            }
+            let n_cards = 1 + plan.peer_exec.len();
+            if n_cards <= 8 {
+                let mut pack = HyFilterPack::default();
+                pack.c[0] = HyFilterCard { dst_gu: c0_gu_a, dst_dn: c0_dn_a, arena_lo: c0_lo, arena_hi: c0_hi, qq0_new: c0_q0, qq1_new: c0_q1 };
+                for (pi, pe) in plan.peer_exec.iter().enumerate() {
+                    let pt = p_ptrs[pi];
+                    pack.c[pi + 1] = HyFilterCard { dst_gu: pt.0, dst_dn: pt.1, arena_lo: pe.arena_lo, arena_hi: pe.arena_hi, qq0_new: pt.6, qq1_new: pt.7 };
+                }
+                c.launch(fx.moe_filter_jobs_n, (n_cards as u32, 1), 256, 0, kargs!(gu_a, dn_a, pack, jmax_i, qq0, qq1, f32_gu))?;
+            } else {
+                c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(gu_a, dn_a, c0_gu_a, c0_dn_a, jmax_i, c0_lo, c0_hi, qq0, qq1, c0_q0, c0_q1, f32_gu))?;
+                for (pe, pt) in plan.peer_exec.iter().zip(&p_ptrs) {
+                    c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(gu_a, dn_a, pt.0, pt.1, jmax_i, pe.arena_lo, pe.arena_hi, qq0, qq1, pt.6, pt.7, f32_gu))?;
+                }
             }
             c.record_event(ev_go)?;
             for (pe, &(p_gu, p_dn, p_xe, p_src, p_xg0, p_xgsc, p_q0, p_q1, p_h1, p_sc)) in plan.peer_exec.iter().zip(&p_ptrs) {

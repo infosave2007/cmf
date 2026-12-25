@@ -6808,6 +6808,50 @@ extern "C" __global__ void hy_moe_filter_jobs(const HyJob* __restrict__ src_gu, 
     }
 }
 
+struct HyFilterCard {
+    u64 dst_gu;
+    u64 dst_dn;
+    u64 arena_lo;
+    u64 arena_hi;
+    u64 qq0_new;
+    u64 qq1_new;
+};
+
+struct HyFilterPack {
+    HyFilterCard c[8];
+};
+
+// Fused multi-GPU job filter: block `blockIdx.x` handles card `pack.c[blockIdx.x]`.
+extern "C" __global__ void hy_moe_filter_jobs_n(const HyJob* __restrict__ src_gu, const HyJob* __restrict__ src_dn,
+                                                HyFilterPack pack, int nj, u64 qq0_old, u64 qq1_old, int f32_gu)
+{
+    const HyFilterCard fc = pack.c[blockIdx.x];
+    HyJob* dst_gu = (HyJob*)fc.dst_gu;
+    HyJob* dst_dn = (HyJob*)fc.dst_dn;
+    for (int j = threadIdx.x; j < nj; j += blockDim.x) {
+        HyJob g = src_gu[j];
+        HyJob d = src_dn[j];
+        const bool keep = (g.rows > 0) && (d.rows > 0) && (g.w >= fc.arena_lo) && (g.w < fc.arena_hi) && (d.w >= fc.arena_lo) && (d.w < fc.arena_hi);
+        if (!keep) {
+            g.rows = 0;
+            g.nr = 0;
+            d.rows = 0;
+            d.nr = 0;
+        } else if (fc.qq0_new != 0) {
+            const u64 off = g.y - qq0_old;
+            if (f32_gu) {
+                g.y = fc.qq0_new + 2u * off;
+                g.res = 0;
+            } else {
+                g.y = fc.qq0_new + off;
+                if (fc.qq1_new != 0) g.res = fc.qq1_new + (g.res - qq1_old);
+            }
+        }
+        dst_gu[j] = g;
+        dst_dn[j] = d;
+    }
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
 __device__ __forceinline__ u32 hy_q2_h2(u32 W, int reg, bool aff) {
     u32 r;
