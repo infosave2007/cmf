@@ -726,10 +726,58 @@ struct Tail {
 /// What the drafts of this conversation have been worth.
 #[derive(Default)]
 struct SpecState {
-    rest: u32,
-    gain: f32,
     wide: bool,
     pace: Pace,
+    repeats: Repeats,
+}
+
+/// How often what followed the last tokens before follows them again. Every round makes the guess and the next one compares
+/// it with what was written, so it is known without a pass.
+struct Repeats {
+    guess: Vec<u32>,
+    at: usize,
+    chance: f32,
+}
+
+impl Default for Repeats {
+    fn default() -> Self {
+        Self { guess: Vec::new(), at: 0, chance: 0.5 }
+    }
+}
+
+/// What a drafted row adds to a pass, in ms, a running mean (0: none yet).
+static MORE_ROW_MS: std::sync::Mutex<f32> = std::sync::Mutex::new(0.0);
+
+impl Repeats {
+    fn look(&mut self, ids: &[u32], most: usize) {
+        for (own, guess) in ids.get(self.at..).unwrap_or_default().iter().zip(&self.guess) {
+            self.chance = 0.85 * self.chance + if own == guess { 0.15 } else { 0.0 };
+            if own != guess {
+                break;
+            }
+        }
+        (self.guess, self.at) = (crate::nemochonk::nc_lookup_continuation(ids, 2, most), ids.len());
+    }
+
+    /// How many of the guess a pass should take along: each is worth its chance, and costs `share` of a pass of one row.
+    fn worth(&self, share: f32) -> usize {
+        (1..=self.guess.len()).take_while(|&i| self.chance.powi(i as i32) > share).count()
+    }
+
+    /// A pass of `rows` drafts more than one took `ms`, one of a single row takes `plain`.
+    fn add(rows: usize, ms: f32, plain: f32) {
+        let more = (ms - plain).max(0.0) / rows as f32;
+        let mut m = MORE_ROW_MS.lock().unwrap();
+        // a wait for the disk says nothing
+        if plain > 0.0 && more < 4.0 * plain {
+            *m = if *m == 0.0 { more } else { 0.8 * *m + 0.2 * more };
+        }
+    }
+
+    fn share() -> f32 {
+        let (more, plain) = (*MORE_ROW_MS.lock().unwrap(), *ONE_ROW_MS.lock().unwrap());
+        if more > 0.0 && plain > 0.0 { (1.05 * more / plain).clamp(0.05, 0.9) } else { 0.15 }
+    }
 }
 
 /// Whether the drafter's rounds give tokens faster than rounds of one row, by the clock: where a text cannot be guessed the
@@ -1003,8 +1051,11 @@ pub fn spec_round(
         if st.spec.wide {
             drafts.clone_from(&before);
         }
-    } else if st.spec.rest == 0 && !(fixed.is_none() && st.spec.pace.sits_out()) {
-        drafts = nc_lookup_continuation(all_ids, 2, if st.spec.wide { MOST } else { 3 }.min(most));
+    } else {
+        let r = &mut st.spec.repeats;
+        r.look(all_ids, most);
+        // a small card fetches the experts of every drafted row over the bus
+        drafts.extend_from_slice(&r.guess[..fixed.unwrap_or_else(|| r.worth(Repeats::share())).min(r.guess.len())]);
     }
     let (looked_up, mut made, mut same, mut drew) = (!drafts.is_empty(), 0, 0, false);
     #[cfg(feature = "cuda")]
@@ -1049,10 +1100,6 @@ pub fn spec_round(
             drafts.extend_from_slice(&before[n..]);
         }
     }
-    // without a drafter and without repeats: a round of one row, whose time the drafts are measured by
-    if drafts.is_empty() && g.dfly.is_none() {
-        st.spec.rest = st.spec.rest.saturating_sub(1);
-    }
     let draft_ms = start.elapsed().as_secs_f32() * 1e3;
     let k = drafts.len();
     let ids: Vec<u32> = std::iter::once(token).chain(drafts.iter().copied()).collect();
@@ -1084,14 +1131,11 @@ pub fn spec_round(
         }
     }
     st.tail = g.dfly.is_some().then(|| Tail { pos: st.pos, row: a, hidden: rms_w(&h[a * cfg.dim..(a + 1) * cfg.dim], &g.norm, cfg.eps) });
-    st.spec.wide = k > 0 && a == k && if g.dfly.is_some() { k >= 5 && (looked_up || same >= 3) } else { k >= 3 };
+    st.spec.wide = k >= 5 && a == k && (looked_up || same >= 3);
     let ms = check.elapsed().as_secs_f32() * 1e3;
     if looked_up {
-        st.spec.gain = 0.8 * st.spec.gain + 0.2 * a as f32;
-        st.spec.rest = if a == 0 && st.spec.gain < 0.35 { 8 } else { 0 };
-        // a small card fetches the experts of every drafted row over the bus
         if g.dfly.is_none() && beside == 0 {
-            st.spec.pace.add(ms + draft_ms, a + 1, *ONE_ROW_MS.lock().unwrap());
+            Repeats::add(k, ms, *ONE_ROW_MS.lock().unwrap());
         }
     } else {
         let plain = {
@@ -1894,14 +1938,15 @@ pub fn talk_bytes(model: &CmfModel, positions: usize) -> Option<u64> {
     Some(4 * words as u64)
 }
 
-/// What the prompt's chunks work in beside the conversations.
-const WGPU_WORK: u64 = 3 << 29;
-
-/// Room for `talks` conversations beside the weights on a wgpu card. The first
-/// question about the card sets it up, `wgpu_active` too: ask for it before.
+/// Room for `talks` conversations beside the weights on a wgpu card, on top of
+/// the backend's own reserve (2.5 GiB at least), which holds the chunks'
+/// buffers and 0.75 GiB of the first conversation: with 512 rows a chunk a
+/// card had up to 7.6 GiB in use beside the weights, 6.3 of them a
+/// conversation at the default context. The first question about the card sets it up,
+/// `wgpu_active` too: ask for the room before.
 fn reserve(model: &CmfModel, talks: u64) -> Option<u64> {
     let talk = talk_bytes(model, crate::gpu::context_cap(model))?;
-    crate::gpu::wgpu_reserve_at_least(talks * talk + WGPU_WORK);
+    crate::gpu::wgpu_reserve_at_least((talks * talk).saturating_sub(3 << 28));
     Some(talk)
 }
 
@@ -2621,6 +2666,25 @@ fn host_head(globals: &Globals, cfg: &Cfg, h: &[f32], logits: &mut Vec<f32>, poo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeats_are_drafted_where_they_pay() {
+        // a text that says the same again: the chance grows by itself, without a pass
+        let text: Vec<u32> = (0..60).chain(0..60).collect();
+        let mut r = Repeats::default();
+        for n in 62..90 {
+            r.look(&text[..n], 7);
+        }
+        assert!(r.chance > 0.95 && r.guess == text[90 - 1..96]);
+        assert_eq!((r.worth(0.15), r.worth(0.7)), (7, 7));
+        // two tokens that come back with another one after them each time
+        let text: Vec<u32> = (0..60).flat_map(|i| [1, 2, 100 + i]).collect();
+        let mut r = Repeats::default();
+        for n in 3..text.len() {
+            r.look(&text[..n], 7);
+        }
+        assert!(r.worth(0.7) == 0, "{}", r.chance);
+    }
 
     #[test]
     fn a_drafter_that_costs_more_than_it_brings_sits_out() {

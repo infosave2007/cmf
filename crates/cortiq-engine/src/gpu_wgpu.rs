@@ -20353,7 +20353,7 @@ static MLA_INVF: [f32; 4] = [0.0; 4];
 /// and V rows zero-padded to them, as `GraphAttnGeom` expects).
 /// The rows of a Hy4-flash prompt chunk on the wgpu batch graph
 /// (`CMF_HY4_WGPU_ROWS`): with the expert-grouped kernels 512 (their buffers
-/// are in `hy4::WGPU_WORK`); a slot at a time without them, 16.
+/// are in the backend's own reserve, `hy4::reserve`); a slot at a time without them, 16.
 pub fn hy4_wgpu_rows() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
