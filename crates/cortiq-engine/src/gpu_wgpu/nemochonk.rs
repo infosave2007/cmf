@@ -2123,7 +2123,7 @@ fn build(c: &Ctx, model: &Arc<CmfModel>, g: &Globals, layers: &[Layer], cfg: &Cf
     let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
 
     Ok(Dev {
-        seats: Seats::new(1, cap as usize, cap as usize),
+        seats: Seats::new(1, ctx, ctx),
         stood: 0,
         uid: model.uid(),
         pipes,

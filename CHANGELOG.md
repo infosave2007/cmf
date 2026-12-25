@@ -77,6 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hy4-flash's reasoning and tool calls came out of `cortiq serve` as plain text: its tags carry a suffix the server did not know.
 - `"enable_thinking": false` kept a model whose `<think>` is not one token from writing `<`, `>` and the word `think`.
 - Clients that left in the middle of a long prompt could stop the request thread with a panic.
+- NemoChonk on Vulkan did not notice the end of its context window and went on past its caches.
 - A NemoChonk tool call with `[ARGS]` before its id as well as after it reached the client as text. It is a tool call now when
   it names a function the request offers.
 - A short GLM-5.4 question that came while a long prompt was read could wait for the end of that prompt's part.
