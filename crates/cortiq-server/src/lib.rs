@@ -190,7 +190,7 @@ impl ServerInfo {
         Self {
             model_id: model_id_of(path),
             context_window: context,
-            hard_window: ["glm_loop", "hy_v4_flash", "mistral_large5", "dory2"].contains(&model.arch().arch_name.as_str()),
+            hard_window: ["glm_loop", "bailing_hybrid", "hy_v4_flash", "mistral_large5", "dory2"].contains(&model.arch().arch_name.as_str()),
             model_context: model.arch().max_position_embeddings,
             default_max_tokens: openai::default_budget(model, context),
         }

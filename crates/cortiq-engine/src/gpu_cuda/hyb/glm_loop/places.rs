@@ -60,6 +60,8 @@ impl Plane {
 pub(super) struct Shape {
     pair: Plane,
     down: Plane,
+    /// `Moe::limit`
+    limit: f32,
 }
 
 /// An expert's place in the ring by its number, its bytes there as the file has them (`hy_gl_raw_*`).
@@ -78,7 +80,11 @@ impl Shape {
             return Err("an expert's gate and up in different codecs".into());
         }
         let pair = Plane::new(g, 2 * inter, dim, 0);
-        Ok(Self { pair, down: Plane::new(d, dim, inter, pair.end) })
+        Ok(Self { pair, down: Plane::new(d, dim, inter, pair.end), limit: 0.0 })
+    }
+
+    pub(super) fn bound(self, limit: f32) -> Self {
+        Self { limit, ..self }
     }
 
     pub(super) fn bytes(&self) -> usize {
@@ -101,7 +107,7 @@ impl Shape {
 
     /// The expert's jobs from its place at `base`.
     pub(super) fn jobs(&self, base: u64) -> [HyJob; 2] {
-        [self.pair.job(base, 0x100), self.down.job(base, 0)]
+        [HyJob { lim: self.limit, ..self.pair.job(base, 0x100) }, self.down.job(base, 0)]
     }
 
     /// Where gate, up and down begin in a place that has them as the file does, and the bytes of each. None: its kernels do not
@@ -121,7 +127,7 @@ impl Shape {
     pub(super) fn raw_jobs(&self, base: u64) -> Option<([HyJob; 2], [usize; 2])> {
         let at = self.raw()?.map(|r| base + r.0 as u64);
         let stride = |p: &Plane| if p.two_bits { q2tp_sections(1, p.cols).2 } else { q4tp_sections(1, p.cols).2 } as i32;
-        let pair = HyJob { w: at[0], aux0: at[1], rows: self.pair.rows as i32, kind: 0x100, pad: stride(&self.pair), ..job_zero() };
+        let pair = HyJob { w: at[0], aux0: at[1], rows: self.pair.rows as i32, kind: 0x100, pad: stride(&self.pair), lim: self.limit, ..job_zero() };
         let down = HyJob { w: at[2], rows: self.down.rows as i32, pad: stride(&self.down), ..job_zero() };
         Some(([pair, down], [&self.pair, &self.down].map(|p| if p.two_bits { 2 } else { 4 })))
     }

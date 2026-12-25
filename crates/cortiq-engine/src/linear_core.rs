@@ -1552,10 +1552,11 @@ pub struct KdaWeights {
     pub conv_k: Vec<f32>,
     /// [nh·dv × kk]
     pub conv_v: Vec<f32>,
-    /// [rank, hidden] — low-rank decay projection, stage 1
+    /// [rank, hidden] — low-rank decay projection, stage 1; the whole
+    /// [nh·dk, hidden] without a stage 2 (Ling-3.3-flash).
     pub f_a: QTensor,
     /// [nh·dk, rank] — stage 2
-    pub f_b: QTensor,
+    pub f_b: Option<QTensor>,
     /// [nh·dk]
     pub dt_bias: Vec<f32>,
     /// [nh] per-head (Kimi-Linear-48B) | [dk] per-dim (Kimi-K3) |
@@ -1581,7 +1582,7 @@ pub enum KdaOutGate {
     LowRank(QTensor, QTensor),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct KdaCfg {
     pub num_heads: usize,
     pub head_k_dim: usize,
@@ -1844,8 +1845,14 @@ pub fn kda_forward(
         );
         w.b_proj.matvec(x, &mut b, pool);
     }
-    let mut f = vec![0.0f32; kd];
-    w.f_b.matvec(&fl, &mut f, pool);
+    let f = match &w.f_b {
+        Some(f_b) => {
+            let mut f = vec![0.0f32; kd];
+            f_b.matvec(&fl, &mut f, pool);
+            f
+        }
+        None => fl,
+    };
     let gate_out = kda_gate_out(w, x, vd, pool);
 
     let mut of = vec![0.0f32; vd];
@@ -1889,8 +1896,14 @@ pub fn kda_forward_batch(
     let rank = w.f_a.rows();
     let mut fl = vec![0.0f32; bsz * rank];
     w.f_a.matmat(xs, bsz, &mut fl, pool);
-    let mut f = vec![0.0f32; bsz * kd];
-    w.f_b.matmat(&fl, bsz, &mut f, pool);
+    let f = match &w.f_b {
+        Some(f_b) => {
+            let mut f = vec![0.0f32; bsz * kd];
+            f_b.matmat(&fl, bsz, &mut f, pool);
+            f
+        }
+        None => fl,
+    };
     let mut b = vec![0.0f32; bsz * nh];
     w.b_proj.matmat(xs, bsz, &mut b, pool);
     let mut gate_out = vec![0.0f32; bsz * vd];
@@ -1963,7 +1976,7 @@ mod tests {
                 conv_k: vecf(nh * dk * kk, 5),
                 conv_v: vecf(nh * dv * kk, 6),
                 f_a: synth(rank, hs, 7),
-                f_b: synth(nh * dk, rank, 8),
+                f_b: Some(synth(nh * dk, rank, 8)),
                 dt_bias: vecf(nh * dk, 9),
                 a_log: a_log.clone(),
                 b_proj: synth(nh, hs, 10),
@@ -2030,7 +2043,7 @@ mod tests {
                 let cq = conv(|h| &h.0, &w.conv_q, nh * dk);
                 let ck = conv(|h| &h.1, &w.conv_k, nh * dk);
                 let cv = conv(|h| &h.2, &w.conv_v, nh * dv);
-                let f = mv(&w.f_b, &mv(&w.f_a, x));
+                let f = mv(w.f_b.as_ref().unwrap(), &mv(&w.f_a, x));
                 let bb = mv(&w.b_proj, x);
                 let gate_out = match &w.gate {
                     KdaOutGate::LowRank(ga, gb) => mv(gb, &mv(ga, x)),
@@ -2123,7 +2136,7 @@ mod tests {
             conv_k: vecf(nh * dk * kk, 5),
             conv_v: vecf(nh * dv * kk, 6),
             f_a: synth(rank, hs, 7),
-            f_b: synth(nh * dk, rank, 8),
+            f_b: Some(synth(nh * dk, rank, 8)),
             dt_bias: vecf(nh * dk, 9),
             a_log: vecf(nh, 40),
             b_proj: synth(nh, hs, 10),

@@ -45,7 +45,15 @@ pub(crate) fn environment<'a>() -> Environment<'a> {
     env.set_trim_blocks(true);
     env.set_lstrip_blocks(true);
     // HF templates use python string/dict methods (.startswith, .get …).
-    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    // `list.index` is missing there: Ling-3.3 puts tool answers in the order of their calls with it.
+    env.set_unknown_method_callback(|state, value, method, args| {
+        if method == "index" && value.kind() == ValueKind::Seq {
+            let (item,): (Value,) = minijinja::value::from_args(args)?;
+            let at = value.try_iter()?.position(|v| v == item);
+            return at.map(Value::from).ok_or_else(|| Error::new(ErrorKind::InvalidOperation, format!("{item} is not in list")));
+        }
+        minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args)
+    });
     env.add_filter("tojson", tojson_filter);
     // `{{ x }}` and `x | string` print the way Python's `str()` does:
     // `True`/`False`/`None`, float `repr`, and containers as Python
@@ -588,6 +596,13 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn a_list_says_where_an_item_stands() {
+        let ctx = serde_json::json!({"l": ["b", "a", "a", 3]});
+        assert_eq!(render("{{ l.index('a') }} {{ l.index(3) }} {{ l.count('a') }}", ctx.clone()).unwrap(), "1 3 2");
+        assert!(render("{{ l.index('z') }}", ctx).unwrap_err().to_string().contains("z is not in list"));
     }
 
     /// Default call: Python's `", "` / `": "` separators, insertion

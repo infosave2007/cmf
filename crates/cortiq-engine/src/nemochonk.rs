@@ -519,12 +519,12 @@ impl Drop for State {
 }
 
 /// Where the conversations that wait on the card (`glm_loop_talks::park`) can go back to.
-static MARKS: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+pub(crate) static MARKS: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// How much of `ids`, all but the last token at most, a conversation with `tokens` has read already: the recurrent state stands
 /// behind the last of them, and the card keeps it as it was behind the first `mark`, the last prompt. A chat that leaves its
 /// reasoning out when it sends the conversation again goes on from there.
-fn reach(tokens: &[u32], mark: usize, ids: &[u32]) -> usize {
+pub(crate) fn reach(tokens: &[u32], mark: usize, ids: &[u32]) -> usize {
     let ids = &ids[..ids.len().saturating_sub(1)];
     let same = tokens.iter().zip(ids).take_while(|(a, b)| a == b).count();
     if same == tokens.len() { same } else if mark <= same { mark } else { 0 }

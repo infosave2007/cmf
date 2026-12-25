@@ -48,6 +48,7 @@ mod primalvaepack;
 mod vaecmd;
 mod knowledge;
 mod lookup;
+mod ling3_pack;
 mod loglik;
 mod ltxcmd;
 mod ltxpack;
@@ -1827,11 +1828,11 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         in_place: bool,
     },
-    /// GLM-5.4 by parts: pack one layer (or the globals, the draft layer, the
-    /// vision tower) of the MXFP8 release into payload files with a manifest
+    /// GLM-5.4 or Ling-3.3-flash by parts: pack one layer (or the globals, the draft layer, the
+    /// vision tower) of the FP8 release into payload files with a manifest
     /// beside each, from the shards that hold it.
     GlmloopPart(glmloop_pack::PartCli),
-    /// GLM-5.4 by parts: lay a finished .cmf out from the parts' manifests
+    /// GLM-5.4 or Ling-3.3-flash by parts: lay a finished .cmf out from the parts' manifests
     /// (OUT.head, OUT.tail, OUT.inline and OUT.plan.json with the byte ranges
     /// between them), or write it with --write.
     GlmloopJoin(glmloop_pack::JoinCli),
@@ -9241,7 +9242,7 @@ fn clamp_serve_slots(
         // one device frame per model holds one sequence's Mamba-2 states and KV rows
         return (1, Some("note: nemotron_h serves with 1 slot (the card holds one sequence)"));
     }
-    if arch == cortiq_engine::glm_loop::ARCH_NAME && cuda && !replica_mode {
+    if cortiq_engine::glm_loop::runs(arch) && cuda && !replica_mode {
         // over several cards as well: the conversations of all slots share the passes and the caches
         return (slots, None);
     }
@@ -9418,7 +9419,7 @@ async fn cmd_serve(
         &model.arch().arch_name,
         !devices.is_empty(),
         peer.is_some(),
-        ["mistral_large5", cortiq_engine::glm_loop::ARCH_NAME].contains(&model.arch().arch_name.as_str()) && cortiq_engine::gpu::cuda_active(),
+        (model.arch().arch_name == "mistral_large5" || cortiq_engine::glm_loop::runs(&model.arch().arch_name)) && cortiq_engine::gpu::cuda_active(),
         cuda_devices_env.as_deref(),
     );
     if let Some(note) = slot_note {
@@ -9435,7 +9436,7 @@ async fn cmd_serve(
     }
     // One device per slot: a model that takes one slot takes one of the cards asked for.
     devices.truncate(slots);
-    let common = [(cortiq_engine::glm_loop::ARCH_NAME, "CMF_GLM_TALKS"), ("mistral_large5", "CMF_NC_TALKS")];
+    let common = [(cortiq_engine::glm_loop::ARCH_NAME, "CMF_GLM_TALKS"), (cortiq_engine::ling3::ARCH_NAME, "CMF_GLM_TALKS"), ("mistral_large5", "CMF_NC_TALKS")];
     if let Some((_, talks)) = common.iter().find(|c| slots > 1 && c.0 == model.arch().arch_name) {
         // The card answers the conversations of all slots in common passes, and the processor's share of a pass is one
         // job for all the cores: nothing is split.
@@ -11612,7 +11613,7 @@ async fn cmd_run(
     let q4_media = cortiq_engine::qwen4_vision::has_vision(&model) && !images.is_empty();
     // Mistral 5 / NemoChonk: images through its Pixtral `.vision.cmf` sidecar.
     let nc_media = cortiq_engine::nemochonk_vision::has_vision(&model) && !images.is_empty();
-    // GLM-5.4 and Hy4-flash: images through the file's own tower.
+    // GLM-5.4, Hy4-flash and Ling-3.3-flash: images through the file's own tower.
     let glm_media = cortiq_engine::glm_loop_vision::has_vision(&model) && !images.is_empty();
     // Muse Glimmer 1.5: images through the tower of its `.vision.cmf` sidecar.
     let mg_media = cortiq_engine::muse_vision::has_vision(&model) && !images.is_empty();
@@ -15617,6 +15618,7 @@ mod tests {
         }
         assert_eq!(clamp_serve_slots(4, "glm_loop", false, false, false, None), (4, None));
         assert_eq!(clamp_serve_slots(4, "glm_loop", false, false, true, Some("0,1,2,3")), (4, None));
+        assert_eq!(clamp_serve_slots(4, "bailing_hybrid", false, false, true, Some("0,1,2,3")), (4, None));
         assert_eq!(
             clamp_serve_slots(4, "qwen3", false, true, false, None),
             (1, Some("note: --peer forces 1 slot (the worker holds one KV session)"))

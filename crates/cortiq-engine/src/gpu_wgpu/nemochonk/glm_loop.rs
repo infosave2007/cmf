@@ -10,7 +10,7 @@
 use super::super::host_mem;
 use super::tiles::{BLOCKS, SHAPE, UNIT_ROWS};
 use super::*;
-use crate::glm_loop::{Attn, Cfg, Ffn, Globals, Glu, Layer, Media, Moe, No};
+use crate::glm_loop::{Attn, Cfg, Ffn, Globals, Glu, Layer, Media, Maps, Moe, No};
 use crate::glm_loop_talks::{Card, HELD, Model, Move, SPARE, STEPS, Said, Seats, Stack, Step as Asked, holds as held, pass};
 
 const KERNELS: &str = include_str!("glm_loop.wgsl");
@@ -491,6 +491,9 @@ fn admits(g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<()> {
         && cfg.topk.div_ceil(KT) + cfg.window / KT <= 64
         && g.lm_head.rows() % 4 == 0
         && g.lm_head.rows() <= 256 * 4096;
+    if cfg.kda.is_some() {
+        return Err("no delta layers on this stack".into());
+    }
     if !geom {
         return Err("a geometry outside the kernels'".into());
     }
@@ -543,7 +546,8 @@ fn kvb(lay: &mut Lay, t: &QTensor) -> Res<[At; 2]> {
 }
 
 fn layer(lay: &mut Lay, l: &Layer, cfg: &Cfg, ctx: usize, take_s: &mut dyn FnMut(usize) -> u32, count: &mut usize) -> Res<LayerD> {
-    let a: &Attn = &l.attn;
+    let a: &Attn = l.latent().ok_or("a delta layer")?;
+    let Maps::Joined(maps) = &a.kvb else { return Err("heads' maps apart".into()) };
     let ix = match &a.ix {
         Some(i) => Some(IdxD {
             wq: lay.qt(&i.wq)?,
@@ -555,7 +559,7 @@ fn layer(lay: &mut Lay, l: &Layer, cfg: &Cfg, ctx: usize, take_s: &mut dyn FnMut
         }),
         None => None,
     };
-    let attn = AttnD { qa: lay.qt(&a.qa)?, qn: lay.vec(&a.qn)?, qb: lay.qt(&a.qb)?, kva: lay.qt(&a.kva)?, kvn: lay.vec(&a.kvn)?, kvb: kvb(lay, &a.kvb)?, o: lay.qt(&a.o)?, ix };
+    let attn = AttnD { qa: lay.qt(&a.qa)?, qn: lay.vec(&a.qn)?, qb: lay.qt(&a.qb)?, kva: lay.qt(&a.kva)?, kvn: lay.vec(&a.kvn)?, kvb: kvb(lay, maps)?, o: lay.qt(&a.o)?, ix };
     let ffn = match &l.ffn {
         Ffn::Dense(w) => FfnD::Dense(glu(lay, w)?),
         Ffn::Moe(m) => {
@@ -580,7 +584,7 @@ fn binding(c: &Ctx) -> u64 {
 /// The positions of all conversations together: their caches are one binding.
 fn positions(cap: u64, g: &Globals, layers: &[Layer], cfg: &Cfg) -> usize {
     let spec = g.mtp.is_some() && spec_on();
-    let ixs = layers.iter().filter(|l| l.attn.ix.is_some()).count() + usize::from(spec);
+    let ixs = layers.iter().filter(|l| l.index().is_some()).count() + usize::from(spec);
     let one = ((cfg.visits.len() + usize::from(spec)) * (cfg.lora + cfg.rope) + ixs * cfg.ix_hd) * 2;
     ((cap as usize / one) & !255).max(256)
 }
@@ -645,7 +649,7 @@ fn build(c: &Ctx, g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<Dev> {
     };
     let (nh, k, inter) = (cfg.nh, cfg.top_k, cfg.moe_inter);
     let tiles = cfg.topk.div_ceil(KT) + cfg.window.div_ceil(KT);
-    let chains = 2 + (cfg.prelude..cfg.prelude + cfg.region).filter(|&l| layers[l].attn.ix.is_some()).count();
+    let chains = 2 + (cfg.prelude..cfg.prelude + cfg.region).filter(|&l| layers[l].index().is_some()).count();
     let mut room_of = |rows: usize| {
         let extra = if spec { rows } else { 0 };
         Room {
