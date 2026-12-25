@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Tencent Hy4.1-flash (`hy_v4_flash`, 220B, 12B active): text and pictures, on the processor, CUDA, Vulkan and Metal, in `q4tp` and
+  `q2tp`. On CUDA the file's own five-layer drafter (DFly2.1) guesses tokens ahead. [docs/HY4.md](docs/HY4.md)
+- Hy4-flash and Hy4.1-flash read a prompt many rows at a time (2,048 on CUDA from 32 GB of the card on, 512 on Vulkan) where they
+  took a token at a time past 2,048 positions; the index of the sparse layers runs on the card on Vulkan too.
+- `cortiq serve` counts how many Hy4-flash conversations the card has room for beside the weights on Vulkan, and says so.
+
+### Changed
+- Vulkan and Metal keep a window of Hy4-flash's 30 sliding layers instead of the whole conversation, about 4 MB a token less.
+- The Engram tables are read into free memory in the background, and the experts in the file's order before they go on the card.
+
+### Fixed
+- Hy4-flash on CUDA lost the learned sinks of its sliding layers from position 576 of a conversation on, and its answers got
+  worse: `q2tp` of Hy4.1-flash solves 143 problems of HumanEval's 164 without them and 153 with them.
+- Hy4-flash's reasoning and tool calls came out of `cortiq serve` as plain text: its tags carry a suffix the server did not know.
+- `"enable_thinking": false` kept a model whose `<think>` is not one token from writing `<`, `>` and the word `think`.
+- Clients that left in the middle of a long prompt could stop the request thread with a panic.
+
 ## [0.9.68] — 2026-12-24
 
 ### Added

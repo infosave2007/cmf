@@ -2893,7 +2893,7 @@ pub fn tight_card() -> bool {
 
 static COLD_BANKS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 
-/// A model whose expert banks are read into the page cache a layer at a time before they go on a wgpu card
+/// A model whose expert banks are read into the page cache a layer at a time before they go on a card
 /// (`expert_store::read_cold`).
 pub fn read_cold_banks(model: u64) {
     let mut g = COLD_BANKS.lock().unwrap();

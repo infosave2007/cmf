@@ -6718,6 +6718,11 @@ fn build(
                     gu_t.resize(e, job_zero());
                     dn_t.resize(e, job_zero());
                 }
+                if !streamed && crate::gpu::cold_banks(uid) {
+                    // the file's order, not a matrix at a time: 1.5 GB/s off a disk that gave this loop 0.2
+                    let at = |i: usize| model.tensors.get(i).and_then(|t| Some((model.entry_abs_offset(t)?, t.nbytes as usize)));
+                    crate::expert_store::read_cold(model, experts[..e].iter().flat_map(|&(g, u, d)| [g, u, d]).filter_map(at).collect());
+                }
                 EXPERT_MAT.with(|x| x.set(true));
                 let built = (|| -> Res<()> {
                     for &(g, u, d) in experts[..e].iter().filter(|_| !streamed) {
