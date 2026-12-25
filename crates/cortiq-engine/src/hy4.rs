@@ -1003,7 +1003,7 @@ pub fn spec_round(
         if st.spec.wide {
             drafts.clone_from(&before);
         }
-    } else if st.spec.rest == 0 {
+    } else if st.spec.rest == 0 && !(fixed.is_none() && st.spec.pace.sits_out()) {
         drafts = nc_lookup_continuation(all_ids, 2, if st.spec.wide { MOST } else { 3 }.min(most));
     }
     let (looked_up, mut made, mut same, mut drew) = (!drafts.is_empty(), 0, 0, false);
@@ -1049,10 +1049,9 @@ pub fn spec_round(
             drafts.extend_from_slice(&before[n..]);
         }
     }
-    // without a drafter and without repeats: an ordinary step
+    // without a drafter and without repeats: a round of one row, whose time the drafts are measured by
     if drafts.is_empty() && g.dfly.is_none() {
         st.spec.rest = st.spec.rest.saturating_sub(1);
-        return None;
     }
     let draft_ms = start.elapsed().as_secs_f32() * 1e3;
     let k = drafts.len();
@@ -1086,11 +1085,15 @@ pub fn spec_round(
     }
     st.tail = g.dfly.is_some().then(|| Tail { pos: st.pos, row: a, hidden: rms_w(&h[a * cfg.dim..(a + 1) * cfg.dim], &g.norm, cfg.eps) });
     st.spec.wide = k > 0 && a == k && if g.dfly.is_some() { k >= 5 && (looked_up || same >= 3) } else { k >= 3 };
+    let ms = check.elapsed().as_secs_f32() * 1e3;
     if looked_up {
         st.spec.gain = 0.8 * st.spec.gain + 0.2 * a as f32;
         st.spec.rest = if a == 0 && st.spec.gain < 0.35 { 8 } else { 0 };
+        // a small card fetches the experts of every drafted row over the bus
+        if g.dfly.is_none() && beside == 0 {
+            st.spec.pace.add(ms + draft_ms, a + 1, *ONE_ROW_MS.lock().unwrap());
+        }
     } else {
-        let ms = check.elapsed().as_secs_f32() * 1e3;
         let plain = {
             let mut one = ONE_ROW_MS.lock().unwrap();
             if k == 0 && beside == 0 && (*one == 0.0 || ms < 4.0 * *one) {
@@ -1124,6 +1127,7 @@ pub type Loaded = (Arc<Globals>, Arc<Vec<Layer>>, Arc<Cfg>, State);
 pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<Loaded, CmfError> {
     type Parts = (std::sync::Weak<Globals>, std::sync::Weak<Vec<Layer>>, std::sync::Weak<Cfg>);
     static LOADED: std::sync::Mutex<Vec<(u64, Parts)>> = std::sync::Mutex::new(Vec::new());
+    reserve(model, 1);
     let mut all = LOADED.lock().unwrap_or_else(|e| e.into_inner());
     all.retain(|(_, p)| p.0.strong_count() > 0);
     let held = all.iter().find(|(uid, _)| *uid == model.uid()).and_then(|(_, p)| Some((p.0.upgrade()?, p.1.upgrade()?, p.2.upgrade()?)));
@@ -1365,9 +1369,6 @@ fn parts(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Layer>
         });
     }
     warm_engram(model, &layers, false);
-    if let (true, Some(talk)) = (crate::gpu::wgpu_active(), talk_bytes(model, crate::gpu::context_cap(model))) {
-        crate::gpu::wgpu_reserve_at_least(talk + WGPU_WORK);
-    }
     // the card's banks are filled plane by plane, the file goes by expert
     if std::env::var("CMF_HY4_READ_COLD").as_deref() != Ok("0") {
         crate::gpu::read_cold_banks(model.uid());
@@ -1896,18 +1897,21 @@ pub fn talk_bytes(model: &CmfModel, positions: usize) -> Option<u64> {
 /// What the prompt's chunks work in beside the conversations.
 const WGPU_WORK: u64 = 3 << 29;
 
+/// Room for `talks` conversations beside the weights on a wgpu card. The first
+/// question about the card sets it up, `wgpu_active` too: ask for it before.
+fn reserve(model: &CmfModel, talks: u64) -> Option<u64> {
+    let talk = talk_bytes(model, crate::gpu::context_cap(model))?;
+    crate::gpu::wgpu_reserve_at_least(talks * talk + WGPU_WORK);
+    Some(talk)
+}
+
 /// The conversations `serve` takes at once: `asked` by name, else as many of
 /// `most` as find room beside the weights on a wgpu card (each takes
 /// `talk_bytes`, and a card that runs out of memory is lost to the whole
 /// process). Called before the card is set up: it leaves the first one's room.
 pub fn serve_slots(model: &CmfModel, most: usize, asked: bool) -> usize {
-    if !crate::gpu::wgpu_active() {
-        return most;
-    }
-    let Some(talk) = talk_bytes(model, crate::gpu::context_cap(model)) else { return most };
-    let first = if asked { most as u64 } else { 1 };
-    crate::gpu::wgpu_reserve_at_least(first * talk + WGPU_WORK);
-    if asked {
+    let Some(talk) = reserve(model, if asked { most as u64 } else { 1 }) else { return most };
+    if asked || !crate::gpu::wgpu_active() {
         return most;
     }
     let budget = crate::gpu::vram_budget();
@@ -2270,7 +2274,8 @@ fn prompt_rows(
     let chunk = std::env::var("CMF_HY4_PROMPT_CHUNK")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(small.unwrap_or(if big { 2048 } else { 512 }))
+        .unwrap_or(if big { 2048 } else { 512 })
+        .min(small.unwrap_or(usize::MAX))
         .max(1);
     let body = ids.len();
     let mut done = 0usize;
@@ -2343,6 +2348,8 @@ fn read_ahead(model: &std::sync::Weak<CmfModel>, names: &[String]) -> Option<usi
     std::thread::scope(|sc| {
         for t in 0..4 {
             sc.spawn(move || {
+                let file = model.upgrade().and_then(|m| std::fs::File::open(&m.path).ok());
+                let mut buf = vec![0u8; 256 << 10];
                 while let Some(&(i, at)) = {
                     while t > 0 && busy() && next.load(Relaxed) < pieces.len() {
                         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -2353,6 +2360,9 @@ fn read_ahead(model: &std::sync::Weak<CmfModel>, names: &[String]) -> Option<usi
                     let Ok(b) = m.tensor_bytes(&names[i]) else { return };
                     let b = &b[at..(at + PIECE).min(b.len())];
                     crate::expert_store::read_piece(&m, b);
+                    if let Some(f) = &file {
+                        crate::expert_store::keep_piece(f, &m, b, &mut buf);
+                    }
                 }
             });
         }

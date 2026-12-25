@@ -1326,6 +1326,29 @@ pub(crate) fn read_piece(model: &CmfModel, b: &[u8]) {
     std::hint::black_box(b.iter().step_by(4096).fold(0u8, |a, &v| a ^ v));
 }
 
+/// A stretch the page cache has just taken in (`read_piece`), asked for twice
+/// more: a page used once waits in the short queue Linux empties first, and on
+/// a host whose cache is full of pages in use 63 GB of tables were gone as
+/// soon as they were read. `buf` is the caller's, any size.
+pub(crate) fn keep_piece(file: &std::fs::File, model: &CmfModel, b: &[u8], buf: &mut [u8]) {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(at) = (b.as_ptr() as usize).checked_sub(model.primary_bytes().as_ptr() as usize) else { return };
+        for _ in 0..2 {
+            for o in (0..b.len()).step_by(buf.len().max(1)) {
+                let n = buf.len().min(b.len() - o);
+                if std::os::unix::fs::FileExt::read_exact_at(file, &mut buf[..n], (at + o) as u64).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, model, b, buf);
+    }
+}
+
 /// The tensors at `at` (start, length) of `model`'s mapping into the page
 /// cache, front to back in long stretches by four threads: a copy that takes
 /// them in another order waits for the disk at every 128 KB. A look at 64

@@ -20352,20 +20352,17 @@ static MLA_INVF: [f32; 4] = [0.0; 4];
 /// rotation (`pipeline::mla_attention`; the host cache keeps K rows that wide
 /// and V rows zero-padded to them, as `GraphAttnGeom` expects).
 /// The rows of a Hy4-flash prompt chunk on the wgpu batch graph
-/// (`CMF_HY4_WGPU_ROWS`): with the expert-grouped kernels 512, 128 on a card
-/// under 24 GB (the rows' buffers); a slot at a time without them, 16.
+/// (`CMF_HY4_WGPU_ROWS`): with the expert-grouped kernels 512 (their buffers
+/// are in `hy4::WGPU_WORK`); a slot at a time without them, 16.
 pub fn hy4_wgpu_rows() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         if let Some(n) = std::env::var("CMF_HY4_WGPU_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0) {
-            return n.min(1024);
+            // a sliding layer's ring holds its window of 512 beside a chunk
+            return n.min(512);
         }
         let wide = std::env::var("CMF_MOEG_WIDE").as_deref() != Ok("0") && ctx().is_some_and(|c| moe_r4::prefill_wide(c).is_some());
-        match (wide, crate::gpu::vram_budget() >= 24 << 30) {
-            (false, _) => 16,
-            (true, false) => 128,
-            (true, true) => 512,
-        }
+        if wide { 512 } else { 16 }
     })
 }
 
@@ -22754,6 +22751,9 @@ fn graph_live_weight_budget(c: &Ctx, model: &Arc<CmfModel>) -> u64 {
             t
         }
     };
+    // Hy4-flash asked for the room of its caches and chunks by the byte
+    // before the card was set up (`hy4::reserve`): no flat share on top
+    let (q8, packed_moe) = if c.exact_alloc && model.header.arch.arch_name == crate::hy4::ARCH_NAME { (0, 0) } else { (q8, packed_moe) };
     let override_mb = std::env::var("CMF_GRAPH_LIVE_MB").ok();
     graph_live_budget_with_override(
         c.vram_budget,

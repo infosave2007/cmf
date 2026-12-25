@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Vulkan and Metal keep a window of Hy4-flash's 30 sliding layers instead of the whole conversation, about 4 MB a token less.
-- The Engram tables are read into free memory in the background, and the experts in the file's order before they go on the card.
+- The Engram tables are read into free memory in the background and stay there, and the experts are read in the file's order before
+  they go on the card. On a host whose file cache was full the first prompt of 9,000 tokens took 100 to 260 s, now it takes 7.
+- Where the drafter has no room on the card, drafts from the text's own repeats are taken only while they pay by the clock.
 
 ### Fixed
 - Hy4-flash on CUDA lost the learned sinks of its sliding layers from position 576 of a conversation on, and its answers got
@@ -28,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the card. A layer's experts now go to the card whole for a prompt (`CMF_HY4_WGPU_STAGE=0`: as before).
 - Hy4-flash on Vulkan answered `!!!!` when the card had no room left for the output matrix: the processor computes it then. The
   placement of the layers now counts all of the model's matrices.
+- Hy4-flash asked for the room of its caches after the Vulkan card had been set up, so a card of 24 GB took weights in their place.
 - A second Hy4-flash model opened in the same process on Vulkan could be computed with the first one's index tables.
 - Hy4-flash's conversations each had a copy of the layers' small tables, and CUDA built its plan anew at every turn between them.
 - Hy4-flash's reasoning and tool calls came out of `cortiq serve` as plain text: its tags carry a suffix the server did not know.
