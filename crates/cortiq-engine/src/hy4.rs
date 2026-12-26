@@ -747,6 +747,35 @@ struct SpecState {
     wide: bool,
     pace: Pace,
     repeats: Repeats,
+    trust: Trust,
+    /// Where the last round ended: a round that begins elsewhere is the first after a prompt.
+    end: usize,
+    /// Whether the last round went without drafts: only then is the next such step a replay of a recorded one.
+    one: bool,
+}
+
+/// How often this conversation's drafts hold against how often the drafter says they will: it is surer of itself on a text
+/// it cannot guess, the more so where the answer is sampled.
+#[derive(Default)]
+struct Trust {
+    held: f32,
+    told: f32,
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+impl Trust {
+    /// Drafts, by the drafter's word, before the text's own say counts as much.
+    const PRIOR: f32 = 6.0;
+
+    /// By how much a draft's chance is to be taken.
+    fn factor(&self) -> f32 {
+        ((self.held + Self::PRIOR) / (self.told + Self::PRIOR)).clamp(0.3, 1.1)
+    }
+
+    /// What a round's drafts were said to be worth, up to the first that did not hold, and how many held.
+    fn add(&mut self, told: impl Iterator<Item = f32>, held: usize) {
+        (self.held, self.told) = (0.97 * self.held + held as f32, 0.97 * self.told + told.take(held + 1).sum::<f32>());
+    }
 }
 
 /// How often what followed the last tokens before follows them again. Every round makes the guess and the next one compares
@@ -792,8 +821,8 @@ impl Repeats {
         }
     }
 
-    fn share() -> f32 {
-        let (more, plain) = (*MORE_ROW_MS.lock().unwrap(), *ONE_ROW_MS.lock().unwrap());
+    fn share(plain: f32) -> f32 {
+        let more = *MORE_ROW_MS.lock().unwrap();
         if more > 0.0 && plain > 0.0 { (1.05 * more / plain).clamp(0.05, 0.9) } else { 0.15 }
     }
 }
@@ -818,15 +847,22 @@ impl Pace {
         self.rounds += 1;
         self.ms = 0.95 * self.ms + ms;
         self.tokens = 0.95 * self.tokens + tokens as f32;
-        if self.rounds < Self::LOOK || plain <= 0.0 {
+        // a text that could not be guessed so far is tried for less long; a few rounds are mostly chance, so not each one is a verdict
+        if self.rounds < if self.stretch > 0 { Self::LOOK / 2 } else { Self::LOOK } || self.rounds % (Self::LOOK / 2) != 0 || plain <= 0.0 {
             return;
         }
-        if self.ms > 0.97 * plain * self.tokens {
-            self.stretch = (2 * self.stretch).clamp(32, 256);
+        if self.ms > if self.rounds < 2 * Self::LOOK { 1.05 } else { 1.0 } * plain * self.tokens {
+            self.stretch = (2 * self.stretch).clamp(16, 256);
             *self = Self { out: self.stretch, stretch: self.stretch, ..Self::default() };
-        } else if self.rounds >= 4 * Self::LOOK {
+        } else if self.rounds >= 2 * Self::LOOK {
             self.stretch = 0;
         }
+    }
+
+    /// Tokens a millisecond with the drafter, 0 while the rounds are few.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    fn speed(&self) -> f32 {
+        if 2 * self.rounds >= Self::LOOK && self.ms > 0.0 { self.tokens / self.ms } else { 0.0 }
     }
 
     /// Whether this round goes without the drafter.
@@ -837,11 +873,103 @@ impl Pace {
     }
 }
 
-/// The time of a round of one row, a running mean (0: none yet).
-static ONE_ROW_MS: std::sync::Mutex<f32> = std::sync::Mutex::new(0.0);
+/// The time of a round of one row, up to where the sparse layers read an index and past it.
+static ONE_ROW: std::sync::Mutex<[OneRow; 2]> = std::sync::Mutex::new([OneRow::NONE; 2]);
 
-/// What a check of drafts costs here, from the rounds so far.
-static DRAFT_COST: std::sync::Mutex<crate::nemochonk::DraftCost> = std::sync::Mutex::new(crate::nemochonk::DraftCost::NONE);
+/// A running mean, taken anew now and then: while the drafts go on nothing else says what a round without them takes.
+#[derive(Clone, Copy)]
+struct OneRow {
+    /// 0: none yet.
+    ms: f32,
+    /// Rounds still to go without drafts, and the fastest of them: whatever is made ready in one only slows it.
+    due: u32,
+    low: f32,
+    /// Rounds with drafts since the last one without.
+    age: u32,
+}
+
+impl OneRow {
+    const NONE: Self = Self { ms: 0.0, due: 3, low: f32::INFINITY, age: 0 };
+    /// So many rounds with drafts, and the time is due again.
+    const OLD: u32 = 64;
+
+    fn add(&mut self, ms: f32) {
+        self.age = 0;
+        if self.due > 0 {
+            (self.due, self.low) = (self.due - 1, self.low.min(ms));
+            if self.due == 0 || self.ms == 0.0 {
+                self.ms = self.low;
+            }
+        } else if ms * 4.0 < self.ms {
+            self.ms = ms;
+        } else if ms < 4.0 * self.ms {
+            self.ms += 0.1 * (ms - self.ms);
+        }
+    }
+
+    /// A round with drafts.
+    fn pass(&mut self) {
+        self.age += 1;
+        if self.age >= Self::OLD && self.due == 0 {
+            (self.due, self.low) = (2, f32::INFINITY);
+        }
+    }
+}
+
+/// How many drafts a check of one conversation should take, 0 as well: each is worth its chance. A step without any is a
+/// recorded one on CUDA, so the first draft costs `first`, more than the `row` of every other; `step` is the second window's.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn drafts_worth(told: &[f32], first: f32, row: f32, step: f32) -> usize {
+    let (mut sum, mut best) = (0.0f32, (0.0f32, 0usize));
+    for (i, p) in told.iter().enumerate() {
+        sum += p - if i == 0 { first } else { row } - if i + 1 == crate::nemochonk::WINDOW { step } else { 0.0 };
+        if sum > best.0 {
+            best = (sum, i + 1);
+        }
+    }
+    best.1
+}
+
+/// What a check of drafts costs here, from the rounds so far, for both ranges of [`ONE_ROW`].
+static DRAFT_COST: std::sync::Mutex<[Price; 2]> = std::sync::Mutex::new([Price::NONE; 2]);
+
+#[derive(Clone, Copy)]
+struct Price {
+    cost: crate::nemochonk::DraftCost,
+    /// By how much the rounds whose drafts all stayed behind outnumber the checks.
+    held_back: u32,
+    /// The time of a round of one row when the first of these checks was made.
+    plain: f32,
+}
+
+impl Price {
+    const NONE: Self = Self { cost: crate::nemochonk::DraftCost::NONE, held_back: 0, plain: 0.0 };
+
+    /// A round of one row takes `ms` now. Where the card or the disk was slow for a while or no longer is, the checks so far
+    /// say nothing about the next ones.
+    fn beside(&mut self, ms: f32) {
+        if !(0.8 * self.plain..=1.25 * self.plain).contains(&ms) {
+            *self = Self { plain: ms, ..Self::NONE };
+        }
+    }
+
+    /// A round of the drafter: `k` of the `made` drafts went along and `tokens` came of it.
+    fn add(&mut self, k: usize, ms: f32, made: usize, draft_ms: f32, tokens: usize) {
+        if k > 0 {
+            self.held_back = self.held_back.saturating_sub(1);
+            // what a second window adds is read against the line of the others: not before there is one
+            if k < crate::nemochonk::WINDOW || self.cost.times().is_some() {
+                self.cost.add(k + 1, ms, made, draft_ms, tokens);
+            }
+        } else if made > 0 {
+            self.held_back += 1;
+            if self.held_back == 16 {
+                // too dear for so long: the next checks say it anew
+                *self = Self { plain: self.plain, ..Self::NONE };
+            }
+        }
+    }
+}
 
 /// `ids` from the sequence's position on in one pass of the card, every row's
 /// logits into `rows` and its state after the stack returned. None: declined
@@ -1064,6 +1192,9 @@ pub fn spec_round(
     // the pass that leaves the sparse layers' dense range starts at its end: before it their K/V rows are read, past it no more written
     let room = if next_pos < cfg.candidate { cfg.candidate - next_pos } else { usize::MAX };
     let most = MOST.min(budget).min(room - 1);
+    // the first round after a prompt makes what the others find ready: its time says nothing about them
+    let (first_round, range) = (st.spec.end != next_pos, usize::from(next_pos >= cfg.candidate));
+    let plain = ONE_ROW.lock().unwrap()[range];
     let mut drafts = Vec::new();
     // what followed the last tokens where the text had them before
     let before = if g.dfly.is_some() { nc_lookup_continuation(all_ids, 3, most) } else { Vec::new() };
@@ -1076,25 +1207,33 @@ pub fn spec_round(
         let r = &mut st.spec.repeats;
         r.look(all_ids, most);
         // a small card fetches the experts of every drafted row over the bus
-        drafts.extend_from_slice(&r.guess[..fixed.unwrap_or_else(|| r.worth(Repeats::share())).min(r.guess.len())]);
+        drafts.extend_from_slice(&r.guess[..fixed.unwrap_or_else(|| r.worth(Repeats::share(plain.ms))).min(r.guess.len())]);
     }
     let (looked_up, mut made, mut same, mut drew) = (!drafts.is_empty(), 0, 0, false);
+    let mut guessed: Vec<(u32, f32)> = Vec::new();
     #[cfg(feature = "cuda")]
     let beside = common::passes(g, cfg).map_or(0, |p| p.others(st));
     #[cfg(not(feature = "cuda"))]
     let beside = 0usize;
     #[cfg(feature = "cuda")]
-    if let (false, Some(d), true) = (looked_up, &g.dfly, most > 0 && fixed != Some(0) && !(fixed.is_none() && st.spec.pace.sits_out())) {
+    let look_again = fixed.is_none() && beside == 0 && !first_round && plain.due > 0;
+    #[cfg(feature = "cuda")]
+    if let (false, Some(d), true) = (looked_up || look_again, &g.dfly, most > 0 && fixed != Some(0) && !(fixed.is_none() && st.spec.pace.sits_out())) {
         drew = true;
-        let (row, draft, step) = {
-            let cost = DRAFT_COST.lock().unwrap();
+        // alone, all in the tokens the same time gives otherwise: with the drafter so far or without it, whichever is faster
+        let alone = (beside == 0 && plain.ms > 0.0).then(|| DRAFT_COST.lock().unwrap()[range].cost.times()).flatten().map(|t| {
+            let speed = st.spec.pace.speed().max(1.0 / plain.ms);
+            [(t[0] - plain.ms).max(t[1]) * speed, t[1] * speed, t[2] * speed, t[3] * speed]
+        });
+        let (row, draft, step) = if let Some([_, row, step, draft]) = alone { (row, draft, step) } else {
+            let cost = DRAFT_COST.lock().unwrap()[range].cost;
             let (row, draft, step) = cost.shares();
             // in a pass with others a token costs a part of its time, and a draft as much as before
             let dear = if beside > 0 { (cost.row_beside(beside) / row).max(1.0) } else { 1.0 };
             (row * dear, draft * dear, step * dear)
         };
-        let mut chance = 1.0f32;
-        let mut told: Vec<f32> = Vec::new();
+        let (mut chance, sure) = (1.0f32, if fixed.is_none() { st.spec.trust.factor() } else { 1.0 });
+        let (mut told, mut said): (Vec<f32>, Vec<f32>) = Default::default();
         let got = d.draft(g, cfg, st, token, fixed.unwrap_or(MOST).min(most), |d| {
             let (at, mut p) = (d.len() - 1, d[d.len() - 1].1);
             if fixed.is_none() && same == at && before.get(at) == Some(&d[at].0) {
@@ -1102,20 +1241,24 @@ pub fn spec_round(
                 same += 1;
                 p = 1.0 - (1.0 - p) * 0.5;
             }
-            chance *= p;
+            said.push(p);
+            chance *= (p * sure).min(1.0);
             told.push(chance);
             fixed.is_some() || chance >= (row + draft) / 0.75
         });
         made = got.len();
         if made > told.len() {
-            told.push(chance * got[made - 1].1);
+            said.push(got[made - 1].1);
+            told.push(chance * (got[made - 1].1 * sure).min(1.0));
         }
-        let n = match made > 0 && fixed.is_none() {
-            true if told[0] <= row => 0,
-            true => DraftCost::worth(&told, row, step),
-            false => made,
+        let n = match (made > 0 && fixed.is_none(), alone) {
+            (true, Some([first, ..])) => drafts_worth(&told, first, row, step),
+            (true, None) if told[0] <= row => 0,
+            (true, None) => DraftCost::worth(&told, row, step),
+            (false, _) => made,
         };
         drafts.extend(got[..n].iter().map(|d| d.0));
+        guessed = got.iter().map(|d| d.0).zip(said).collect();
         // the drafter followed the text all the way: the text goes on alone
         if n >= 3 && same >= n && n == made && told[n - 1] >= 0.6 {
             drafts.extend_from_slice(&before[n..]);
@@ -1151,28 +1294,42 @@ pub fn spec_round(
             crate::gpu_cuda::kv_set_stored(st.kv_id(), li, st.pos);
         }
     }
+    let ms = check.elapsed().as_secs_f32() * 1e3;
     past_dense(st, cfg, next_pos);
     st.tail = g.dfly.is_some().then(|| Tail { pos: st.pos, row: a, hidden: rms_w(&h[a * cfg.dim..(a + 1) * cfg.dim], &g.norm, cfg.eps) });
     st.spec.wide = k >= 5 && a == k && (looked_up || same >= 3);
-    let ms = check.elapsed().as_secs_f32() * 1e3;
+    if !guessed.is_empty() {
+        // the round's own tokens, one more than its drafts, say what became of the guesses
+        let own = accepted.iter().chain(std::iter::once(&bonus));
+        let held = guessed.iter().zip(own).take_while(|(g, t)| g.0 == **t).count();
+        // where every token at hand was guessed, the guess after them has not been tried
+        let tried = guessed.len().min(a + 1);
+        st.spec.trust.add(guessed[..tried].iter().map(|g| g.1), held);
+    }
     if looked_up {
         if g.dfly.is_none() && beside == 0 {
-            Repeats::add(k, ms, *ONE_ROW_MS.lock().unwrap());
+            Repeats::add(k, ms, plain.ms);
         }
-    } else {
-        let plain = {
-            let mut one = ONE_ROW_MS.lock().unwrap();
-            if k == 0 && beside == 0 && (*one == 0.0 || ms < 4.0 * *one) {
-                *one = if *one == 0.0 || ms * 4.0 < *one { ms } else { 0.95 * *one + 0.05 * ms };
-            }
-            *one
-        };
+    } else if beside == 0 && !first_round {
         // what a round costs is read off rounds of one's own
-        if drew && beside == 0 {
-            DRAFT_COST.lock().unwrap().add(k + 1, ms, made, draft_ms, a + 1);
-            st.spec.pace.add(ms + draft_ms, a + 1, plain);
+        let (mut one, mut cost) = (ONE_ROW.lock().unwrap(), DRAFT_COST.lock().unwrap());
+        let (cost, one) = (&mut cost[range], &mut one[range]);
+        if k == 0 && st.spec.one {
+            one.add(ms);
+            cost.beside(one.ms);
+        }
+        // the first draft of all loads the drafter's kernels
+        static LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if drew && LOADED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            cost.add(k, ms, made, draft_ms, a + 1);
+            st.spec.pace.add(ms + draft_ms, a + 1, one.ms);
         }
     }
+    if k > 0 {
+        ONE_ROW.lock().unwrap()[range].pass();
+    }
+    st.spec.one = k == 0;
+    st.spec.end = st.pos;
     tracing::debug!(
         "{ARCH_NAME}: {k} drafts of {made} ({}) in {draft_ms:.1} ms, {a} held, check {:.1} ms",
         if looked_up { "text" } else if same > 0 { "drafter and text" } else { "drafter" },
@@ -2930,17 +3087,89 @@ mod tests {
             assert!(!p.sits_out());
             p.add(20.0, 1, 14.0);
         }
-        assert_eq!((0..100).take_while(|_| p.sits_out()).count(), 32);
-        for _ in 0..Pace::LOOK {
+        assert_eq!((0..100).take_while(|_| p.sits_out()).count(), 16);
+        for _ in 0..Pace::LOOK / 2 {
             p.add(20.0, 1, 14.0);
         }
-        assert_eq!((0..100).take_while(|_| p.sits_out()).count(), 64);
+        assert_eq!((0..100).take_while(|_| p.sits_out()).count(), 32);
         // where it pays it goes on, and the stretches start anew
         for _ in 0..200 {
             p.add(24.0, 3, 14.0);
             assert!(!p.sits_out());
         }
         assert_eq!(p.stretch, 0);
+    }
+
+    #[test]
+    fn the_first_draft_pays_for_leaving_the_recorded_step() {
+        // likely ones go along, one that hardly ever holds stays behind though its row alone would be worth it
+        assert_eq!(drafts_worth(&[0.35, 0.1], 0.41, 0.2, 0.3), 0);
+        assert_eq!(drafts_worth(&[0.6, 0.15], 0.41, 0.2, 0.3), 1);
+        // the ones after it may earn what the first does not
+        assert_eq!(drafts_worth(&[0.7, 0.6, 0.5], 0.75, 0.3, 0.3), 3);
+        // past the window only together
+        assert_eq!(drafts_worth(&[0.9, 0.85, 0.8, 0.6], 0.41, 0.35, 0.3), 3);
+        assert_eq!(drafts_worth(&[0.99, 0.98, 0.97, 0.96, 0.95], 0.41, 0.35, 0.3), 5);
+        assert_eq!(drafts_worth(&[], 0.41, 0.2, 0.3), 0);
+    }
+
+    #[test]
+    fn the_time_of_one_row_is_taken_again() {
+        let mut one = OneRow::NONE;
+        for ms in [15.0, 11.4, 11.6] {
+            assert!(one.due > 0);
+            one.add(ms);
+        }
+        assert!(one.due == 0 && one.ms == 11.4, "{}", one.ms);
+        // a round that waited for the disk is left out
+        one.add(900.0);
+        assert!(one.ms == 11.4);
+        // after many rounds with drafts two say it anew, though one of them waited for another's prompt
+        (0..OneRow::OLD).for_each(|_| one.pass());
+        assert_eq!(one.due, 2);
+        one.add(500.0);
+        one.add(12.0);
+        assert!(one.due == 0 && one.ms == 12.0, "{}", one.ms);
+    }
+
+    #[test]
+    fn a_card_that_was_slow_for_a_while_is_priced_anew() {
+        let mut p = Price::NONE;
+        p.beside(11.4);
+        for k in [1, 2, 3].into_iter().cycle().take(30) {
+            p.add(k, 14.0 + 2.0 * k as f32, k, 1.6, 2);
+        }
+        let [two, more, ..] = p.cost.times().unwrap();
+        assert!((two - 16.0).abs() < 0.2 && (more - 2.0).abs() < 0.2, "{two} {more}");
+        // a few per cent are the text's growth, twice the time is another card
+        p.beside(12.5);
+        assert!(p.cost.times().is_some());
+        p.beside(23.0);
+        assert!(p.cost.times().is_none() && p.plain == 23.0);
+        // checks of a second window alone say nothing yet; a price that keeps every draft back is asked for again
+        (0..20).for_each(|_| p.add(6, 27.0, 7, 2.0, 5));
+        assert!(p.cost.times().is_none());
+        (0..20).for_each(|i| p.add(1 + i % 3, 60.0, 3, 1.6, 1));
+        assert!(p.cost.times().is_some());
+        (0..16).for_each(|_| p.add(0, 11.4, 1, 1.6, 1));
+        assert!(p.cost.times().is_none() && p.held_back == 0 && p.plain == 23.0);
+    }
+
+    #[test]
+    fn a_drafter_too_sure_of_itself_is_believed_less() {
+        let mut t = Trust::default();
+        assert_eq!(t.factor(), 1.0);
+        // told 0.8 and 0.8, the first holds every other time
+        for i in 0..60 {
+            t.add([0.8, 0.8].into_iter(), i % 2);
+        }
+        assert!((0.42..0.55).contains(&t.factor()), "{}", t.factor());
+        // where it is right it is believed as it says
+        let mut t = Trust::default();
+        for i in 0..60 {
+            t.add([0.8].into_iter(), usize::from(i % 5 != 0));
+        }
+        assert!((0.95..1.05).contains(&t.factor()), "{}", t.factor());
     }
 
     #[test]

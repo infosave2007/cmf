@@ -4839,7 +4839,7 @@ fn f32_matvec_split(@builtin(workgroup_id) wid: vec3<u32>,
     // Same reason as in the merge: this entry point never writes the output,
     // so without a mention its derived layout is one binding short of the
     // merge's and no single bind group can serve both. Never runs.
-    if (fmsp.rows == 0xFFFFFFFFu) { fmsy[0] = 0.0; }
+    if (fmsp.rows == 0xFFFFFFFFu && lid == 0u) { fmsy[0] = 0.0; }
 }
 
 @compute @workgroup_size(64)
@@ -4859,8 +4859,10 @@ fn f32_matvec_merge(@builtin(workgroup_id) wid: vec3<u32>,
     // A layout is derived from the bindings an ENTRY POINT uses, not from
     // the module's globals — so without this the merge's layout has fewer
     // bindings than the split's and one bind group cannot serve both.
-    // The branch never runs.
-    if (fmsp.rows == 0xFFFFFFFFu) { fmsy[0] = fmsw[0] + fmsx[0]; }
+    // The branch never runs. `lid == 0u` keeps FXC (the DX12 shader
+    // compiler wgpu uses when dxcompiler.dll is absent) from rejecting the
+    // store: every thread of the group would write one address (X3694).
+    if (fmsp.rows == 0xFFFFFFFFu && lid == 0u) { fmsy[0] = fmsw[0] + fmsx[0]; }
 }
 
 // Qwen3.5 output gate: attn_out *= sigmoid(gate), element-wise over nh·hd.
@@ -11677,6 +11679,14 @@ fn qmm_byte(off: u32) -> u32 {
 var<workgroup> q1t_at: array<f32, 64 * 16>;
 var<workgroup> q1t_wt: array<f32, 64 * 16>;
 
+// Base-3 ternary code -> signed weight (+1, -1, 0). A function so the four
+// positions can stay straight-line code (see the staging block below).
+fn q1t_sgn(code: u32) -> f32 {
+    var s = 0.0;
+    if (code == 1u) { s = 1.0; } else if (code == 2u) { s = -1.0; }
+    return s;
+}
+
 @compute @workgroup_size(16, 16)
 fn q1t_mul_mm(@builtin(workgroup_id) wid: vec3<u32>,
               @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -11693,43 +11703,51 @@ fn q1t_mul_mm(@builtin(workgroup_id) wid: vec3<u32>,
     var k0 = 0u;
     loop {
         if (k0 >= cols) { break; }
-        for (var t = tid; t < 64u * 4u; t = t + 256u) {
-            let m = t / 4u;
-            let k4 = t % 4u;
-            var xv = vec4<f32>(0.0);
-            let col0 = k0 + k4 * 4u;
-            if (m0 + m < pmm.nb && col0 < cols) {
-                // cols is a multiple of 32 and col0 of 4 — vec4-aligned.
-                xv = xmm4[((m0 + m) * cols + col0) >> 2u];
-            }
-            let dst = m * 16u + k4 * 4u;
-            q1t_at[dst] = xv.x; q1t_at[dst + 1u] = xv.y;
-            q1t_at[dst + 2u] = xv.z; q1t_at[dst + 3u] = xv.w;
+        // The workgroup is 256 threads and the staging tile is 256 vec4 lanes,
+        // so the old "for (t = tid; t < 256; t += 256)" ran exactly one
+        // iteration. FXC could prove that, unrolled it, then failed to unroll
+        // the enclosing loop (X3511); the loop is gone instead.
+        let m = tid / 4u;
+        let k4 = tid % 4u;
+        var xv = vec4<f32>(0.0);
+        let col0 = k0 + k4 * 4u;
+        if (m0 + m < pmm.nb && col0 < cols) {
+            // cols is a multiple of 32 and col0 of 4 — vec4-aligned.
+            xv = xmm4[((m0 + m) * cols + col0) >> 2u];
         }
-        for (var t = tid; t < 64u * 4u; t = t + 256u) {
-            let n = t / 4u;
-            let k4 = t % 4u;
-            var wv = vec4<f32>(0.0);
-            let col0 = k0 + k4 * 4u;
-            if (n0 + n < pmm.rows && col0 < cols) {
-                let g = col0 >> 5u;
-                let toff = ((n0 + n) * gpr + g) * 9u;
-                let sc16 = qmm_byte(toff) | (qmm_byte(toff + 1u) << 8u);
-                let scale = unpack2x16float(sc16).x;
-                let codes = toff + 2u;
-                for (var d = 0u; d < 4u; d = d + 1u) {
-                    let p = (col0 + d) - g * 32u;
-                    let b = qmm_byte(codes + p / 5u);
-                    let code = (Q1T_LUT[b] >> ((p % 5u) * 2u)) & 3u;
-                    var sgn = 0.0;
-                    if (code == 1u) { sgn = 1.0; } else if (code == 2u) { sgn = -1.0; }
-                    wv[d] = sgn * scale;
-                }
-            }
-            let dst = n * 16u + k4 * 4u;
-            q1t_wt[dst] = wv.x; q1t_wt[dst + 1u] = wv.y;
-            q1t_wt[dst + 2u] = wv.z; q1t_wt[dst + 3u] = wv.w;
+        let dst = m * 16u + k4 * 4u;
+        q1t_at[dst] = xv.x; q1t_at[dst + 1u] = xv.y;
+        q1t_at[dst + 2u] = xv.z; q1t_at[dst + 3u] = xv.w;
+        let n = tid / 4u;
+        let k4w = tid % 4u;
+        var wv = vec4<f32>(0.0);
+        let col0w = k0 + k4w * 4u;
+        if (n0 + n < pmm.rows && col0w < cols) {
+            let g = col0w >> 5u;
+            let toff = ((n0 + n) * gpr + g) * 9u;
+            let sc16 = qmm_byte(toff) | (qmm_byte(toff + 1u) << 8u);
+            let scale = unpack2x16float(sc16).x;
+            let codes = toff + 2u;
+            // Four code positions, written out instead of looped into a
+            // dynamically indexed vector: naga lowers that index to an array
+            // assignment, and FXC's "forcing loop to unroll" (X3550) on the
+            // staging loop then fails the whole kernel with X3511.
+            let p0 = col0w - g * 32u;
+            let p1 = p0 + 1u;
+            let p2 = p0 + 2u;
+            let p3 = p0 + 3u;
+            let c0 = (Q1T_LUT[qmm_byte(codes + p0 / 5u)] >> ((p0 % 5u) * 2u)) & 3u;
+            let c1 = (Q1T_LUT[qmm_byte(codes + p1 / 5u)] >> ((p1 % 5u) * 2u)) & 3u;
+            let c2 = (Q1T_LUT[qmm_byte(codes + p2 / 5u)] >> ((p2 % 5u) * 2u)) & 3u;
+            let c3 = (Q1T_LUT[qmm_byte(codes + p3 / 5u)] >> ((p3 % 5u) * 2u)) & 3u;
+            wv = vec4<f32>(
+                q1t_sgn(c0) * scale, q1t_sgn(c1) * scale,
+                q1t_sgn(c2) * scale, q1t_sgn(c3) * scale
+            );
         }
+        let dstw = n * 16u + k4w * 4u;
+        q1t_wt[dstw] = wv.x; q1t_wt[dstw + 1u] = wv.y;
+        q1t_wt[dstw + 2u] = wv.z; q1t_wt[dstw + 3u] = wv.w;
         workgroupBarrier();
         let ab = lid.y * 64u;
         let wb = lid.x * 64u;
@@ -12711,50 +12729,57 @@ fn moe_gate_up_q2tp_m(@builtin(workgroup_id) wid: vec3<u32>,
     let lane = lid % 64u;
     let row = wid.x * 4u + sub;
     let slot = wid.y;
-    if (row >= mg_p.inter) { return; }
+    // No early return here: `row` depends on the lane, and a return taken by
+    // some lanes but not by others puts the workgroup barrier below in
+    // varying flow control — FXC (the DX12 compiler) rejects that (X4026).
+    // The lanes past the end keep zero accumulators and skip only the loads
+    // and stores.
+    let in_range = row < mg_p.inter;
     let gpr = mg_p.gpr;
     let rows = mg_p.inter;
-    let base16 = mg_sel[slot] * mg_p.mat16;
-    let nib16 = base16 + row * gpr * 4u;
-    let par16 = base16 + rows * gpr * 4u + row * 2u;
     let cst = (gpr * 5u + 7u) / 8u;
-    let cod8 = (base16 + rows * gpr * 4u + rows * 2u) * 2u + row * cst;
-
-    let gl = unpack2x16float(mg_g16(par16) | (mg_g16(par16 + 1u) << 16u));
-    let ul = unpack2x16float(mg_u16f(par16) | (mg_u16f(par16 + 1u) << 16u));
     var ag = 0.0;
     var au = 0.0;
-    for (var g = lane; g < gpr; g = g + 64u) {
-        let bit = g * 5u;
-        let cb = bit >> 3u;
-        let shf = bit & 7u;
-        var cg = mgp_gu8(cod8 + cb);
-        var cu = mgp_uu8(cod8 + cb);
-        if (shf > 3u) {
-            cg = cg | (mgp_gu8(cod8 + cb + 1u) << 8u);
-            cu = cu | (mgp_uu8(cod8 + cb + 1u) << 8u);
+    if (in_range) {
+        let base16 = mg_sel[slot] * mg_p.mat16;
+        let nib16 = base16 + row * gpr * 4u;
+        let par16 = base16 + rows * gpr * 4u + row * 2u;
+        let cod8 = (base16 + rows * gpr * 4u + rows * 2u) * 2u + row * cst;
+
+        let gl = unpack2x16float(mg_g16(par16) | (mg_g16(par16 + 1u) << 16u));
+        let ul = unpack2x16float(mg_u16f(par16) | (mg_u16f(par16 + 1u) << 16u));
+        for (var g = lane; g < gpr; g = g + 64u) {
+            let bit = g * 5u;
+            let cb = bit >> 3u;
+            let shf = bit & 7u;
+            var cg = mgp_gu8(cod8 + cb);
+            var cu = mgp_uu8(cod8 + cb);
+            if (shf > 3u) {
+                cg = cg | (mgp_gu8(cod8 + cb + 1u) << 8u);
+                cu = cu | (mgp_uu8(cod8 + cb + 1u) << 8u);
+            }
+            // Rung 0 is the format's exact zero (the ±0.5/±1.5 grid has no
+            // zero of its own); live rungs are the ladder shifted down one.
+            let cgv = (cg >> shf) & 31u;
+            let cuv = (cu >> shf) & 31u;
+            let sg = select(exp2(gl.x + f32(max(cgv, 1u) - 1u) * gl.y), 0.0, cgv == 0u);
+            let su = select(exp2(ul.x + f32(max(cuv, 1u) - 1u) * ul.y), 0.0, cuv == 0u);
+            // Group base in u16 units is a multiple of 4, so the two 32-bit
+            // words land on u32 lanes (nib16 >> 1) and (nib16 >> 1) + 1.
+            let w32 = (nib16 + g * 4u) >> 1u;
+            // One group = 32 activations = 8 vec4s, shared by gate and up.
+            let xq = g * 8u;
+            let x0 = mg_xv[xq];      let x1 = mg_xv[xq + 1u];
+            let x2 = mg_xv[xq + 2u]; let x3 = mg_xv[xq + 3u];
+            let x4 = mg_xv[xq + 4u]; let x5 = mg_xv[xq + 5u];
+            let x6 = mg_xv[xq + 6u]; let x7 = mg_xv[xq + 7u];
+            let dg = mg_dot16v(mg_gw[w32], x0, x1, x2, x3)
+                   + mg_dot16v(mg_gw[w32 + 1u], x4, x5, x6, x7);
+            let du = mg_dot16v(mg_uw[w32], x0, x1, x2, x3)
+                   + mg_dot16v(mg_uw[w32 + 1u], x4, x5, x6, x7);
+            ag = ag + sg * dg;
+            au = au + su * du;
         }
-        // Rung 0 is the format's exact zero (the ±0.5/±1.5 grid has no
-        // zero of its own); live rungs are the ladder shifted down one.
-        let cgv = (cg >> shf) & 31u;
-        let cuv = (cu >> shf) & 31u;
-        let sg = select(exp2(gl.x + f32(max(cgv, 1u) - 1u) * gl.y), 0.0, cgv == 0u);
-        let su = select(exp2(ul.x + f32(max(cuv, 1u) - 1u) * ul.y), 0.0, cuv == 0u);
-        // Group base in u16 units is a multiple of 4, so the two 32-bit
-        // words land on u32 lanes (nib16 >> 1) and (nib16 >> 1) + 1.
-        let w32 = (nib16 + g * 4u) >> 1u;
-        // One group = 32 activations = 8 vec4s, shared by gate and up.
-        let xq = g * 8u;
-        let x0 = mg_xv[xq];      let x1 = mg_xv[xq + 1u];
-        let x2 = mg_xv[xq + 2u]; let x3 = mg_xv[xq + 3u];
-        let x4 = mg_xv[xq + 4u]; let x5 = mg_xv[xq + 5u];
-        let x6 = mg_xv[xq + 6u]; let x7 = mg_xv[xq + 7u];
-        let dg = mg_dot16v(mg_gw[w32], x0, x1, x2, x3)
-               + mg_dot16v(mg_gw[w32 + 1u], x4, x5, x6, x7);
-        let du = mg_dot16v(mg_uw[w32], x0, x1, x2, x3)
-               + mg_dot16v(mg_uw[w32 + 1u], x4, x5, x6, x7);
-        ag = ag + sg * dg;
-        au = au + su * du;
     }
     mgm_pg[lid] = ag;
     mgm_pu[lid] = au;
@@ -12769,7 +12794,7 @@ fn moe_gate_up_q2tp_m(@builtin(workgroup_id) wid: vec3<u32>,
         workgroupBarrier();
         stride = stride >> 1u;
     }
-    if (lane == 0u) {
+    if (lane == 0u && in_range) {
         let g = mgm_pg[sub * 64u];
         if (mg_p.act == 3u) {
             mg_act[slot * mg_p.inter + row] = cmf_swiglu_oai_m3(g, mgm_pu[sub * 64u]);
@@ -13687,17 +13712,23 @@ fn o1_far(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
     // STRIDE, the widest group's window.
     let gw = of_meta[g * 4u + 3u];
     let wg = select(of_p.w, gw, gw != 0u);
-    if (len < wg) { return; }
+    // Not `if (len < wg) { return; }`: `len` comes from a buffer load, so FXC
+    // cannot prove the branch uniform across the workgroup and rejects the
+    // barriers below (X4026). Every lane stays in the kernel and only the
+    // memory work is conditional.
+    let in_range = len >= wg;
     let slot = of_meta[g * 4u + 1u];
     let d = of_p.d;
     let qb = ((g * of_p.hpg + h) * of_p.m + i) * d;
     let kb = (g * of_p.w + slot) * d;
     var acc = 0.0;
-    var t = lid;
-    loop {
-        if (t >= d) { break; }
-        acc = acc + of_qt[qb + t] * of_rk[kb + t];
-        t = t + 64u;
+    if (in_range) {
+        var t = lid;
+        loop {
+            if (t >= d) { break; }
+            acc = acc + of_qt[qb + t] * of_rk[kb + t];
+            t = t + 64u;
+        }
     }
     of_part[lid] = acc;
     workgroupBarrier();
@@ -13709,7 +13740,7 @@ fn o1_far(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
         stride = stride >> 1u;
     }
     let mzb = (g * of_p.hpg + h) * 2u * of_p.m;
-    if (lid == 0u) {
+    if (lid == 0u && in_range) {
         let l = of_part[0] * of_p.scale;
         var mm = of_mz[mzb + i];
         var rs = 1.0;
@@ -13729,11 +13760,13 @@ fn o1_far(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
     let e = of_e;
     let thb = ((g * of_p.hpg + h) * of_p.m + i) * of_p.dv;
     let vb = (g * of_p.w + slot) * of_p.dv;
-    var u = lid;
-    loop {
-        if (u >= of_p.dv) { break; }
-        of_th[thb + u] = of_th[thb + u] * rs + e * of_rv[vb + u];
-        u = u + 64u;
+    if (in_range) {
+        var u = lid;
+        loop {
+            if (u >= of_p.dv) { break; }
+            of_th[thb + u] = of_th[thb + u] * rs + e * of_rv[vb + u];
+            u = u + 64u;
+        }
     }
 }
 
@@ -14345,33 +14378,42 @@ fn o_lora_a_m(@builtin(workgroup_id) wid: vec3<u32>,
     let cstride = (gpr * 5u + 7u) / 8u;
     let sub = lid / 64u;          // which of the four rows
     let lane = lid % 64u;
-    var row = wid.x * 4u + sub;
+    // The loop walks the workgroup's row quad, not the lane's row: a barrier
+    // inside a loop whose trip count differs per lane is rejected by FXC
+    // (X3663) — and is undefined WGSL whenever the row count is not a
+    // multiple of four. Lanes past the end still hit every barrier and only
+    // skip the memory work.
+    var wrow = wid.x * 4u;
     loop {
-        if (row >= rows) { break; }
-        if (lane < 32u) {
+        if (wrow >= rows) { break; }
+        let row = wrow + sub;
+        let in_range = row < rows;
+        if (in_range && lane < 32u) {
             let pr = unpack2x16float(q1w[params_w + row]);
             olm_lad[sub * 32u + lane] = exp2(pr.x + f32(lane) * pr.y);
         }
         workgroupBarrier();
-        let xoff = (row / lora) * gpr * 32u;
         var acc = 0.0;
-        var g = lane;
-        loop {
-            if (g >= gpr) { break; }
-            let bit = g * 5u;
-            let cb = codes_b + row * cstride + (bit >> 3u);
-            let sh = bit & 7u;
-            var cv = q4tp_byte(cb);
-            if (sh > 3u) { cv = cv | (q4tp_byte(cb + 1u) << 8u); }
-            let scale = olm_lad[sub * 32u + ((cv >> sh) & 31u)];
-            let base = (row * gpr + g) * 4u;
-            let xb = xoff + g * 32u;
-            var gsum = 0.0;
-            for (var k = 0u; k < 4u; k = k + 1u) {
-                gsum = gsum + q4b_dot8(q1w[base + k], xb + 8u * k);
+        if (in_range) {
+            let xoff = (row / lora) * gpr * 32u;
+            var g = lane;
+            loop {
+                if (g >= gpr) { break; }
+                let bit = g * 5u;
+                let cb = codes_b + row * cstride + (bit >> 3u);
+                let sh = bit & 7u;
+                var cv = q4tp_byte(cb);
+                if (sh > 3u) { cv = cv | (q4tp_byte(cb + 1u) << 8u); }
+                let scale = olm_lad[sub * 32u + ((cv >> sh) & 31u)];
+                let base = (row * gpr + g) * 4u;
+                let xb = xoff + g * 32u;
+                var gsum = 0.0;
+                for (var k = 0u; k < 4u; k = k + 1u) {
+                    gsum = gsum + q4b_dot8(q1w[base + k], xb + 8u * k);
+                }
+                acc = acc + scale * gsum;
+                g = g + 64u;
             }
-            acc = acc + scale * gsum;
-            g = g + 64u;
         }
         olm_part[lid] = acc;
         workgroupBarrier();
@@ -14384,9 +14426,9 @@ fn o_lora_a_m(@builtin(workgroup_id) wid: vec3<u32>,
             workgroupBarrier();
             stride = stride >> 1u;
         }
-        if (lane == 0u) { q1y[row] = olm_part[sub * 64u]; }
+        if (in_range && lane == 0u) { q1y[row] = olm_part[sub * 64u]; }
         workgroupBarrier();
-        row = row + nwg.x * 4u;
+        wrow = wrow + nwg.x * 4u;
     }
 }
 
@@ -14700,26 +14742,33 @@ fn sparse_attend_part(@builtin(workgroup_id) wid: vec3<u32>,
     // time instead of 256, which costs a barrier per eight and is worth it.
     let lane = lid % 32u;
     let grp = lid / 32u;
-    var t = grp;
+    // FXC (DX12) X3663: a workgroupBarrier inside a loop whose bound varies
+    // per lane is rejected. The outer counter is therefore uniform and the
+    // per-group position is only a predicate inside the unbarriered parts.
+    var base = 0u;
     loop {
-        if (t >= len) { break; }
-        let p = sp_idx[lo + t];
+        if (base >= len) { break; }
+        let t = base + grp;
+        let live = t < len;
         var d = 0.0;
-        var k = lane;
-        loop {
-            if (k >= hd) { break; }
-            d = d + sp_q[qb + k] * sp_kv[p * hd + k];
-            k = k + 32u;
+        if (live) {
+            let p = sp_idx[lo + t];
+            var k = lane;
+            loop {
+                if (k >= hd) { break; }
+                d = d + sp_q[qb + k] * sp_kv[p * hd + k];
+                k = k + 32u;
+            }
         }
         sp_red[lid] = d;
         workgroupBarrier();
-        if (lane == 0u) {
+        if (lane == 0u && live) {
             var sd = 0.0;
             for (var j = 0u; j < 32u; j = j + 1u) { sd = sd + sp_red[grp * 32u + j]; }
             sp_w[t] = sd * sp_p.scale;
         }
         workgroupBarrier();
-        t = t + 8u;
+        base = base + 8u;
     }
     var mx = -3.0e38;
     var t2 = lid;
@@ -14743,13 +14792,13 @@ fn sparse_attend_part(@builtin(workgroup_id) wid: vec3<u32>,
 
     // 2. weights against THIS chunk's max, and its denominator
     var den = 0.0;
-    t = lid;
+    var tw = lid;
     loop {
-        if (t >= len) { break; }
-        let e = exp(sp_w[t] - mval);
-        sp_w[t] = e;
+        if (tw >= len) { break; }
+        let e = exp(sp_w[tw] - mval);
+        sp_w[tw] = e;
         den = den + e;
-        t = t + 256u;
+        tw = tw + 256u;
     }
     sp_red[lid] = den;
     workgroupBarrier();
@@ -16909,34 +16958,40 @@ fn bt_o_lora_a(@builtin(workgroup_id) wid: vec3<u32>,
     let xtok = t * (rows / lora) * gpr * 32u;
     let sub = lid / 64u;
     let lane = lid % 64u;
-    var row = wid.x * 4u + sub;
+    // Same uniform loop as o_lora_a_m: the barrier must be reached by every
+    // lane, so the trip count is the workgroup's, not the lane's (FXC X3663).
+    var wrow = wid.x * 4u;
     loop {
-        if (row >= rows) { break; }
-        if (lane < 32u) {
+        if (wrow >= rows) { break; }
+        let row = wrow + sub;
+        let in_range = row < rows;
+        if (in_range && lane < 32u) {
             let pr = unpack2x16float(q1w[params_w + row]);
             obt_lad[sub * 32u + lane] = exp2(pr.x + f32(lane) * pr.y);
         }
         workgroupBarrier();
-        let xoff = xtok + (row / lora) * gpr * 32u;
         var acc = 0.0;
-        var g = lane;
-        loop {
-            if (g >= gpr) { break; }
-            let bit = g * 5u;
-            let cb = codes_b + row * cstride + (bit >> 3u);
-            let sh = bit & 7u;
-            var cv = q4tp_byte(cb);
-            if (sh > 3u) { cv = cv | (q4tp_byte(cb + 1u) << 8u); }
-            let scale = obt_lad[sub * 32u + ((cv >> sh) & 31u)];
-            let wv = q1wv[row * gpr + g];
-            let xb = xoff + g * 32u;
-            var gsum = 0.0;
-            gsum = gsum + q4b_dot8(wv.x, xb);
-            gsum = gsum + q4b_dot8(wv.y, xb + 8u);
-            gsum = gsum + q4b_dot8(wv.z, xb + 16u);
-            gsum = gsum + q4b_dot8(wv.w, xb + 24u);
-            acc = acc + scale * gsum;
-            g = g + 64u;
+        if (in_range) {
+            let xoff = xtok + (row / lora) * gpr * 32u;
+            var g = lane;
+            loop {
+                if (g >= gpr) { break; }
+                let bit = g * 5u;
+                let cb = codes_b + row * cstride + (bit >> 3u);
+                let sh = bit & 7u;
+                var cv = q4tp_byte(cb);
+                if (sh > 3u) { cv = cv | (q4tp_byte(cb + 1u) << 8u); }
+                let scale = obt_lad[sub * 32u + ((cv >> sh) & 31u)];
+                let wv = q1wv[row * gpr + g];
+                let xb = xoff + g * 32u;
+                var gsum = 0.0;
+                gsum = gsum + q4b_dot8(wv.x, xb);
+                gsum = gsum + q4b_dot8(wv.y, xb + 8u);
+                gsum = gsum + q4b_dot8(wv.z, xb + 16u);
+                gsum = gsum + q4b_dot8(wv.w, xb + 24u);
+                acc = acc + scale * gsum;
+                g = g + 64u;
+            }
         }
         obt_part[lid] = acc;
         workgroupBarrier();
@@ -16947,9 +17002,9 @@ fn bt_o_lora_a(@builtin(workgroup_id) wid: vec3<u32>,
             workgroupBarrier();
             stride = stride >> 1u;
         }
-        if (lane == 0u) { q1y[t * rows + row] = obt_part[sub * 64u]; }
+        if (in_range && lane == 0u) { q1y[t * rows + row] = obt_part[sub * 64u]; }
         workgroupBarrier();
-        row = row + nwg.x * 4u;
+        wrow = wrow + nwg.x * 4u;
     }
 }
 
@@ -17050,44 +17105,52 @@ fn bt_o_lora_a2(@builtin(workgroup_id) wid: vec3<u32>,
     let xtok = t * (rows / lora) * gpr * 32u;
     let sub = lid / 64u;
     let lane = lid % 64u;
-    var row = wid.x * 4u + sub;
+    // Uniform loop over the workgroup's row quad, as in o_lora_a_m: the
+    // barriers below must be reached by every lane (FXC X3663).
+    var wrow = wid.x * 4u;
     loop {
-        if (row >= rows) { break; }
+        if (wrow >= rows) { break; }
+        let row = wrow + sub;
+        let in_range = row < rows;
         let span = gpr * 32u;
         let xoff = xtok + (row / lora) * span;
-        for (var j = lid; j < span; j = j + 256u) { obt_xs[j] = q1x[xoff + j]; }
-        if (lane < 32u) {
-            let pr = unpack2x16float(q1w[params_w + row]);
-            obt_lad[sub * 32u + lane] = exp2(pr.x + f32(lane) * pr.y);
+        if (in_range) {
+            for (var j = lid; j < span; j = j + 256u) { obt_xs[j] = q1x[xoff + j]; }
+            if (lane < 32u) {
+                let pr = unpack2x16float(q1w[params_w + row]);
+                obt_lad[sub * 32u + lane] = exp2(pr.x + f32(lane) * pr.y);
+            }
         }
         workgroupBarrier();
         var acc = 0.0;
-        var g = lane;
-        loop {
-            if (g >= gpr) { break; }
-            let bit = g * 5u;
-            let cb = codes_b + row * cstride + (bit >> 3u);
-            let sh = bit & 7u;
-            var cv = q4tp_byte(cb);
-            if (sh > 3u) { cv = cv | (q4tp_byte(cb + 1u) << 8u); }
-            let scale = obt_lad[sub * 32u + ((cv >> sh) & 31u)];
-            let base = (row * gpr + g) * 4u;
-            let xb = g * 32u;
-            var gsum = 0.0;
-            for (var k = 0u; k < 4u; k = k + 1u) {
-                let w = q1w[base + k];
-                let x8 = xb + 8u * k;
-                gsum = gsum + (f32(w & 0xFu) - 8.0) * obt_xs[x8]
-                     + (f32((w >> 4u) & 0xFu) - 8.0) * obt_xs[x8 + 1u]
-                     + (f32((w >> 8u) & 0xFu) - 8.0) * obt_xs[x8 + 2u]
-                     + (f32((w >> 12u) & 0xFu) - 8.0) * obt_xs[x8 + 3u]
-                     + (f32((w >> 16u) & 0xFu) - 8.0) * obt_xs[x8 + 4u]
-                     + (f32((w >> 20u) & 0xFu) - 8.0) * obt_xs[x8 + 5u]
-                     + (f32((w >> 24u) & 0xFu) - 8.0) * obt_xs[x8 + 6u]
-                     + (f32((w >> 28u) & 0xFu) - 8.0) * obt_xs[x8 + 7u];
+        if (in_range) {
+            var g = lane;
+            loop {
+                if (g >= gpr) { break; }
+                let bit = g * 5u;
+                let cb = codes_b + row * cstride + (bit >> 3u);
+                let sh = bit & 7u;
+                var cv = q4tp_byte(cb);
+                if (sh > 3u) { cv = cv | (q4tp_byte(cb + 1u) << 8u); }
+                let scale = obt_lad[sub * 32u + ((cv >> sh) & 31u)];
+                let base = (row * gpr + g) * 4u;
+                let xb = g * 32u;
+                var gsum = 0.0;
+                for (var k = 0u; k < 4u; k = k + 1u) {
+                    let w = q1w[base + k];
+                    let x8 = xb + 8u * k;
+                    gsum = gsum + (f32(w & 0xFu) - 8.0) * obt_xs[x8]
+                         + (f32((w >> 4u) & 0xFu) - 8.0) * obt_xs[x8 + 1u]
+                         + (f32((w >> 8u) & 0xFu) - 8.0) * obt_xs[x8 + 2u]
+                         + (f32((w >> 12u) & 0xFu) - 8.0) * obt_xs[x8 + 3u]
+                         + (f32((w >> 16u) & 0xFu) - 8.0) * obt_xs[x8 + 4u]
+                         + (f32((w >> 20u) & 0xFu) - 8.0) * obt_xs[x8 + 5u]
+                         + (f32((w >> 24u) & 0xFu) - 8.0) * obt_xs[x8 + 6u]
+                         + (f32((w >> 28u) & 0xFu) - 8.0) * obt_xs[x8 + 7u];
+                }
+                acc = acc + scale * gsum;
+                g = g + 64u;
             }
-            acc = acc + scale * gsum;
-            g = g + 64u;
         }
         obt_part[lid] = acc;
         workgroupBarrier();
@@ -17098,9 +17161,9 @@ fn bt_o_lora_a2(@builtin(workgroup_id) wid: vec3<u32>,
             workgroupBarrier();
             stride = stride >> 1u;
         }
-        if (lane == 0u) { q1y[t * rows + row] = obt_part[sub * 64u]; }
+        if (in_range && lane == 0u) { q1y[t * rows + row] = obt_part[sub * 64u]; }
         workgroupBarrier();
-        row = row + nwg.x * 4u;
+        wrow = wrow + nwg.x * 4u;
     }
 }
 
@@ -23182,7 +23245,13 @@ fn init(dev: usize) -> Result<Ctx, String> {
     // 33 152 B = the stride-257 attend kernels' workgroup footprint.
     // Adreno/Mali/wgpu-Metal report 32 768 — there only the stride-129
     // (hd <= 128) kernels are created.
-    let big_attend = limits.max_compute_workgroup_storage_size >= 33_152;
+    // DX12 is the exception to "the limit is the hardware's": wgpu's DX12
+    // backend hands HLSL to FXC at shader model 5.1, whose per-group shared
+    // memory ceiling is 32 768 B no matter what the adapter reports, so the
+    // 33 152 B stride-257 kernel cannot compile there (X4586) and the 16-lane
+    // / stride-129 twins take its place.
+    let big_attend = limits.max_compute_workgroup_storage_size >= 33_152
+        && adapter_info.backend != wgpu::Backend::Dx12;
     let wg_storage = limits.max_compute_workgroup_storage_size;
     // GPU timestamps (CMF_GPU_TS=1): ask for the query features when the
     // adapter has them — the frame profiler below is the only consumer.
@@ -23436,7 +23505,15 @@ fn init(dev: usize) -> Result<Ctx, String> {
     let zero_wg = match std::env::var("CMF_WGPU_NOZERO").as_deref() {
         Ok("1") => false,
         Ok("0") => true,
-        _ => !(info.backend == wgpu::Backend::Metal && !info.name.starts_with("Apple")),
+        // DX12 joins the non-Apple Metal GPUs here: wgpu's zeroing is one HLSL
+        // statement (`arr = (float[8224])0;`), and FXC — the compiler wgpu
+        // uses on DX12 whenever dxcompiler.dll is absent — expands it into a
+        // store per element. A 32 KB workgroup array then costs 8224 stores to
+        // compile, and one such kernel took FXC 7 minutes on the RTX 5090
+        // test box. The kernels write their workgroup arrays before reading
+        // them (the same argument the Metal branch carries).
+        _ => !(info.backend == wgpu::Backend::Metal && !info.name.starts_with("Apple"))
+            && info.backend != wgpu::Backend::Dx12,
     };
     ZERO_WG.store(zero_wg, std::sync::atomic::Ordering::Relaxed);
     if let Some(e) = pollster::block_on(msc.pop()) {
@@ -24335,7 +24412,13 @@ fn init(dev: usize) -> Result<Ctx, String> {
                     Some((p, l))
                 }
             };
-            let part_g = if std::env::var("CMF_ATTEND_XG").as_deref() == Ok("0") {
+            // 44 KB of workgroup memory. FXC on DX12 caps a group at 32 KB
+            // (X4586), so there the geometry layers attend with gqa_attend_x /
+            // gqa_attend_part_x. DX12 only, not `!big_attend`: Metal reports
+            // 32 KB as well and builds and runs this kernel all the same.
+            let part_g = if info.backend == wgpu::Backend::Dx12
+                || std::env::var("CMF_ATTEND_XG").as_deref() == Ok("0")
+            {
                 None
             } else {
                 let sg = device.push_error_scope(wgpu::ErrorFilter::Validation);
