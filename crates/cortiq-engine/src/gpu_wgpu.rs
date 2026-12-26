@@ -24412,11 +24412,13 @@ fn init(dev: usize) -> Result<Ctx, String> {
                     Some((p, l))
                 }
             };
-            // 44 KB of workgroup memory: like `big_attend`, it cannot exist
-            // where the compiler caps a group at 32 KB (FXC on DX12 — X4586),
-            // and the geometry layers then attend with gqa_attend_x /
-            // gqa_attend_part_x instead.
-            let part_g = if !big_attend || std::env::var("CMF_ATTEND_XG").as_deref() == Ok("0") {
+            // 44 KB of workgroup memory. FXC on DX12 caps a group at 32 KB
+            // (X4586), so there the geometry layers attend with gqa_attend_x /
+            // gqa_attend_part_x. DX12 only, not `!big_attend`: Metal reports
+            // 32 KB as well and builds and runs this kernel all the same.
+            let part_g = if info.backend == wgpu::Backend::Dx12
+                || std::env::var("CMF_ATTEND_XG").as_deref() == Ok("0")
+            {
                 None
             } else {
                 let sg = device.push_error_scope(wgpu::ErrorFilter::Validation);
