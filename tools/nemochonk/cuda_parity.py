@@ -1,7 +1,7 @@
 """Bitwise V100 comparison with the reference kernels: cuda_parity.py OLD.cu NEW.cu.
 
 Run on an idle V100 with Python 3.9+ and CUDA 12 NVRTC + driver (no nvcc).
-Use the pre-batching nemochonk.cu as OLD and the batched implementation as NEW.
+Use either pre-batching or batched nemochonk.cu as OLD and the tiled argmax version as NEW.
 Only use trusted source files: the test compiles and launches both kernels.
 """
 
@@ -20,9 +20,11 @@ def kernels(src, tag):
 
     router = src[end("nc_span_ladder"):end("nc_router_topk_jobs")]
     pick = src[src.rindex('extern "C"', 0, end("nc_pick_chance")):end("nc_pick_chance")]
+    argmax = src[end("nc_pick_chance"):end("nc_argmax_rows")]
     return (router.replace("nc_best_lane", tag + "_lane")
             .replace("nc_router_topk_jobs", tag + "_router") + "\n"
-            + pick.replace("nc_pick_chance", tag + "_pick"))
+            + pick.replace("nc_pick_chance", tag + "_pick")
+            + argmax.replace("nc_argmax_", tag + "_argmax_"))
 
 
 def check(rc):
@@ -54,7 +56,7 @@ def compile_kernels(old, new):
     return buf
 
 
-def test(cu, ptx):
+def test(cu, ptx, old_batched):
     module = c.c_void_p()
     check(cu.cuModuleLoadData(c.byref(module), ptx))
 
@@ -63,12 +65,13 @@ def test(cu, ptx):
         check(cu.cuModuleGetFunction(c.byref(f), module, name.encode()))
 
         def bind(n, *args):
+            grid = n if isinstance(n, tuple) else (n, 1)
             values = [c.c_float(x) if isinstance(x, float) else c.c_int(x) if isinstance(x, int) else x
                       for x in args]
             params = (c.c_void_p * len(values))(*(c.addressof(v) for v in values))
             # Keep the argument storage alive and out of the timed section.
             def launch(stream=None, keep=values):
-                check(cu.cuLaunchKernel(f, n, 1, 1, threads, 1, 1, 0, stream, params, None))
+                check(cu.cuLaunchKernel(f, *grid, 1, threads, 1, 1, 0, stream, params, None))
             return launch
 
         return bind
@@ -131,7 +134,7 @@ def test(cu, ptx):
 
     rng = random.Random(42)
     vocab = 262144
-    x, bias = alloc(8 * vocab * 4), alloc(1024 * 4)
+    x, bias = alloc(8 * (vocab + 1) * 4), alloc(1024 * 4)
     # HyJob in nemochonk.cu: 5 u64 + 8 four-byte fields + u64.
     job = 80
     tab = alloc(1024 * job)
@@ -171,9 +174,46 @@ def test(cu, ptx):
             if e == 512 and mode == 0 and k == 10 and score == 0 and n in (1, 2, 3, 4, 8):
                 compare(f"router E=512 k=10 n={n}", calls[:1], calls[1:])
     print(f"router: {count} cases bitwise equal (IDs, weights, both job tables)")
+    old_max = function("old_argmax_rows", 1024)
+    small = function("new_argmax_rows", 1024)
+    parts = function("new_argmax_parts", 256)
+    finish = function("new_argmax_finish", 128)
+    # Reuse the tail of the output buffer exactly as the engine does.
+    scratch = offset(out[1], 16 * 8)
+    count = 0
+    for v in [1, 997, 4097, 65535, 65536, 65537, vocab, vocab + 1]:
+        tiles = (v + 2047) // 2048
+        for special in (False, True):
+            if special:
+                nan, inf = float("nan"), float("inf")
+                logits = array("f", [nan]) * (8 * v)
+                # All NaNs; sole valid -inf; ties including signed zeros; partial last tile.
+                logits[2 * v - 1] = -inf
+                for r, a, b in [(2, -0.0, 0.0), (3, inf, inf), (4, -inf, -inf), (5, 7, 7)]:
+                    logits[r * v + min(2047, v - 1)] = a
+                    logits[r * v + v - 1] = b
+                logits[7 * v - 1] = 9
+                logits[7 * v] = 3
+            else:
+                logits = array("f", (rng.uniform(-6, 6) for _ in range(8 * v)))
+            upload(x, logits)
+            for n in range(1, 9):
+                for p in out:
+                    check(cu.cuMemsetD8_v2(p, 0, c.c_size_t(32)))
+                old_calls = [old_max(n, x, out[0], n, v)]
+                new_calls = ([small(n, x, out[1], n, v)] if v < 65536 else
+                             [parts((tiles, n), x, scratch, v), finish(n, scratch, out[1], tiles)])
+                for call in old_calls + new_calls:
+                    call()
+                if read(out[0], 32) != read(out[1], 32):
+                    raise ValueError(f"argmax mismatch {v=} {n=} {special=}")
+                count += 1
+                if not special and v == vocab and n in (1, 2, 4, 8):
+                    compare(f"argmax vocab={v} n={n}", old_calls, new_calls)
+    print(f"argmax: {count} cases bitwise equal")
     ids = alloc(32)
     before, after = (function(tag + "_pick", 1024) for tag in ("old", "new"))
-    for v in [1, 997, 1025, vocab]:
+    for v in [1, 997, 1025, 4097, vocab, vocab + 1]:
         picks = array("I", ((r * 319 + v - 1) % v for r in range(8)))
         logits = array("f", (rng.uniform(-6, 6) for _ in range(8 * v)))
         for r, t in enumerate(picks):
@@ -185,6 +225,8 @@ def test(cu, ptx):
                 check(cu.cuMemsetD8_v2(p, 0, c.c_size_t(32)))
             old_calls = [before(1, offset(x, r * v * 4), offset(ids, r * 4), offset(out[0], r * 4), v)
                          for r in range(n)]
+            if old_batched:
+                old_calls = [before(n, x, ids, out[0], v)]
             new_calls = [after(n, x, ids, out[1], v)]
             for call in old_calls + new_calls:
                 call()
@@ -192,7 +234,7 @@ def test(cu, ptx):
                 raise ValueError(f"pick mismatch {v=} {n=}")
             if v == vocab and n in (1, 2, 4, 8):
                 compare(f"pick vocab={v} n={n}", old_calls, new_calls)
-    print("pick: 32 cases bitwise equal")
+    print("pick: 48 cases bitwise equal")
 
 
 if __name__ == "__main__":
@@ -200,12 +242,13 @@ if __name__ == "__main__":
     parser.add_argument("old", type=Path)
     parser.add_argument("new", type=Path)
     args = parser.parse_args()
-    ptx = compile_kernels(args.old.read_text(), args.new.read_text())
+    old = args.old.read_text()
+    ptx = compile_kernels(old, args.new.read_text())
     cu = c.CDLL("libcuda.so.1")
     ctx = c.c_void_p()
     check(cu.cuInit(0))
     check(cu.cuCtxCreate_v2(c.byref(ctx), 0, 0))
     try:
-        test(cu, ptx)
+        test(cu, ptx, "row[ids[r]]" in kernels(old, "old"))
     finally:
         check(cu.cuCtxDestroy_v2(ctx))
