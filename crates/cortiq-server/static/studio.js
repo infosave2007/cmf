@@ -666,6 +666,7 @@ const studio = (() => {
     if (st.includes("loading")) label = t("make.loading");
     else if (st.includes("transcribing")) label = t("make.stageTranscribing");
     else if (st.includes("text encoder")) label = t("make.stageText");
+    else if (st.includes("reading")) label = t("make.stageReading");
     else if (st.includes("encoding")) label = t("make.stageEncoding");
     else if (st.includes("decoding")) label = t("make.stageDecoding");
     else if (st.includes("saving")) label = t("make.stageSaving");

@@ -31,8 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - NemoChonk on CUDA: speed up expert selection, score MTP drafts in a batch, and estimate their cost from the
-  conversations actually being checked. On Volta, grouped Q4 experts reuse each token's input planes. Routing
-  profile checkpoints are written in the background.
+  conversations actually being checked. On Volta, grouped Q4 experts reuse each token's input planes, and a card gets only the
+  experts it holds. The best token of a draft is searched for in tiles. Routing profile checkpoints are written in the background.
 - CUDA, GLM-5.4 and Ling-3.3-flash: an expert without a place on the card is computed from the bytes of the file as they come over the
   bus, in a prompt as well as in a step, and is no longer laid out anew first; the router and the look ahead at the next one share a
   launch. Ling-3.3-flash's 2-bit file on a 96 GB card: a step 22 -> 16.5 ms.
@@ -50,6 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   layer, and the arenas of all the cards are filled evenly. On four Tesla V100 `q4tp` writes code at 40.9 tok/s for 33.2 without drafts and
   67.0 with them, `q2tp` 42.9 and 47.8. The routing, the field-wise layers, the hyper-connections' norms and the pooling before the sparse
   attention's index have kernels of their own for one row.
+- CUDA, Hy4.1-flash on one card gains from the same kernels, and up to 2,048 positions a step is recorded once as a CUDA graph and
+  replayed. On an RTX PRO 6000 `q4tp` without drafts: 55.8 -> 69 tok/s, past 2,048 positions 52.6 -> 57.4. With drafts, sampled at 0.9:
+  a story 55.7 -> 67.3, Russian prose 54.6 -> 67.2, new code 97 -> 106, code to print again with a change 194 -> 214.
 - The web panel's studio: a job shows its stage, the time left, the model and the card it runs on; before the start, whether the job
   fits the free memory of the card and the machine. On several cards a job goes to the one with the most free memory
   (`CMF_MEDIA_CUDA_DEVICE`).

@@ -637,8 +637,8 @@ fn out_paths(input: &[String], output: &str) -> anyhow::Result<Vec<PathBuf>> {
 /// A stage of the engine in the page's words.
 fn page_stage(stage: &str) -> &'static str {
     match stage {
-        "resize" | "encode" => "encoding",
-        "dit" => "generating",
+        "resize" | "encode" => "reading",
+        "dit" => "upscale",
         "decode" => "decoding",
         _ => "saving",
     }
