@@ -557,6 +557,18 @@ pub fn tell_the_page(stage: &str, at: usize, of: usize) {
     }
 }
 
+/// This process is a job of a server's page.
+pub fn for_a_page() -> bool {
+    var(LEASH).is_some()
+}
+
+/// Tell the page which phase a silent job has entered.
+pub fn tell_the_stage(stage: &str) {
+    if var(LEASH).is_some() {
+        eprintln!("[cortiq:stage] {stage}");
+    }
+}
+
 /// Where the results go when nobody says it.
 fn cache() -> PathBuf {
     let base = if cfg!(windows) {

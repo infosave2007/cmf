@@ -50,6 +50,12 @@ pub struct Report {
     /// The command's own word for what it does now, and how far it is.
     #[serde(default)]
     pub stage: String,
+    /// Optional human-readable detail line for the current stage.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    /// Device selected for this job (e.g. "GPU 3 · Tesla V100-SXM2-32GB").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     #[serde(default)]
     pub at: usize,
     #[serde(default)]
@@ -170,6 +176,8 @@ impl Jobs {
             state: State::Waiting,
             values: work.values.clone(),
             stage: String::new(),
+            detail: String::new(),
+            device: None,
             at: 0,
             of: 0,
             seconds: 0.0,
@@ -236,15 +244,29 @@ impl Jobs {
         own.then(|| self.dir.join(id).join(name))
     }
 
-    pub fn cancel(&self, id: &str) -> bool {
+    pub fn cancel(&self, id: &str) -> Option<Report> {
         let mut line = hold(&self.line);
-        let Some(job) = line.known.get(id).cloned() else { return false };
+        let Some(job) = line.known.get(id).cloned() else {
+            drop(line);
+            return self.look(id).map(|(r, _)| r);
+        };
+        let state = hold(&job.report).state;
+        if over(state) {
+            return Some(job.report());
+        }
         job.cancel.store(true, Ordering::SeqCst);
         if let Some(i) = line.waiting.iter().position(|j| Arc::ptr_eq(j, &job)) {
             line.waiting.remove(i);
             job.end(State::Cancelled, Vec::new(), None);
+            clean_outputs(&job.dir);
+            return Some(job.report());
         }
-        true
+        if state == State::Running {
+            let mut r = hold(&job.report);
+            r.stage = "cancelling".into();
+            r.detail.clear();
+        }
+        Some(job.report())
     }
 
     /// End what runs and take no more: the server closes.
@@ -292,8 +314,18 @@ impl Jobs {
                     line = self.bell.wait(line).unwrap_or_else(|e| e.into_inner());
                 }
             };
+            if job.cancel.load(Ordering::SeqCst) {
+                job.end(State::Cancelled, Vec::new(), None);
+                clean_outputs(&job.dir);
+                hold(&self.line).running = None;
+                continue;
+            }
             *hold(&job.began) = Some(Instant::now());
-            hold(&job.report).state = State::Running;
+            {
+                let mut r = hold(&job.report);
+                r.state = State::Running;
+                r.stage = "loading".into();
+            }
             let done = self.run(&job);
             let cancelled = job.cancel.load(Ordering::SeqCst);
             match done {
@@ -307,9 +339,13 @@ impl Jobs {
                 }
                 Err(e) if !cancelled => {
                     tracing::warn!("{}: {e}", hold(&job.report).maker);
+                    clean_outputs(&job.dir);
                     job.end(State::Failed, Vec::new(), Some(e));
                 }
-                _ => job.end(State::Cancelled, Vec::new(), None),
+                _ => {
+                    clean_outputs(&job.dir);
+                    job.end(State::Cancelled, Vec::new(), None);
+                }
             }
             hold(&self.line).running = None;
         }
@@ -317,12 +353,28 @@ impl Jobs {
 
     /// Run the command of a job to its end; the files it leaves.
     fn run(&self, job: &Arc<Job>) -> Result<Vec<Output>, String> {
+        let (cuda_card, dev_label) = super::resources::pick_device_for_job();
+        {
+            let mut r = hold(&job.report);
+            if !job.cancel.load(Ordering::SeqCst) {
+                r.stage = "loading".into();
+            }
+            r.device = dev_label;
+        }
         let mut cmd = Command::new(&self.tools.program);
         cmd.args(&job.work.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         for k in &self.tools.clear {
             cmd.env_remove(k);
         }
         cmd.envs(self.tools.set.iter().map(|(k, v)| (k, v)));
+        if let Some(card) = cuda_card {
+            cmd.env("CMF_CUDA_DEVICES", card.to_string()).env("CMF_CUDA_DEVICE", card.to_string());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", self.tools.program.display()))?;
         // Held until the end: the command ends when its server is gone.
         let line = child.stdin.take();
@@ -354,13 +406,32 @@ impl Jobs {
     fn finish(&self, job: &Job) -> Result<Vec<Output>, String> {
         let at = |n: &str| job.dir.join(n);
         if at("object.ply").is_file() {
+            if !job.cancel.load(Ordering::SeqCst) {
+                let mut r = hold(&job.report);
+                r.stage = "saving".into();
+                r.at = 0;
+                r.of = 0;
+                r.detail.clear();
+            }
             splat::convert(&at("object.ply"), &at("object.splat")).map_err(|e| format!("object.ply: {e}"))?;
         }
         if let Some(ffmpeg) = self.tools.ffmpeg.as_ref().filter(|_| at("clip.avi").is_file()) {
+            if !job.cancel.load(Ordering::SeqCst) {
+                let mut r = hold(&job.report);
+                r.stage = "encoding".into();
+                r.at = 0;
+                r.of = 0;
+                r.detail.clear();
+            }
             let mut c = Command::new(ffmpeg);
             c.args(["-v", "error", "-nostdin", "-y", "-i"]).arg(at("clip.avi"));
             c.args(["-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]);
             c.arg(at("clip.mp4")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                c.process_group(0);
+            }
             let ok = c.spawn().and_then(|mut c| wait(&mut c, &job.cancel)).is_ok_and(|s| s.is_some_and(|s| s.success()));
             if !ok {
                 // The page plays the .avi itself.
@@ -413,6 +484,17 @@ fn alike(maker: &str, values: &Map<String, Value>) -> String {
     json!([maker, of("size"), of("steps"), of("count"), of("seconds"), of("scale")]).to_string()
 }
 
+/// Remove partial or generated output files left behind by a failed/cancelled
+/// job, preserving `job.json` and uploaded `given-*` inputs.
+fn clean_outputs(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name != REPORT && !name.starts_with(super::GIVEN) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// None: the job was cancelled and the process ended.
 fn wait(child: &mut Child, cancel: &AtomicBool) -> std::io::Result<Option<ExitStatus>> {
     loop {
@@ -420,12 +502,39 @@ fn wait(child: &mut Child, cancel: &AtomicBool) -> std::io::Result<Option<ExitSt
             return Ok(Some(s));
         }
         if cancel.load(Ordering::SeqCst) {
+            #[cfg(unix)]
+            {
+                let pgid = -(child.id() as libc::pid_t);
+                // Give the process group a brief window for clean CUDA teardown.
+                unsafe { libc::kill(pgid, libc::SIGTERM) };
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_millis(300) {
+                    if child.try_wait()?.is_some() {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                unsafe { libc::kill(pgid, libc::SIGKILL) };
+            }
             let _ = child.kill();
             child.wait()?;
             return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(40));
     }
+}
+
+/// Parse an explicit `[cortiq:stage] <stage>` line (with optional `| <detail>`).
+fn stage_marker(line: &str) -> Option<(String, String)> {
+    let rest = line.strip_prefix("[cortiq:stage]")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let (stage, detail) = match rest.split_once('|') {
+        Some((s, d)) => (s.trim(), d.trim()),
+        None => (rest, ""),
+    };
+    (!stage.is_empty()).then(|| (stage.to_string(), detail.to_string()))
 }
 
 /// Read what a command says: the last lines are kept, the progress goes to
@@ -437,10 +546,29 @@ fn listen(mut from: Box<dyn Read + Send>, job: &Job, said: &Mutex<VecDeque<Strin
         if text.is_empty() {
             return;
         }
-        if let Some((stage, at, of)) = progress(&text) {
-            let mut r = hold(&job.report);
-            (r.stage, r.at, r.of) = (stage, at, of);
+        if let Some((stage, detail)) = stage_marker(&text) {
+            if !job.cancel.load(Ordering::SeqCst) {
+                let mut r = hold(&job.report);
+                r.stage = stage;
+                r.at = 0;
+                r.of = 0;
+                r.detail = detail;
+            }
             return;
+        }
+        if let Some((stage, at, of)) = progress(&text) {
+            if !job.cancel.load(Ordering::SeqCst) {
+                let mut r = hold(&job.report);
+                (r.stage, r.at, r.of) = (stage, at, of);
+                r.detail = text;
+            }
+            return;
+        }
+        if text.contains("Opened CMF v2:") && !job.cancel.load(Ordering::SeqCst) {
+            let mut r = hold(&job.report);
+            if r.stage.is_empty() {
+                r.stage = "loading".into();
+            }
         }
         let mut s = hold(said);
         if s.len() == 60 {
@@ -605,15 +733,58 @@ mod tests {
             let j = jobs(dir.path());
             let t = Instant::now();
             let (a, b, c) = (start(&j, "exec sleep 30"), start(&j, "exec sleep 30"), start(&j, "exec sleep 30"));
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(j.cancel(&b) && j.cancel(&a));
+            std::thread::sleep(Duration::from_millis(120));
+            let cb = j.cancel(&b).expect("waiting job cancel returns report");
+            assert_eq!(cb.state, State::Cancelled);
+            let ca = j.cancel(&a).expect("running job cancel returns report");
+            assert_eq!(ca.stage, "cancelling");
             assert_eq!(end(&j, &b).state, State::Cancelled);
             assert_eq!(end(&j, &a).state, State::Cancelled);
+            assert_eq!(j.cancel(&a).expect("repeat cancel is idempotent").state, State::Cancelled);
+            assert!(j.cancel("00000000000000000000000000000000").is_none());
             j.close();
             assert_eq!(end(&j, &c).state, State::Cancelled);
             assert!(t.elapsed() < Duration::from_secs(10));
             let (id, d) = j.folder().unwrap();
             assert!(j.add(id, d, "m".into(), Kind::Music, Work { args: Vec::new(), values: Map::new() }).is_err());
+        }
+
+        #[test]
+        fn stage_markers_update_report_and_cancel_cleans_partial_outputs_and_children() {
+            let dir = tempfile::tempdir().unwrap();
+            let j = jobs(dir.path());
+            let pid_file = dir.path().join("grandchild.pid");
+            let script = format!(
+                "echo '[cortiq:stage] transcribing | audio 7s' >&2; \
+                 printf partial > $OUT/picture.png; \
+                 printf keep > $OUT/given-1.png; \
+                 (sleep 30) & echo $! > {}; \
+                 wait",
+                pid_file.display()
+            );
+            let id = start(&j, &script);
+            let t = Instant::now();
+            while !pid_file.exists() || j.look(&id).unwrap().0.stage != "transcribing" {
+                assert!(t.elapsed() < Duration::from_secs(5), "{:?}", j.look(&id));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(j.look(&id).unwrap().0.detail, "audio 7s");
+            let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+            assert_eq!(j.cancel(&id).unwrap().stage, "cancelling");
+            assert_eq!(end(&j, &id).state, State::Cancelled);
+            let job_dir = j.dir.join(&id);
+            assert!(!job_dir.join("picture.png").exists(), "partial output must be cleaned");
+            assert!(job_dir.join("given-1.png").exists(), "input file must be kept");
+            assert!(job_dir.join("job.json").exists(), "job report must be kept");
+            // Wait briefly for OS to reap killed grandchild.
+            let t2 = Instant::now();
+            while t2.elapsed() < Duration::from_secs(2) {
+                if unsafe { libc::kill(pid, 0) } != 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "grandchild process must be killed with process group");
         }
     }
 }

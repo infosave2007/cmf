@@ -1529,7 +1529,7 @@ fn te_stream(
 /// sequence (`workgroup_id.z · nseq`), and keys past the sequence masked.
 /// Bindings: 0 panel (f16), 1 panel (vec4<f16>), 2 output (vec4<u32>),
 /// 3 `FP`.
-fn vit_flash_src(f: FlashCfg, hd: u32) -> Option<String> {
+pub(super) fn vit_flash_src(f: FlashCfg, hd: u32) -> Option<String> {
     use std::fmt::Write;
     let (nw, bc) = (f.nw, f.bc);
     if nw == 0 || bc == 0 || !bc.is_multiple_of(16) || nw * 32 > 1024 || !(hd == 64 || hd == 128) {
@@ -1722,7 +1722,7 @@ fn vit_flash_src(f: FlashCfg, hd: u32) -> Option<String> {
 }
 
 /// Workgroup-shared bytes of `vit_flash`.
-fn vit_flash_shared(f: FlashCfg, hd: u32) -> u32 {
+pub(super) fn vit_flash_shared(f: FlashCfg, hd: u32) -> u32 {
     2 * f.bc * (hd + 8) * 2 + f.nw * 16 * f.bc * 4 + f.nw * 16 * (f.bc + 8) * 2 + f.nw * 32 * 4 + 16
 }
 

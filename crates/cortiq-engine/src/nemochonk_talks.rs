@@ -182,6 +182,8 @@ static COST: Mutex<[DraftCost; 2]> = Mutex::new([DraftCost::NONE, DraftCost::MAN
 #[derive(Default)]
 struct Last {
     open: Vec<(u64, Seg, usize, bool)>,
+    /// Which cost model chose these drafts, even after all but one conversation have drawn.
+    several: bool,
     /// When its check began, and what it had: rows, drafts of the draft layer and their milliseconds, tokens so far.
     began: Option<Instant>,
     rows: usize,
@@ -246,9 +248,9 @@ fn settle<S: Stack>(q: &Lines, d: &mut S, last: &mut Last, m: &S::M<'_>, wait: b
             free_seats(d, [seq]);
         }
         if last.open.is_empty() && let Some(t) = last.began.take() {
-            let (ms, several) = (t.elapsed().as_secs_f32() * 1e3, talks() > 1);
-            if last.drafts > 0 || several {
-                COST.lock().unwrap()[several as usize].add(last.rows, ms, last.drafts, last.draft_ms, last.tokens);
+            if last.drafts > 0 || last.several {
+                let ms = t.elapsed().as_secs_f32() * 1e3;
+                COST.lock().unwrap()[last.several as usize].add(last.rows, ms, last.drafts, last.draft_ms, last.tokens);
             }
         }
     }
@@ -274,7 +276,6 @@ fn rounds<S: Stack>(q: &Lines, d: &mut S, last: &mut Last, m: &S::M<'_>) {
 }
 
 fn round<S: Stack>(d: &mut S, last: &mut Last, m: &S::M<'_>, mut batch: Vec<Round>) -> Res<Vec<Result<Check, No>>> {
-    let several = talks() > 1;
     let most = rows();
     // who has given more drafts than there is room for gives the last ones up
     while batch.iter().map(|r| r.ids.len()).sum::<usize>() > most {
@@ -296,6 +297,8 @@ fn round<S: Stack>(d: &mut S, last: &mut Last, m: &S::M<'_>, mut batch: Vec<Roun
         }
     }
     seats::hold(d.seats().held());
+    // Only conversations in this check share its cost, not idle slots or requests without a seat.
+    let several = seat.iter().flatten().count() > 1;
     // the draft layer's, one more for each of them as long as it is likely enough to hold
     let (row, draft, step) = COST.lock().unwrap()[several as usize].shares();
     let go_on = (row + draft) / 0.75;
@@ -361,7 +364,7 @@ fn round<S: Stack>(d: &mut S, last: &mut Last, m: &S::M<'_>, mut batch: Vec<Roun
     let (picks, logits) = d.check(m, &segs, &ids, greedy)?;
     let vocab = m.vocab();
     let reading = std::mem::take(&mut last.reading);
-    *last = Last { open: Vec::new(), began: Some(began), rows: ids.len(), drafts: drafted, draft_ms, tokens: 0, reading };
+    *last = Last { open: Vec::new(), several, began: Some(began), rows: ids.len(), drafts: drafted, draft_ms, tokens: 0, reading };
     for (at, (seg, &i)) in segs.iter().zip(&whose).enumerate() {
         let r = &mut batch[i];
         let logits = logits.part(seg.row * vocab, seg.n * vocab);
@@ -740,6 +743,7 @@ mod tests {
         marks: Vec<(u64, usize)>,
         snap: Vec<(Vec<u64>, usize)>,
         reading: bool,
+        draft_chance: f32,
         /// The rows of the prompts read together, pass by pass.
         passes: Vec<Vec<usize>>,
     }
@@ -768,7 +772,7 @@ mod tests {
         type M<'a> = Toy;
         fn build(_: &Toy) -> Res<Self> {
             let (n, pool) = (seats(), CTX * 2);
-            Ok(Self { seats: Seats::new(n, pool, CTX), keys: vec![0; pool], state: vec![(0, 0); n], marks: vec![(0, 0); n], snap: Vec::new(), reading: false, passes: Vec::new() })
+            Ok(Self { seats: Seats::new(n, pool, CTX), keys: vec![0; pool], state: vec![(0, 0); n], marks: vec![(0, 0); n], snap: Vec::new(), reading: false, draft_chance: 0.9, passes: Vec::new() })
         }
         fn seats(&mut self) -> &mut Seats {
             &mut self.seats
@@ -801,7 +805,7 @@ mod tests {
         }
         /// Right every second time.
         fn draft(&mut self, _: &Toy, rows: &[Draft]) -> Res<Vec<(u32, f32)>> {
-            Ok(rows.iter().map(|r| ((r.token * 7 + r.pos as u32) % VOCAB as u32, 0.9)).collect())
+            Ok(rows.iter().map(|r| ((r.token * 7 + r.pos as u32) % VOCAB as u32, self.draft_chance)).collect())
         }
         fn check(&mut self, _: &Toy, segs: &[Seg], ids: &[u32], greedy: bool) -> Res<(Vec<u32>, LogitRows)> {
             assert!(ids.len() <= rows(), "{} rows", ids.len());
@@ -885,6 +889,37 @@ mod tests {
         for i in from..text.len() {
             assert_eq!(text[i], next(state, &text[..i]), "conversation {seq}, token {i} of {}", text.len());
             state = mix(state, text[i]);
+        }
+    }
+
+    #[test]
+    fn draft_cost_counts_only_conversations_that_reach_the_check() {
+        let _alone = seats::SEATED.lock().unwrap_or_else(|e| e.into_inner());
+        if talks() < 2 {
+            return;
+        }
+        for (asked, seated) in [(1, 1), (2, 1), (2, 2)] {
+            let mut d = Desk::build(&Toy).unwrap();
+            d.draft_chance = 0.01; // below the price of a row, even on a warm card
+            let mut last = Last::default();
+            let mut batch = Vec::new();
+            for i in 0..asked {
+                let seq = 9500 + i as u64;
+                if i < seated {
+                    let s = d.sit(&Toy, seq, true, 1, &[]).unwrap().unwrap();
+                    d.rows(s, d.seats.base(s), 0, &[4]);
+                }
+                batch.push(Round { seq, pos: 1, ids: vec![5], own: 3, fixed: false, greedy: true });
+            }
+            let out = round(&mut d, &mut last, &Toy, batch).unwrap();
+            assert_eq!(last.several, seated > 1);
+            assert_eq!(last.drafts, seated);
+            for result in &out[..seated] {
+                // Only a conversation alone is guaranteed the first draft.
+                assert_eq!(result.as_ref().unwrap().chances.len(), usize::from(seated == 1));
+            }
+            assert!(out[seated..].iter().all(|r| matches!(r, Err(No::Seat))));
+            seats::hold(Vec::new());
         }
     }
 

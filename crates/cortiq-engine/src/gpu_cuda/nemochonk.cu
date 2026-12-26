@@ -664,12 +664,13 @@ extern "C" __global__ void nc_gdp_conv_silu(const float* __restrict__ x_in, cons
 }
 
 // Fused Q/K/V depthwise causal conv1d + SiLU into one launch per GDP layer.
+// During a draft check also save the raw inputs for replay of the accepted prefix.
 // Grid: ((qd + kd + vd).div_ceil(256), 1), Block: 256.
 extern "C" __global__ void nc_gdp_conv_silu_qkv(
     const float* __restrict__ q_in, const float* __restrict__ qw, float* __restrict__ cq, float* __restrict__ q_out, int qd,
     const float* __restrict__ k_in, const float* __restrict__ kw, float* __restrict__ ck, float* __restrict__ k_out, int kd,
     const float* __restrict__ v_in, const float* __restrict__ vw, float* __restrict__ cv, float* __restrict__ v_out, int vd,
-    int n, int conv_k)
+    int n, int conv_k, float* __restrict__ tape_q, float* __restrict__ tape_k, float* __restrict__ tape_v)
 {
     PDL_PRO();
     const int g = blockIdx.x * blockDim.x + threadIdx.x;
@@ -678,13 +679,14 @@ extern "C" __global__ void nc_gdp_conv_silu_qkv(
     const float* cw;
     float* cs;
     float* out;
+    float* tape;
     int c, dim;
     if (g < qd) {
-        c = g; dim = qd; xin = q_in; cw = qw; cs = cq; out = q_out;
+        c = g; dim = qd; xin = q_in; cw = qw; cs = cq; out = q_out; tape = tape_q;
     } else if (g < qd + kd) {
-        c = g - qd; dim = kd; xin = k_in; cw = kw; cs = ck; out = k_out;
+        c = g - qd; dim = kd; xin = k_in; cw = kw; cs = ck; out = k_out; tape = tape_k;
     } else {
-        c = g - qd - kd; dim = vd; xin = v_in; cw = vw; cs = cv; out = v_out;
+        c = g - qd - kd; dim = vd; xin = v_in; cw = vw; cs = cv; out = v_out; tape = tape_v;
     }
     const int hist = conv_k - 1;
     const float* wc = cw + (size_t)c * conv_k;
@@ -697,6 +699,7 @@ extern "C" __global__ void nc_gdp_conv_silu_qkv(
 
     for (int t = 0; t < n; t++) {
         const float xv = xin[(size_t)t * dim + c];
+        if (tape) tape[(size_t)t * dim + c] = xv;
         float acc = xv * w[hist];
         for (int j = 0; j < hist; j++) acc += r[j] * w[j];
         for (int j = 0; j < hist - 1; j++) r[j] = r[j + 1];
@@ -1750,6 +1753,16 @@ extern "C" __global__ void nc_span_ladder(const u16* __restrict__ from, float2* 
     if (r < rows) lad[r] = make_float2(h2f(from[2 * r]), h2f(from[2 * r + 1]));
 }
 
+// Each lane owns a contiguous range, in increasing expert order. Only the score
+// needs a reduction: the first matching lane also owns the lowest id on ties.
+// NaN scores have already been replaced. Empty ranges follow every real one.
+__device__ __forceinline__ int nc_best_lane(float v) {
+    float best = v;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) best = fmaxf(best, __shfl_xor_sync(FULL, best, o));
+    return __ffs(__ballot_sync(FULL, v == best)) - 1;
+}
+
 // Sigmoid router + bias (logit or score space) + top-k + normalize * routed_scale.
 // Optionally populates decode `w1_act` and `w2_act` HyJob tables (when `w1_act != 0`).
 // Grid: (n, 1), Block: 256.
@@ -1785,43 +1798,28 @@ extern "C" __global__ void nc_router_topk_jobs(const float* __restrict__ logits,
     }
     __syncthreads();
 
+    const int width = (E + 255) >> 8;
+    const int begin = tid * width, end = min(begin + width, E);
+    const float empty = -__int_as_float(0x7f800000u);
     for (int p = 0; p < top_k; p++) {
-        int best_e = 0x7fffffff;
-        float best_sel = -1e38f;
-        for (int e = tid; e < E; e += blockDim.x) {
-            const float sv = sel_v[e];
-            if (best_e == 0x7fffffff || sv > best_sel || (sv == best_sel && e < best_e)) {
-                best_sel = sv;
+        int best_e = begin;
+        float best_sel = begin < E ? sel_v[begin] : empty;
+        for (int e = begin + 1; e < end; e++) {
+            if (sel_v[e] > best_sel) {
+                best_sel = sel_v[e];
                 best_e = e;
             }
         }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(FULL, best_sel, o);
-            const int oe = __shfl_xor_sync(FULL, best_e, o);
-            if (best_e == 0x7fffffff || (oe != 0x7fffffff && (ov > best_sel || (ov == best_sel && oe < best_e)))) {
-                best_sel = ov;
-                best_e = oe;
-            }
-        }
-        if (lane == 0) {
+        const int winner = nc_best_lane(best_sel);
+        if (lane == winner) {
             w_best[warp] = best_sel;
             e_best[warp] = best_e;
         }
         __syncthreads();
         if (warp == 0) {
-            float bv = (lane < nw) ? w_best[lane] : -1e38f;
-            int be = (lane < nw) ? e_best[lane] : 0x7fffffff;
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                const float ov = __shfl_xor_sync(FULL, bv, o);
-                const int oe = __shfl_xor_sync(FULL, be, o);
-                if (be == 0x7fffffff || (oe != 0x7fffffff && (ov > bv || (ov == bv && oe < be)))) {
-                    bv = ov;
-                    be = oe;
-                }
-            }
+            const int w = nc_best_lane(lane < nw ? w_best[lane] : empty);
             if (lane == 0) {
+                int be = e_best[w];
                 if (be < 0 || be >= E) be = p % E;
                 chosen_e[p] = be;
                 chosen_w[p] = sig_v[be];
@@ -1961,7 +1959,8 @@ extern "C" __global__ void __launch_bounds__(1024) nc_moe_group(
 // Group `nk = n * top_k` expert picks by expert ID (chunked up to `rmax` rows per job)
 // for NemoChonk small-batch / speculative MoE (`w1` fused 0x8000 clamped_relu2 -> dual bf16 planes -> `w2`).
 // `qsc_base`: 0, or where `w1` leaves the scales of its output as FP16 planes (`nc_q4_body`).
-// Grid: (1, 1), a thread a pick (at most 1024), each against the others: their number is small.
+// Grid: (1, 1), a thread a pick (at most 1024), rounded up to whole warps.
+// For WMMA, src[0] returns the number of jobs on this card, not a list of source indices.
 extern "C" __global__ void __launch_bounds__(1024) nc_moe_group_relu2(
     const int* __restrict__ pidx, int nk, int k, int E, int rmax, int jmax,
     const HyJob* __restrict__ w1_tab, const HyJob* __restrict__ w2_tab,
@@ -1972,11 +1971,12 @@ extern "C" __global__ void __launch_bounds__(1024) nc_moe_group_relu2(
 {
     PDL_PRO();
     __shared__ int key[1024], head[1024];
+    __shared__ u8 token[1024];
     const int i = threadIdx.x;
     if (i < nk) {
         const int e = pidx[i];
         key[i] = (e >= 0 && e < E) ? e : -1;
-        head[i] = 0;
+        if (!qsc_base) head[i] = 0;
     }
     __syncthreads();
     const int e = i < nk ? key[i] : -1;
@@ -1990,17 +1990,36 @@ extern "C" __global__ void __launch_bounds__(1024) nc_moe_group_relu2(
         }
         const int at = less + before;
         pos[i] = at;
-        src[at] = i / k;
-        head[at] = (before % rmax) == 0;
+        // All cards retain the same sorted output positions. Only the Volta
+        // first projection indexes the original token rows instead of copies.
+        if (qsc_base) {
+            token[at] = (u8)(i / k);
+        } else {
+            src[at] = i / k;
+            head[at] = (before % rmax) == 0;
+        }
     }
-    __syncthreads();
     int njobs = 0, j = 0;
     const int r0 = less + before;
-    for (int q = 0; q < nk; q++) {
-        njobs += head[q];
-        if (q < r0) j += head[q];
+    bool starts = e >= 0 && (before % rmax) == 0;
+    if (qsc_base) {
+        // Keep r0 global (peer writes and host misses share y2). Only the list
+        // of jobs is local, in pick order. W1 and W2 always move together.
+        starts = starts && w1_tab[e].rows > 0;
+        const int lane = i & 31;
+        const unsigned mask = __ballot_sync(FULL, starts);
+        if (lane == 0) head[i >> 5] = __popc(mask);
+        j = __popc(mask & ((1u << lane) - 1u));
     }
-    if (e >= 0 && (before % rmax) == 0 && j < jmax) {
+    __syncthreads();
+    const int end = qsc_base ? (int)blockDim.x >> 5 : nk;
+    const int rank = qsc_base ? i >> 5 : r0;
+    for (int q = 0; q < end; q++) {
+        njobs += head[q];
+        if (q < rank) j += head[q];
+    }
+    if (qsc_base && i == 0) src[0] = min(njobs, jmax);
+    if (starts && j < jmax) {
         const int nr = min(rmax, all - before);
         HyJob j1 = w1_tab[e];
         j1.blk0 = j * bpj_w1;
@@ -2011,7 +2030,16 @@ extern "C" __global__ void __launch_bounds__(1024) nc_moe_group_relu2(
             j1.res = qp1_base + (u64)r0 * exp_dim * 2;
             j1.ocf = qsc_base ? qsc_base + (u64)r0 * (exp_dim >> 5) * 4 : 0;
             j1.ystride = exp_dim;
-            j1.xoff = r0 * lat_dim;
+            if (qsc_base) {
+                // At most 4 rows per WMMA job, at most 16 source tokens.
+                unsigned ids = 0;
+#pragma unroll
+                for (int t = 0; t < 4; ++t)
+                    if (t < nr) ids |= (unsigned)token[r0 + t] << (8 * t);
+                j1.xoff = (int)ids;
+            } else {
+                j1.xoff = r0 * lat_dim;
+            }
             j1.nr = nr;
         }
         HyJob j2 = w2_tab[e];
@@ -2026,6 +2054,7 @@ extern "C" __global__ void __launch_bounds__(1024) nc_moe_group_relu2(
         w1_act[j] = j1;
         w2_act[j] = j2;
     }
+    if (qsc_base) return; // WMMA stops at src[0], even when a card has no work.
     for (int q = njobs + i; q < jmax; q += blockDim.x) {
         HyJob j1 = w1_tab[0], j2 = w2_tab[0];
         j1.rows = 0;
@@ -2039,44 +2068,42 @@ extern "C" __global__ void __launch_bounds__(1024) nc_moe_group_relu2(
     }
 }
 
-// The softmax share of value ids[0] in one row of logits. Grid: (1, 1), Block: 1024.
+// Softmax share of each row's pick. Grid: (n, 1), Block: 1024.
 extern "C" __global__ void __launch_bounds__(1024) nc_pick_chance(
     const float* __restrict__ row, const unsigned int* __restrict__ ids, float* __restrict__ out, int vocab)
 {
     PDL_PRO();
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
-    const float best = row[ids[0]];
+    const int r = blockIdx.x;
+    row += (size_t)r * vocab;
+    const float best = row[ids[r]];
     float sum = 0.0f;
-    for (int i = tid; i < vocab; i += blockDim.x) sum += expf(row[i] - best);
+    // Several loads in flight, but exactly the same sequence of FP32 adds per lane.
+    const int stride = blockDim.x;
+    int i = tid;
+    for (; i < vocab - 3 * stride; i += 4 * stride) {
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] = row[i + j * stride];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sum += expf(v[j] - best);
+    }
+    for (; i < vocab; i += stride) sum += expf(row[i] - best);
     sum = warp_sum(sum);
     __shared__ float red[32];
     if (lane == 0) red[warp] = sum;
     __syncthreads();
     if (warp == 0) {
         const float all = warp_sum(lane < nw ? red[lane] : 0.0f);
-        if (lane == 0) out[0] = 1.0f / fmaxf(all, 1.0f);
+        if (lane == 0) out[r] = 1.0f / fmaxf(all, 1.0f);
     }
 }
 
-// Device-side greedy argmax across `n` logit rows with lowest-index tiebreak.
-// Grid: (n, 1), Block: 1024.
-extern "C" __global__ void __launch_bounds__(1024) nc_argmax_rows(
-    const float* __restrict__ logits, unsigned int* __restrict__ out_ids, int n, int vocab)
+// Ignore NaNs, prefer the lowest index on ties (including -infinity), and
+// preserve the sentinel across partial results until the very last reduction.
+__device__ __forceinline__ void nc_argmax_block(float best_v, int best_i, int2* partial, u32* result)
 {
-    PDL_PRO();
-    const int t = blockIdx.x;
-    if (t >= n) return;
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
-    const float* row = logits + (size_t)t * vocab;
-    float best_v = -__int_as_float(0x7f800000u);
-    int best_i = 0x7fffffff;
-    for (int i = tid; i < vocab; i += blockDim.x) {
-        const float v = row[i];
-        if (v > best_v || (v == best_v && i < best_i)) {
-            best_v = v;
-            best_i = i;
-        }
-    }
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
         const float ov = __shfl_xor_sync(FULL, best_v, o);
@@ -2105,8 +2132,73 @@ extern "C" __global__ void __launch_bounds__(1024) nc_argmax_rows(
                 bi = oi;
             }
         }
-        if (lane == 0) out_ids[t] = (unsigned int)(bi == 0x7fffffff ? 0 : bi);
+        if (lane == 0) {
+            if (partial) *partial = make_int2(__float_as_int(bv), bi);
+            else *result = (u32)(bi == 0x7fffffff ? 0 : bi);
+        }
     }
+}
+
+// One block of 256 threads per 2048 logits. The last tile may be short.
+extern "C" __global__ void nc_argmax_parts(const float* __restrict__ logits, int2* __restrict__ parts, int vocab)
+{
+    PDL_PRO();
+    const float* row = logits + (size_t)blockIdx.y * vocab;
+    const int base = blockIdx.x * 2048 + threadIdx.x;
+    float best_v = -__int_as_float(0x7f800000u);
+    int best_i = 0x7fffffff;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = base + j * 256;
+        if (i < vocab) {
+            const float v = row[i];
+            if (v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+    }
+    nc_argmax_block(best_v, best_i, parts + (size_t)blockIdx.y * gridDim.x + blockIdx.x, nullptr);
+}
+
+// Adjacent lanes read adjacent (score bits, index) pairs, not scattered logits.
+extern "C" __global__ void nc_argmax_finish(const int2* __restrict__ parts, u32* __restrict__ ids, int count)
+{
+    PDL_PRO();
+    const int r = blockIdx.x;
+    float best_v = -__int_as_float(0x7f800000u);
+    int best_i = 0x7fffffff;
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        const int2 p = parts[(size_t)r * count + i];
+        const float v = __int_as_float(p.x);
+        if (v > best_v || (v == best_v && p.y < best_i)) {
+            best_v = v;
+            best_i = p.y;
+        }
+    }
+    nc_argmax_block(best_v, best_i, nullptr, ids + r);
+}
+
+// Device-side greedy argmax across `n` logit rows with lowest-index tiebreak.
+// Grid: (n, 1), Block: 1024.
+extern "C" __global__ void __launch_bounds__(1024) nc_argmax_rows(
+    const float* __restrict__ logits, unsigned int* __restrict__ out_ids, int n, int vocab)
+{
+    PDL_PRO();
+    const int t = blockIdx.x;
+    if (t >= n) return;
+    const int tid = threadIdx.x;
+    const float* row = logits + (size_t)t * vocab;
+    float best_v = -__int_as_float(0x7f800000u);
+    int best_i = 0x7fffffff;
+    for (int i = tid; i < vocab; i += blockDim.x) {
+        const float v = row[i];
+        if (v > best_v || (v == best_v && i < best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    nc_argmax_block(best_v, best_i, nullptr, out_ids + t);
 }
 
 // Gather `[n, lat_dim]` floats (converting to dual bf16 planes `[nk, lat_dim]`) in grouped order `src[q]`.
@@ -2638,19 +2730,19 @@ __device__ __forceinline__ int nc_h2_group(float v, int lane, u16& hi, u16& lo, 
     return ((kp & 3) << 2 | (kp >> 2)) << 1 | (lane & 1);
 }
 
-// `nc_moe_gather_planes` into FP16 planes: rows src[q] of lat [n][lat_dim], a warp a group.
-extern "C" __global__ void nc_moe_gather_h2(const float* __restrict__ lat, const int* __restrict__ src,
-                                            u16* __restrict__ o0, u16* __restrict__ o1, float* __restrict__ sc,
-                                            int nk, int lat_dim)
+// One pair of FP16 planes per token, shared by all its selected experts.
+// Grid: (ceil(n * lat_dim / 256), 1), one warp per 32 values.
+extern "C" __global__ void nc_moe_gather_h2(const float* __restrict__ lat, u16* __restrict__ o0,
+                                            u16* __restrict__ o1, float* __restrict__ sc, int n, int lat_dim)
 {
     PDL_PRO();
     const int w = (int)(blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5));
     const int lane = threadIdx.x & 31, gpr = lat_dim >> 5;
     const int q = w / gpr, g = w % gpr;
-    if (q >= nk) return;
+    if (q >= n) return;
     u16 hi, lo;
     float down;
-    const int to = nc_h2_group(lat[(size_t)src[q] * lat_dim + g * 32 + lane], lane, hi, lo, down);
+    const int to = nc_h2_group(lat[(size_t)q * lat_dim + g * 32 + lane], lane, hi, lo, down);
     o0[(size_t)q * lat_dim + g * 32 + to] = hi;
     o1[(size_t)q * lat_dim + g * 32 + to] = lo;
     if (lane == 0) sc[q * gpr + g] = down;
@@ -2818,31 +2910,17 @@ NC_I8(2, 16)
 // groups' scales (`nc_moe_gather_h2`; the second matrix's from the first one's own epilogue, `ocf`).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
 template <int TB, int KS>
-__device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int njobs, const u16* __restrict__ x0,
+__device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int jx, const u16* __restrict__ x0,
                                            const u16* __restrict__ x1, const float* __restrict__ sc, int xstride,
                                            int nrows_in, int cols)
 {
-    const int bid = (int)blockIdx.x;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    int jx = 0;
-    if (njobs <= 32) {
-        const int b0 = lane < njobs ? jobs[lane].blk0 : 0x7fffffff;
-        const unsigned m = __ballot_sync(FULL, b0 <= bid);
-        jx = m ? 31 - __clz(m) : 0;
-    } else {
-        int jhi = njobs - 1;
-        while (jx < jhi) {
-            const int mid = (jx + jhi + 1) >> 1;
-            if (bid >= jobs[mid].blk0) jx = mid;
-            else jhi = mid - 1;
-        }
-    }
+    const int tile0 = (int)blockIdx.x * TB;
+    if (jobs[jx].rows <= tile0 * 16) return;
     const HyJob jb = jobs[jx];
-    if (jb.rows <= 0) return;
     const int nrows = jb.nr > 0 ? min(nrows_in, jb.nr) : nrows_in;
     if (nrows <= 0) return;
-    const int rows = jb.rows, ntile = (rows + 15) >> 4, tile0 = (bid - jb.blk0) * TB;
-    if (tile0 >= ntile) return;
+    const int rows = jb.rows, ntile = (rows + 15) >> 4;
     const int gpr = JOB_COLS(jb, cols) >> 5;
     const int per = (gpr + KS - 1) / KS;
     const int g0 = min(gpr, warp * per), g1 = min(gpr, g0 + per);
@@ -2863,9 +2941,14 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int n
                 const int r = (tile0 + b) * 16 + 8 * h + ra + 2 * i;
                 L[b][h][i] = r < rows ? lad[r] : make_float2(0.0f, 0.0f);
             }
-    const uint4* X = (const uint4*)((qm < 4 ? x0 : x1) + jb.xoff + (size_t)j * xstride) + qp;
-    const float* S = sc + (jb.xoff >> 5) + (size_t)cb * (xstride >> 5);
-    const int S1 = xstride >> 5;
+    // W1: xoff holds four source token ids. W2: contiguous grouped rows
+    // from W1, with xoff in elements as before. Keep group scales aligned.
+    const unsigned ids = (unsigned)jb.xoff;
+    const int stride_sc = xstride >> 5;
+    const int xoff = TB == 2 ? (int)((ids >> (8 * j)) & 255u) * xstride : jb.xoff + j * xstride;
+    const int s0off = TB == 2 ? (int)((ids >> (8 * cb)) & 255u) * stride_sc : (jb.xoff >> 5) + cb * stride_sc;
+    const int s1off = TB == 2 ? (int)((ids >> (8 * (cb + 1))) & 255u) * stride_sc : s0off + stride_sc;
+    const uint4* X = (const uint4*)((qm < 4 ? x0 : x1) + xoff) + qp;
     __shared__ float part[KS][TB][16][4];
     float acc[TB][2][4];
 #pragma unroll
@@ -2893,8 +2976,8 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int n
                 K[u][b][1] = on ? Cc[tg * 4 + 2] : 0u;
             }
             B[u] = (in && j < nrows) ? X[g * 4] : make_uint4(0u, 0u, 0u, 0u);
-            s0[u] = (in && cb < nrows) ? S[g] : 0.0f;
-            s1[u] = (in && cb + 1 < nrows) ? S[S1 + g] : 0.0f;
+            s0[u] = (in && cb < nrows) ? sc[s0off + g] : 0.0f;
+            s1[u] = (in && cb + 1 < nrows) ? sc[s1off + g] : 0.0f;
         }
 #pragma unroll
         for (int u = 0; u < UG; u++) {
@@ -2966,17 +3049,24 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int n
         }
     }
 }
+// A bounded grid walks the live jobs without a device-to-host count transfer.
+// All warps must finish reading part[][] before the next job writes it.
 #define NC_Q4(TB, KS)                                                                                                 \
     extern "C" __global__ void __launch_bounds__(32 * KS) nc_q4_wmma_##TB##_##KS(                                     \
-        const HyJob* __restrict__ jobs, int njobs, const u16* __restrict__ x0, const u16* __restrict__ x1,             \
+        const HyJob* __restrict__ jobs, const int* __restrict__ count, const u16* __restrict__ x0,                    \
+        const u16* __restrict__ x1,                                                                                   \
         const float* __restrict__ sc, int xstride, int n, int cols)                                                   \
     {                                                                                                                 \
         PDL_PRO();                                                                                                     \
-        nc_q4_body<TB, KS>(jobs, njobs, x0, x1, sc, xstride, n, cols);                                                \
+        const int njobs = *count, step = (int)gridDim.y;                                                              \
+        for (int jx = (int)blockIdx.y; jx < njobs; jx += step) {                                                      \
+            if (jx >= step) __syncthreads();                                                                          \
+            nc_q4_body<TB, KS>(jobs, jx, x0, x1, sc, xstride, n, cols);                                               \
+        }                                                                                                             \
     }
 #else
 #define NC_Q4(TB, KS)                                                                                                 \
-    extern "C" __global__ void nc_q4_wmma_##TB##_##KS(const HyJob*, int, const u16*, const u16*, const float*, int, int, int) { PDL_PRO(); }
+    extern "C" __global__ void nc_q4_wmma_##TB##_##KS(const HyJob*, const int*, const u16*, const u16*, const float*, int, int, int) { PDL_PRO(); }
 #endif
 NC_Q4(1, 4)
 NC_Q4(2, 4)

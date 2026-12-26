@@ -361,9 +361,12 @@ async fn a_generator_is_served_without_a_chat() {
     assert_eq!(v["alone"], true);
     let (_, v) = get("/v1/cortiq/media").await;
     assert_eq!((&v["makers"], &v["kept"]), (&json!([]), &json!(false)));
+    assert!(v["resources"].is_object(), "media response must include resources snapshot: {v}");
     // Files are installed from this computer; who asks here is unknown.
     let (_, v) = get("/v1/cortiq/media/shelf").await;
     assert_eq!((&v["refused"], &v["folder"], &v["files"][0]["state"]), (&json!("remote"), &Value::Null, &json!("absent")), "{v}");
+    assert!(v["resources"].is_object(), "shelf response must include resources snapshot: {v}");
+    assert!(v["files"][0]["memory"].is_object(), "shelf items must include memory spec: {v}");
     let file = v["files"][0]["file"].as_str().unwrap();
     assert_eq!(post(&format!("/v1/cortiq/media/shelf/{file}/install"), json!({})).await.0, 403);
     assert_eq!(post(&format!("/v1/cortiq/media/shelf/{file}/remove"), json!({})).await.0, 403);
@@ -374,4 +377,34 @@ async fn a_generator_is_served_without_a_chat() {
     assert_eq!(get("/v1/cortiq/tuning").await.0, 404);
     assert_eq!(post("/v1/cortiq/media/jobs", json!({"maker": "none.cmf", "prompt": "a cat"})).await.0, 404);
     assert_eq!(get("/v1/cortiq/media/jobs/0123456789abcdef0123456789abcdef").await.0, 404);
+}
+
+#[test]
+fn static_js_has_no_duplicate_function_declarations() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("static");
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("js") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).unwrap();
+        let mut seen: std::collections::HashMap<(usize, String), Vec<usize>> = std::collections::HashMap::new();
+        for (idx, line) in src.lines().enumerate() {
+            let trimmed = line.trim_start();
+            let indent = line.len() - trimmed.len();
+            let rest = trimmed.strip_prefix("async function ").or_else(|| trimmed.strip_prefix("function "));
+            let Some(rest) = rest else { continue };
+            let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
+            if !name.is_empty() {
+                seen.entry((indent, name)).or_default().push(idx + 1);
+            }
+        }
+        for ((indent, name), lines) in seen {
+            assert!(
+                lines.len() == 1,
+                "{}: duplicate function `{name}` at indent {indent} on lines {lines:?}",
+                path.file_name().unwrap().to_string_lossy()
+            );
+        }
+    }
 }

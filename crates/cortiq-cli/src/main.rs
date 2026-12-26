@@ -76,6 +76,7 @@ mod nvg_gpu;
 mod qwen_imagepack;
 mod s2vcmd;
 mod s2vpack;
+mod seedvr2pack;
 mod recall;
 mod requant;
 mod serve_settings;
@@ -4168,10 +4169,12 @@ enum Commands {
         #[arg(long)]
         out: String,
     },
-    /// Enlarge (x2, x4) or enhance (x1) a picture with an image
-    /// super-resolution .cmf (Kandinsky ImageSR 2.0). Deterministic: no seed
+    /// Enlarge a picture with an image super-resolution .cmf: Kandinsky
+    /// ImageSR 2.0 (`upscale-pack`, deterministic, --scale/--creativity/--overlap)
+    /// or SeedVR2 (`seedvr2-pack`, one distilled step: --scale or --resolution
+    /// set the short side, --color/--alpha/--seed/--noise the rest)
     Upscale {
-        /// The .cmf packed by `upscale-pack`
+        /// The .cmf packed by `upscale-pack` or `seedvr2-pack`
         #[arg(long)]
         model: String,
         /// The picture (PNG, JPEG, WebP); several run with one load
@@ -4180,19 +4183,47 @@ enum Commands {
         /// The result, .png or .jpg; a directory when there are several pictures
         #[arg(long, default_value = "upscaled.png")]
         output: String,
-        /// 1 (enhance at the same size), 2 or 4
-        #[arg(long, default_value_t = 2)]
-        scale: usize,
-        /// 0..8: how much the model redraws
-        #[arg(long, default_value_t = 4)]
-        creativity: usize,
-        /// What neighbouring tiles share
-        #[arg(long, default_value_t = 0.25)]
-        overlap: f32,
+        /// KSR: 1 (enhance at the same size), 2 or 4 (default 2). SeedVR2:
+        /// the factor of the short side when --resolution is absent (default
+        /// 4, the distilled factor; 2 comes out blurry)
+        #[arg(long)]
+        scale: Option<usize>,
+        /// 0..8: how much the model redraws (KSR only) [default: 4]
+        #[arg(long)]
+        creativity: Option<usize>,
+        /// What neighbouring tiles share (KSR only) [default: 0.25]
+        #[arg(long)]
+        overlap: Option<f32>,
+        /// SeedVR2: the short side of the transformed input, in pixels
+        #[arg(long)]
+        resolution: Option<usize>,
+        /// SeedVR2: the cap on the long side after the first resize
+        #[arg(long)]
+        max_resolution: Option<usize>,
+        /// SeedVR2: run the autoencoder in tiles of this many pixels a side
+        /// (1024 is the ComfyUI node's), for a card too small for the whole
+        /// picture; fine detail comes out different from an untiled run. 0: no
+        /// tiles [default: 0]
+        #[arg(long)]
+        tile: Option<usize>,
+        /// SeedVR2: colour correction none|lab|wavelet [default: lab]
+        #[arg(long)]
+        color: Option<String>,
+        /// SeedVR2: the source alpha channel original|model|none [default: original]
+        #[arg(long)]
+        alpha: Option<String>,
+        /// SeedVR2: a raw f32 file of the latent noise (t·h·w·16) for a
+        /// reproducible run (the default generator is not torch's)
+        #[arg(long)]
+        noise: Option<String>,
+        /// SeedVR2: seed of the generated latent noise [default: 42]
+        #[arg(long)]
+        seed: Option<u64>,
         /// Print the stages' seconds as JSON
         #[arg(long, default_value_t = false)]
         timings: bool,
-        /// Dev: compare one tile's stages with reference dumps (scripts/ksr/ref_run.py)
+        /// Dev: compare the stages with reference dumps (scripts/ksr/ref_run.py,
+        /// scripts/seedvr2/ref_run.py)
         #[arg(long)]
         check: Option<String>,
     },
@@ -4204,6 +4235,31 @@ enum Commands {
     /// image-to-3D .cmf (FLiTo). The picture's transparency marks the
     /// object: pass a PNG or WebP with the background cut out
     Sculpt(flitopack::SculptCli),
+    /// SeedVR2: pack the Comfy-Org fp16 single-file safetensors (DiT + VAE)
+    /// into ONE .cmf. The default codec is `raw`: the source dtype bytes are
+    /// kept untouched, no quantization (F16 stays F16, the BF16 conditioning
+    /// stays BF16). `--quant`/`--vae-quant` pick a codec for the 2-D weights.
+    Seedvr2Pack {
+        /// The DiT safetensors (e.g. seedvr2_7b_fp16.safetensors)
+        #[arg(long)]
+        dit: String,
+        /// The VAE safetensors (e.g. ema_vae_fp16.safetensors)
+        #[arg(long)]
+        vae: String,
+        /// Output .cmf path
+        #[arg(long)]
+        out: String,
+        /// DiT weight codec: raw (default, bit-exact), f16, f32, q8 (= q8_2f),
+        /// q4tp, …; a quant codec applies to the 2-D weights only
+        #[arg(long)]
+        quant: Option<String>,
+        /// VAE weight codec (default: the --quant value, else raw)
+        #[arg(long)]
+        vae_quant: Option<String>,
+        /// Skip hashing the source files into provenance
+        #[arg(long, default_value_t = false)]
+        no_source_sha: bool,
+    },
     /// Pack a diffusers Kandinsky S2V directory into one .cmf
     S2vPack {
         /// Diffusers root directory
@@ -7456,12 +7512,107 @@ async fn cortiq_main() -> anyhow::Result<()> {
         Commands::UpscalePack { root, vae, quant, out } => {
             ksrpack::pack(std::path::Path::new(&root), vae.as_deref().map(std::path::Path::new), &quant, &out)
         }
-        Commands::Upscale { model, input, output, scale, creativity, overlap, timings, check } => match check {
-            Some(dir) => ksrpack::check(&model, &dir),
-            None => ksrpack::upscale(ksrpack::UpscaleArgs { model, input, output, scale, creativity, overlap, timings }),
-        },
+        Commands::Upscale {
+            model,
+            input,
+            output,
+            scale,
+            creativity,
+            overlap,
+            resolution,
+            max_resolution,
+            tile,
+            color,
+            alpha,
+            noise,
+            seed,
+            timings,
+            check,
+        } => {
+            let arch = cortiq_core::CmfModel::open(&model)
+                .map_err(|e| anyhow::anyhow!("{model}: {e}"))?
+                .header
+                .arch
+                .arch_name
+                .clone();
+            // an option of the other model would do nothing: say so before the work
+            let seedvr2 = arch == cortiq_engine::seedvr2::ARCH_NAME;
+            let other: &[(&str, bool)] = if seedvr2 {
+                &[("--creativity", creativity.is_some()), ("--overlap", overlap.is_some())]
+            } else {
+                &[
+                    ("--resolution", resolution.is_some()),
+                    ("--max-resolution", max_resolution.is_some()),
+                    ("--tile", tile.is_some()),
+                    ("--color", color.is_some()),
+                    ("--alpha", alpha.is_some()),
+                    ("--noise", noise.is_some()),
+                    ("--seed", seed.is_some()),
+                ]
+            };
+            if let Some((name, _)) = other.iter().find(|o| o.1) {
+                let (of, this) = if seedvr2 { ("Kandinsky ImageSR", "SeedVR2") } else { ("SeedVR2", "Kandinsky ImageSR") };
+                anyhow::bail!("{name} is an option of {of}; {model} is {this}");
+            }
+            if seedvr2 {
+                seedvr2pack::upscale_engine(seedvr2pack::EngineArgs {
+                    model: &model,
+                    input: &input,
+                    output: &output,
+                    scale: scale.unwrap_or(4),
+                    resolution,
+                    max_resolution,
+                    tile: tile.unwrap_or(0),
+                    color: color.as_deref().unwrap_or("lab"),
+                    alpha: alpha.as_deref().unwrap_or("original"),
+                    noise: noise.as_deref(),
+                    seed: seed.unwrap_or(42),
+                    timings,
+                    check: check.as_deref(),
+                })
+            } else {
+                match check {
+                    Some(dir) => ksrpack::check(&model, &dir),
+                    None => ksrpack::upscale(ksrpack::UpscaleArgs {
+                        model,
+                        input,
+                        output,
+                        scale: scale.unwrap_or(2),
+                        creativity: creativity.unwrap_or(4),
+                        overlap: overlap.unwrap_or(0.25),
+                        timings,
+                    }),
+                }
+            }
+        }
         Commands::SculptPack(args) => flitopack::run_pack(args),
         Commands::Sculpt(args) => flitopack::run_sculpt(args),
+        Commands::Seedvr2Pack {
+            dit,
+            vae,
+            out,
+            quant,
+            vae_quant,
+            no_source_sha,
+        } => {
+            let dit_codec = zimagepack::parse_codec(
+                quant.as_deref().unwrap_or(seedvr2pack::DEFAULT_CODEC),
+            )?;
+            let vae_codec = match vae_quant.as_deref() {
+                Some(v) => zimagepack::parse_codec(v)?,
+                None => dit_codec,
+            };
+            seedvr2pack::pack(
+                std::path::Path::new(&dit),
+                std::path::Path::new(&vae),
+                &out,
+                &seedvr2pack::PackOpts {
+                    dit: dit_codec,
+                    vae: vae_codec,
+                    source_sha: !no_source_sha,
+                },
+            )
+        }
         Commands::S2vPack {
             root,
             quant,
@@ -16485,9 +16636,11 @@ fn qwen3_tts_say(
     let frames = match std::env::var("CMF_QTTS_CODES_IN") {
         Ok(f) => serde_json::from_slice::<Vec<Vec<u32>>>(&std::fs::read(&f)?)?,
         Err(_) => {
+            serve_settings::tell_the_stage("loading");
             let mut pipeline = Pipeline::from_model(&model, SamplerConfig::default())?;
             let mut cp = qt::CodePredictor::from_model(&model, &cfg, pool.clone()).map_err(anyhow::Error::msg)?;
             let req = qt::Request { text, language: lang, speaker: &speaker, seed, max_frames: None, temperature };
+            serve_settings::tell_the_stage("generating");
             qt::generate(&mut pipeline, &cfg, &model, &mut cp, &req, pool.as_deref()).map_err(anyhow::Error::msg)?.frames
         }
     };
@@ -16496,9 +16649,11 @@ fn qwen3_tts_say(
         std::fs::write(&f, serde_json::to_vec(&frames)?)?;
     }
     let t1 = std::time::Instant::now();
+    serve_settings::tell_the_stage("decoding");
     let codec = qt::Codec::from_model(&model, &cfg, pool).map_err(anyhow::Error::msg)?;
     let wav = codec.decode(&frames);
     let t_dec = t1.elapsed().as_secs_f64();
+    serve_settings::tell_the_stage("saving");
     cortiq_engine::lfm3_speech::write_wav(std::path::Path::new(out), &wav, qt::SAMPLE_RATE)?;
     let secs = wav.len() as f64 / qt::SAMPLE_RATE as f64;
     println!("✓ wrote {out} ({secs:.2}s, {} Hz, {} frames, speaker {speaker})", qt::SAMPLE_RATE, frames.len());
@@ -16548,6 +16703,7 @@ fn omnivoice_say(model: Arc<CmfModel>, text: &str, o: &OmniSay, out: &str) -> an
         generation.postprocess = false;
     }
     let t0 = std::time::Instant::now();
+    serve_settings::tell_the_stage("loading");
     let codec = ov::Codec::from_model(&model, &cfg, pool.clone()).map_err(anyhow::Error::msg)?;
     let voice = match (o.ref_audio, std::env::var("CMF_OV_REF_CODES").ok()) {
         (_, Some(f)) => {
@@ -16573,6 +16729,7 @@ fn omnivoice_say(model: Arc<CmfModel>, text: &str, o: &OmniSay, out: &str) -> an
         Err(_) => {
             let pipeline = Pipeline::from_model(&model, SamplerConfig::default())?;
             let req = ov::Request { text, language: o.lang, instruct: o.instruct, voice: voice.as_ref(), duration: o.duration, speed: o.speed, generation: generation.clone() };
+            serve_settings::tell_the_stage("generating");
             ov::generate_chunks(&pipeline, &model, &cfg, &req, pool.as_deref()).map_err(anyhow::Error::msg)?
         }
     };
@@ -16581,6 +16738,7 @@ fn omnivoice_say(model: Arc<CmfModel>, text: &str, o: &OmniSay, out: &str) -> an
         std::fs::write(&f, serde_json::to_vec(&chunks[0])?)?;
     }
     let t1 = std::time::Instant::now();
+    serve_settings::tell_the_stage("decoding");
     let pieces: Vec<Vec<f32>> = chunks.iter().map(|c| codec.decode(c)).collect();
     let raw = ov::cross_fade(&pieces, rate);
     let codes: usize = chunks.iter().map(|c| c.first().map_or(0, |b| b.len())).sum();
@@ -16589,6 +16747,7 @@ fn omnivoice_say(model: Arc<CmfModel>, text: &str, o: &OmniSay, out: &str) -> an
     }
     let wav = ov::post_process(&raw, rate, voice.as_ref().map(|v| v.rms), generation.postprocess);
     let t_dec = t1.elapsed().as_secs_f64();
+    serve_settings::tell_the_stage("saving");
     cortiq_engine::lfm3_speech::write_wav(std::path::Path::new(out), &wav, rate as u32)?;
     let secs = wav.len() as f64 / rate as f64;
     println!("✓ wrote {out} ({secs:.2}s, {rate} Hz, {} frames in {} chunk(s), {} steps)", codes, chunks.len(), generation.steps);

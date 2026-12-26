@@ -258,6 +258,10 @@ pub fn recipes(m: &CmfModel) -> Vec<Recipe> {
             Field { default: Some("4".into()), ..Field::number("creativity", 0.0, 8.0, 1.0) }.main(),
         ])];
     }
+    if e::seedvr2::is_seedvr2(m) {
+        // (4 is the factor it was distilled at)
+        return vec![Recipe::new(Kind::Upscale, Words::None, Command::Upscale).takes(image(1, 1)).with([Field::choice("scale", &["2", "4"], Some("4")), seed()])];
+    }
     if e::omnivoice::is_omnivoice(m) {
         return vec![
             Recipe::new(Kind::Speech, Words::Needed, Command::Tts { reference_text: true })
@@ -437,7 +441,7 @@ impl Recipe {
             }
             Command::Upscale => {
                 a.word("upscale").pair("--model", model).pair("--input", &order.images[0]).pair("--output", file("picture.png"));
-                a.some("--scale", v("scale")).some("--creativity", v("creativity"));
+                a.some("--scale", v("scale")).some("--creativity", v("creativity")).some("--seed", v("seed"));
             }
             Command::TalkingPicture => {
                 a.word("s2v").pair("--model", model).pair("--image", &order.images[0]).pair("--out", file("clip.avi"));
@@ -550,6 +554,7 @@ pub fn samples() -> Vec<(&'static str, Recipe, Order)> {
             r(Kind::Upscale, Command::Upscale).takes(image(1, 1)).with([Field::choice("scale", &["2", "4"], Some("2")), Field::number("creativity", 0.0, 8.0, 1.0)]),
             order(1, false, json!({"scale": "4", "creativity": 3})),
         ),
+        ("upscale", r(Kind::Upscale, Command::Upscale).takes(image(1, 1)).with([Field::choice("scale", &["2", "4"], Some("4")), seed()]), order(1, false, json!({"scale": "4", "seed": 7}))),
         (
             "s2v",
             r(Kind::Video, Command::TalkingPicture).takes(image(1, 1)).takes(Input { key: "audio", min: 1, max: 1, cutout: false }).with([steps(), seed()]),

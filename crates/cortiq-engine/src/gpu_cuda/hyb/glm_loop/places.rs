@@ -1367,6 +1367,12 @@ mod tests {
         for _ in 0..400 {
             p.took([1usize, 1, 3].into_iter(), 2.0 * (3.0 * 0.12 + 2.0 * 0.03));
         }
-        assert!((p.host - 0.24).abs() < 0.02 && p.row > 0.05 && p.row < 0.25, "{p:?}");
+        // one time says nothing of the split between the experts and their rows: the two together tell it
+        assert!((3.0 * p.host + 2.0 * p.row - 0.84).abs() < 0.02 && p.host > 0.12 && p.row > 0.05 && p.row < 0.25, "{p:?}");
+        // experts with a row each do
+        for _ in 0..400 {
+            p.took([1usize; 3].into_iter(), 3.0 * 0.24);
+        }
+        assert!((p.host - 0.24).abs() < 0.01, "{p:?}");
     }
 }

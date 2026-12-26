@@ -205,6 +205,39 @@ cortiq upscale-pack DIR --vae DIR/vae --out model.cmf   # 剪枝模型或官方�
 15.4 秒），显存 6.2–6.6 GB（PyTorch 7.4 GB）；2048 → 8192 px 走 CUDA 用时 163 秒（PyTorch 203 秒）。MacBook Air M4 上走 Metal 每个输出图块 15 秒，
 其 CPU 43 秒，带 AVX-512 VNNI 的 12 vCPU Xeon 144 秒。8 位文件的图片与 float32 参考相差 46.1 dB PSNR，发布模式 bfloat16 为 35.7 dB（16 个场景，×4）。
 
+## SeedVR2：图像超分
+
+`cortiq upscale` 也可对图片运行 [SeedVR2](https://huggingface.co/ByteDance-Seed/SeedVR2)（3B 与 7B）——会重绘细节的单步超分模型，完全用 Rust
+实现，支持处理器、CUDA 与 Vulkan。图片流程与 ComfyUI 的 `SeedVR2VideoUpscaler` 节点相同。打包所用权重是
+[Comfy-Org/SeedVR2](https://huggingface.co/Comfy-Org/SeedVR2) 的 fp16 文件（`diffusion_models/` 与 `vae/`）：
+
+```sh
+cortiq seedvr2-pack --dit seedvr2_3b_fp16.safetensors --vae ema_vae_fp16.safetensors --out seedvr2-3b.cmf
+cortiq upscale --model seedvr2-3b.cmf --input photo.png --output photo_x4.png
+cortiq upscale --model seedvr2-3b.cmf --input a.png b.jpg --output out/ --resolution 1080 --max-resolution 1920
+cortiq upscale --model seedvr2-3b.cmf --input photo.png --output photo_x4.png --tile 1024   # 小显存显卡
+```
+
+`--scale` 是短边的倍数（默认 4）；`--resolution` 直接指定短边像素，`--max-resolution` 限制长边。`--color lab|wavelet|none` 取原图的颜色，
+`--alpha original|model|none` 取其透明度，`--seed` 选择噪声，`--noise 文件` 读取噪声。`seedvr2-pack --quant q8_2f` 把 3B 打包为 3.9 GB（原为 7.3 GB），
+图片与参考相差 35 和 41 dB。
+
+NVIDIA RTX PRO 6000 Blackwell 上每张图片的用时（模型已在显卡上）：
+
+| 结果 | 3B，CUDA | 3B，Vulkan | 7B，CUDA | 7B，Vulkan |
+|---|---|---|---|---|
+| 704×480 | 0.23 秒 | 0.26 秒 | 0.25 秒 | 0.31 秒 |
+| 1024×768 | 0.48 秒 | 0.47 秒 | 0.52 秒 | 0.55 秒 |
+| 2048×2048 | 2.79 秒 | 2.68 秒 | 2.99 秒 | 3.01 秒 |
+
+每次运行的第一张图片还包含把权重传到显卡的时间：3B 生成 3840×2160，走 CUDA 用时 6.5 秒（显存 28.7 GB），走 Vulkan 用时 7.6 秒（23.3 GB）。在相同噪声下，图片与 PyTorch float32 参考的 PSNR 走 CUDA 为 66–78 dB，走 Vulkan 为 59–70 dB（两张图片，两个模型）；处理器与参考相差
+1.1e-5，3B 生成 704×480 在 AMD EPYC 9B45 的 48 个线程 上用时 25 秒。
+
+显存小于模型时得到的图片相同：放不下的块依次经过显卡（`CMF_GPU_VRAM_MB` 设置上限）。若自编码器也放不下，`--tile 1024` 按该节点的图块方式运行：
+3B 在 8 GB 上限下生成 2048×2048，走 CUDA 用时 4.2 秒，走 Vulkan 4.8 秒，含模型加载。超大图片用图块也更快：3B 生成
+7680×4320 走 CUDA 23 秒、走 Vulkan 22 秒，整图则为 46 秒和 123 秒。图块会改变细节（参考实现自身的图块结果与整图结果相差
+27.5 dB），因此默认关闭。`--check DIR` 用 `scripts/seedvr2/ref_run.py` 的转储逐阶段比较，并使用其中保存的噪声。
+
 ## GigaAM-v4：俄语和英语语音识别（0.9.21）
 
 `cortiq` 完全用 Rust 运行 [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4)——面向俄语和英语的语音识别模型

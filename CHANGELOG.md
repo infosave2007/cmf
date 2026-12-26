@@ -14,8 +14,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   latent attention with an index over blocks of four positions, 512 experts a layer chosen by groups, pictures. On the processor, CUDA
   and Vulkan, up to four conversations at a time, with its chat template, reasoning and tool calls in `cortiq serve`.
 - `cortiq glmloop-part` and `cortiq glmloop-join` pack Ling-3.3-flash too, a layer at a time; `--no-mtp`: a file without a draft layer.
+- SeedVR2 (3B and 7B), one-step super-resolution of pictures. `cortiq seedvr2-pack` packs the fp16 files of Comfy-Org/SeedVR2 into one
+  `.cmf`, by default with the bytes of the source (`--quant`, `--vae-quant`: another codec for the matrices); `cortiq upscale` runs it on
+  the processor, CUDA and Vulkan along the picture path of ComfyUI's `SeedVR2VideoUpscaler`: `--resolution`, `--max-resolution`,
+  `--color lab|wavelet|none`, `--alpha original|model|none`, `--noise`, `--seed`, `--check`. `--scale` is 4 by default for SeedVR2. The web
+  panel's studio offers its file under Upscale.
+- On an RTX PRO 6000 a 2048x2048 picture of the 3B takes 2.8 s through CUDA and 2.7 s through Vulkan, 704x480 0.23 and 0.26 s; from the
+  float32 PyTorch reference 66 to 78 dB PSNR through CUDA, 59 to 70 through Vulkan.
+- SeedVR2 on small cards: transformer blocks without a place on the card pass through it, the picture stays the same; `--tile 1024` runs
+  the autoencoder in the node's tiles. 2048x2048 of the 3B under a limit of 8 GB: 4.2 s through CUDA, 4.8 s through Vulkan;
+  7680x4320 without a limit 23 and 22 s, whole 46 and 123.
+- `cortiq upscale` says so when an option belongs to the other model, before the work when the result's format cannot hold the size, and
+  when a result would be written over one of the run's own pictures.
+- `CMF_SEEDVR2_CUDA=0`, `CMF_SEEDVR2_WGPU=0`: SeedVR2 on the processor; `CMF_SEEDVR2_FLASH=0`: the transformer's attention on CUDA in f32;
+  `CMF_SEEDVR2_VAE_PREC=tf32`: a faster, less exact autoencoder on CUDA.
 
 ### Changed
+- NemoChonk on CUDA: speed up expert selection, score MTP drafts in a batch, and estimate their cost from the
+  conversations actually being checked. On Volta, grouped Q4 experts reuse each token's input planes, and a card gets only the
+  experts it holds. The best token of a draft is searched for in tiles. Routing profile checkpoints are written in the background.
 - CUDA, GLM-5.4 and Ling-3.3-flash: an expert without a place on the card is computed from the bytes of the file as they come over the
   bus, in a prompt as well as in a step, and is no longer laid out anew first; the router and the look ahead at the next one share a
   launch. Ling-3.3-flash's 2-bit file on a 96 GB card: a step 22 -> 16.5 ms.
@@ -29,6 +46,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (GLM-5.4's coding file).
 - CUDA, the same models: when a file's experts fit neither the cards nor the memory, the log names `CMF_GLM_KEEP=fit`. Ling-3.3-flash's
   4-bit file (296 GB) on a 96 GB card and 176 GB of memory: 1.3 tok/s with all its experts, 46 with `fit` on new coding questions.
+- CUDA, Hy4.1-flash over several cards (`CMF_CUDA_SPREAD=all`): each card computes the experts it holds, their inputs go to it once a
+  layer, and the arenas of all the cards are filled evenly. On four Tesla V100 `q4tp` writes code at 40.9 tok/s for 33.2 without drafts and
+  67.0 with them, `q2tp` 42.9 and 47.8. The routing, the field-wise layers, the hyper-connections' norms and the pooling before the sparse
+  attention's index have kernels of their own for one row.
+- CUDA, Hy4.1-flash on one card gains from the same kernels, and up to 2,048 positions a step is recorded once as a CUDA graph and
+  replayed. On an RTX PRO 6000 `q4tp` without drafts: 55.8 -> 69 tok/s, past 2,048 positions 52.6 -> 57.4. With drafts, sampled at 0.9:
+  a story 55.7 -> 67.3, Russian prose 54.6 -> 67.2, new code 97 -> 106, code to print again with a change 194 -> 214.
+- The web panel's studio: a job shows its stage, the time left, the model and the card it runs on; before the start, whether the job
+  fits the free memory of the card and the machine. On several cards a job goes to the one with the most free memory
+  (`CMF_MEDIA_CUDA_DEVICE`).
+
+### Fixed
+- The web panel's studio: a finished job stayed at "Starting", because the check of the shelf had replaced the check of the jobs (since
+  0.9.66).
+- Cancelling a studio job ends the programs it started as well, and what it had written in part is removed.
+- Cards are matched to `nvidia-smi` by their bus address: with `CUDA_VISIBLE_DEVICES` or cards of different speed the panel showed one
+  card's memory under another's name.
 
 ## [0.9.70] — 2026-12-25
 

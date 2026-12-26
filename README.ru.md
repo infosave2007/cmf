@@ -802,6 +802,42 @@ cortiq upscale-pack DIR --vae DIR/vae --out model.cmf   # сжатая моде�
 Xeon с 12 vCPU и AVX-512 VNNI — 144 с. Картинки 8-битного файла в 46,1 дБ PSNR от эталона float32, собственный режим релиза
 bfloat16 — в 35,7 дБ (16 сцен, ×4).
 
+### SeedVR2
+
+`cortiq upscale` исполняет и [SeedVR2](https://huggingface.co/ByteDance-Seed/SeedVR2) (3B и 7B) на картинках: модель сверхразрешения за
+один шаг, которая дорисовывает детали. Всё на Rust: на процессоре, через CUDA и через Vulkan. Путь картинки тот же, что у узла
+`SeedVR2VideoUpscaler` для ComfyUI. Упаковываются файлы fp16 из
+[Comfy-Org/SeedVR2](https://huggingface.co/Comfy-Org/SeedVR2) (`diffusion_models/` и `vae/`):
+
+```sh
+cortiq seedvr2-pack --dit seedvr2_3b_fp16.safetensors --vae ema_vae_fp16.safetensors --out seedvr2-3b.cmf
+cortiq upscale --model seedvr2-3b.cmf --input photo.png --output photo_x4.png
+cortiq upscale --model seedvr2-3b.cmf --input a.png b.jpg --output out/ --resolution 1080 --max-resolution 1920
+cortiq upscale --model seedvr2-3b.cmf --input photo.png --output photo_x4.png --tile 1024   # небольшая карта
+```
+
+`--scale` умножает короткую сторону (по умолчанию 4); `--resolution` задаёт её в пикселях, `--max-resolution` ограничивает длинную.
+`--color lab|wavelet|none` берёт цвета исходника, `--alpha original|model|none` — его прозрачность, `--seed` выбирает шум,
+`--noise ФАЙЛ` читает его. `seedvr2-pack --quant q8_2f` упаковывает 3B в 3,9 ГБ вместо 7,3, картинки в 35 и 41 дБ от эталона.
+
+Одна картинка на NVIDIA RTX PRO 6000 Blackwell, модель уже на карте:
+
+| результат | 3B, CUDA | 3B, Vulkan | 7B, CUDA | 7B, Vulkan |
+|---|---|---|---|---|
+| 704×480 | 0,23 с | 0,26 с | 0,25 с | 0,31 с |
+| 1024×768 | 0,48 с | 0,47 с | 0,52 с | 0,55 с |
+| 2048×2048 | 2,79 с | 2,68 с | 2,99 с | 3,01 с |
+
+Первая картинка запуска ещё и загружает веса на карту: 3840×2160 с 3B — 6,5 с через CUDA (28,7 ГБ карты) и 7,6 с через Vulkan (23,3
+ГБ). С тем же шумом картинки в 66–78 дБ PSNR от эталона PyTorch в float32 через CUDA и в 59–70 дБ через Vulkan (две картинки, обе
+модели); процессор совпадает с ним до 1,1e-5 и тратит на 704×480 с 3B 25 с на 48 потоках AMD EPYC 9B45.
+
+На карте меньше модели получается та же картинка: блоки, которым нет места, проходят через карту по очереди (`CMF_GPU_VRAM_MB` задаёт
+предел). Если не помещается и автокодировщик, `--tile 1024` исполняет его плитками, как узел ComfyUI: 2048×2048 с 3B при пределе 8 ГБ —
+4,2 с через CUDA и 4,8 с через Vulkan вместе с загрузкой модели. С плитками быстрее и очень большие картинки: 7680×4320 с 3B — 23 с через
+CUDA и 22 с через Vulkan, целиком 46 и 123 с. Они меняют мелкие детали (27,5 дБ между картинками самого эталона с плитками и без),
+поэтому по умолчанию выключены. `--check DIR` сверяет каждый этап с дампами `scripts/seedvr2/ref_run.py`, начиная с лежащего там же шума.
+
 ### GigaAM-v4 (0.9.21)
 
 `cortiq` целиком на Rust исполняет [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4) — модель распознавания

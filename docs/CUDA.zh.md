@@ -1042,7 +1042,8 @@ cortiq glmloop-join --config Ling-3.3-flash --parts parts --kinds common,gu4 --q
 | 同样的提示词，首次读取，tok/s | 307 / 881 / 1,235 |
 | 同时 2 / 4 个请求，合计 tok/s | 66.0 / 83.4 |
 
-此模式下（保留 25,297 个专家）HumanEval：164 题中解决 157 题。在这样的磁盘上，启动后约 13 分钟内存填满。
+此模式下（保留 25,297 个专家）HumanEval：164 题中解决 157 题。在这样的磁盘上，启动后约 13 分钟内存填满。在百科类文本上，缺少的专家会带来差别：同样 1,022 个
+维基百科 token 的困惑度为 4.48，而使用全部专家的 `q2tp` 为 3.56。这样的机器请用 `q2tp`；`q4tp` 适合内存更大的机器。
 
 请不要对该模型启用 `CMF_GLM_KEEP=card`。只保留最常用的 10,569 个专家（占画像选择的 61 %）时，`q2tp` 与 `q4tp` 在 13 个简单问题中分别答错 6 个和 7 个；
 使用 `fit` 的 `q4tp` 与使用全部专家的 `q2tp` 全部答对。
@@ -1103,7 +1104,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_NC_CTX=N` | NemoChonk 的窗口，显卡和服务器共用：否则用 `CMF_MAX_SEQ`，默认 16 384 |
 | `CMF_NC_SPEC=0`、`CMF_NC_MTP=0` | NemoChonk（CUDA 与 Vulkan）不用草稿；只用提示词查找。`CMF_NC_MTP=<路径>` 指定草稿文件 |
 | `CMF_NC_MTP_K=N` | NemoChonk 的 MTP 头每轮给出的草稿数，1 到 7。默认只要该头自身的把握值得一个草稿和一行校验在本机的开销，就继续起草；两项开销都在回答过程中测得 |
-| `CMF_NC_MTP_MAX_K=N` | 按把握决定草稿数时每轮的上限（默认 5） |
+| `CMF_NC_MTP_MAX_K=N` | 按把握决定草稿数时每轮的上限（默认 5）。固定 `CMF_NC_MTP_K` 或保存 `draft_depth` 会关闭自适应。要让深度自动调整且不超过 3，请取消这两项并设置 `CMF_NC_MTP_MAX_K=3`。按本轮参与校验的实际对话数分别统计单对话和多对话的开销，不计空闲槽位。 |
 | `CMF_NC_MTP_CACHE_ONLY=0` | CUDA：NemoChonk 的草稿层对不产生草稿的行（提示词、已被接受的草稿）也计算专家；默认只为这些行填充自己的注意力缓存 |
 | `CMF_NC_ROWS=N` | CUDA：NemoChonk 每次读取提示词的行数，最多 2048：40 GB 及以上的显卡为 512，否则为 128。块越大，留给显卡上专家的空间越少 |
 | `CMF_NC_CPU_EXACT=0\|1` | NemoChonk `q4tp` 未命中时的精确 AVX2+FMA float CPU 解码（在支持 AVX2+FMA 的 x86_64 上默认开启） |

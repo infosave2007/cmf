@@ -817,6 +817,44 @@ CUDA and 12.8 s through Vulkan (the authors' PyTorch code in bfloat16 on the sam
 through Metal, 43 s on its CPU and 144 s on a 12-vCPU Xeon with AVX-512 VNNI. The 8-bit file's pictures are 46.1 dB PSNR from
 the float32 reference, the release's own bfloat16 mode 35.7 dB (16 scenes, ×4).
 
+### SeedVR2
+
+`cortiq upscale` also runs [SeedVR2](https://huggingface.co/ByteDance-Seed/SeedVR2) (3B and 7B) on pictures: a one-step
+super-resolution model that redraws the detail, end to end in Rust, on the processor, through CUDA and through Vulkan. The path is
+that of ComfyUI's `SeedVR2VideoUpscaler` node. The weights to pack are the fp16 files of
+[Comfy-Org/SeedVR2](https://huggingface.co/Comfy-Org/SeedVR2) (`diffusion_models/` and `vae/`):
+
+```sh
+cortiq seedvr2-pack --dit seedvr2_3b_fp16.safetensors --vae ema_vae_fp16.safetensors --out seedvr2-3b.cmf
+cortiq upscale --model seedvr2-3b.cmf --input photo.png --output photo_x4.png
+cortiq upscale --model seedvr2-3b.cmf --input a.png b.jpg --output out/ --resolution 1080 --max-resolution 1920
+cortiq upscale --model seedvr2-3b.cmf --input photo.png --output photo_x4.png --tile 1024   # a small card
+```
+
+`--scale` multiplies the short side (4 by default); `--resolution` sets the short side in pixels instead and `--max-resolution` caps the
+long one. `--color lab|wavelet|none` takes the colours from the source, `--alpha original|model|none` its transparency, `--seed` picks
+the noise and `--noise FILE` reads it. `seedvr2-pack --quant q8_2f` makes the 3B 3.9 GB instead of 7.3, at 35 and 41 dB from the
+reference.
+
+One picture on an NVIDIA RTX PRO 6000 Blackwell, the model already on the card:
+
+| result | 3B, CUDA | 3B, Vulkan | 7B, CUDA | 7B, Vulkan |
+|---|---|---|---|---|
+| 704×480 | 0.23 s | 0.26 s | 0.25 s | 0.31 s |
+| 1024×768 | 0.48 s | 0.47 s | 0.52 s | 0.55 s |
+| 2048×2048 | 2.79 s | 2.68 s | 2.99 s | 3.01 s |
+
+The first picture of a run also brings the weights over: 3840×2160 with the 3B takes 6.5 s through CUDA (28.7 GB of the card) and 7.6
+s through Vulkan (23.3 GB). The pictures are 66–78 dB PSNR from the float32 PyTorch reference with the same noise through CUDA and
+59–70 dB through Vulkan (two pictures, both models); the processor agrees with it to 1.1e-5 and takes 25 s for 704×480 with the 3B on
+48 threads of an AMD EPYC 9B45.
+
+A card smaller than the model computes the same picture: the blocks that find no place on it pass through it (`CMF_GPU_VRAM_MB` sets a
+limit). When the autoencoder does not fit either, `--tile 1024` runs it in the node's tiles: 2048×2048 with the 3B under a limit of 8 GB
+takes 4.2 s through CUDA and 4.8 s through Vulkan, model loading included. Tiles are also the faster way to very large pictures:
+7680×4320 with the 3B takes 23 s through CUDA and 22 s through Vulkan, whole 46 and 123 s. They change fine detail (27.5 dB between the
+reference's own tiled and whole pictures), so they are off by default. `--check DIR` compares every stage with dumps of `scripts/seedvr2/ref_run.py`, run from the noise lying there.
+
 ### GigaAM-v4 (0.9.21)
 
 `cortiq` runs [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4), a speech recognition model for Russian and

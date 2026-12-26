@@ -1263,7 +1263,9 @@ among the experts that are on the card and in memory, here 26,504 of them with 9
 | the same, read for the first time | 307 / 881 / 1,235 |
 | 2 / 4 requests at once, tok/s together | 66.0 / 83.4 |
 
-HumanEval so, with 25,297 experts held: 157 of 164. The memory is full some 13 minutes after the start on that disk.
+HumanEval so, with 25,297 experts held: 157 of 164. The memory is full some 13 minutes after the start on that disk. On encyclopedic text the experts that
+are left out show: perplexity over the same 1,022 tokens of Wikipedia is 4.48, and 3.56 for `q2tp` with all of its experts. On a machine like this one take
+`q2tp`; `q4tp` is for more memory.
 
 Do not use `CMF_GLM_KEEP=card` with this model. Cut to the 10,569 most used experts (61 % of the profile's picks), `q2tp` got 6 and `q4tp` 7 of 13
 simple questions wrong; `q4tp` with `fit` and `q2tp` with all of them got none wrong.
@@ -1329,7 +1331,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_NC_CTX=N` | NemoChonk's window, on the card and in the server: else `CMF_MAX_SEQ`, 16 384 by default |
 | `CMF_NC_SPEC=0`, `CMF_NC_MTP=0` | NemoChonk (CUDA and Vulkan) without drafts; with prompt lookup only. `CMF_NC_MTP=<path>` names the draft file |
 | `CMF_NC_MTP_K=N` | drafts a round from NemoChonk's MTP head, 1 to 7. By default the head goes on while its own chances are worth what a draft and a row of the check cost on this machine, both measured as it answers |
-| `CMF_NC_MTP_MAX_K=N` | the most drafts a round when their number goes by the chances (default 5) |
+| `CMF_NC_MTP_MAX_K=N` | the most drafts a round when their number goes by the chances (default 5). A fixed `CMF_NC_MTP_K` (or a saved `draft_depth`) disables adaptation. For adaptive depth up to 3 leave both unset and set `CMF_NC_MTP_MAX_K=3`. Costs are measured separately for one and several conversations in a check, regardless of idle server slots. |
 | `CMF_NC_MTP_CACHE_ONLY=0` | CUDA: NemoChonk's draft layer runs its experts for the rows it drafts nothing from, too (a prompt, the drafts that stood); by default it only fills its attention cache there |
 | `CMF_NC_ROWS=N` | CUDA: rows of a prompt NemoChonk reads at a time, up to 2048: 512 on cards of 40 GB and more, else 128. Larger blocks take room from the experts on the cards |
 | `CMF_NC_CPU_EXACT=0\|1` | exact AVX2+FMA float CPU decode for NemoChonk `q4tp` misses (default: on on x86_64 with AVX2+FMA) |

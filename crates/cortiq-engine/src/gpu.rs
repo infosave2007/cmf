@@ -2045,6 +2045,16 @@ pub fn cards_info(num_layers: usize, replica_devices: &[usize]) -> GpuInventory 
     GpuInventory { cards: Vec::new(), mode: "cpu".into(), peer_p2p: false }
 }
 
+/// [`cards_info`] for a process that computes nothing itself: what the driver says, with no backend brought up for it. Cards of
+/// the CUDA backend only (when it is the one chosen); empty for the others, whose memory is not known without a device.
+pub fn cards_idle() -> GpuInventory {
+    #[cfg(feature = "cuda")]
+    if crate::gpu_cuda::selected() && crate::gpu_cuda::device_count() > 0 {
+        return crate::gpu_cuda::cards_info(0, &[]);
+    }
+    GpuInventory { cards: Vec::new(), mode: "idle".into(), peer_p2p: false }
+}
+
 /// Context-free list of visible CUDA cards `(ordinal, name, total_mb)` for Settings choices.
 pub fn cuda_card_choices() -> Vec<(usize, String, u64)> {
     #[cfg(feature = "cuda")]
@@ -6563,6 +6573,231 @@ pub fn conv_chain(steps: &[ConvStep<'_>], x: &[f32], c: usize, h: usize, w: usiz
         Backend::Wgpu => crate::gpu_wgpu::h3_conv::conv_chain(steps, x, c, h, w),
         #[allow(unreachable_patterns)]
         _ => None,
+    }
+}
+
+/// A SeedVR2 weight matrix `[rows][cols]` where it lies in the container. The
+/// card keeps it as an f16 plane under `idx`; the bytes are read, and a
+/// quantized tensor decoded, only when that plane is not there.
+#[derive(Clone, Copy)]
+pub struct SvMat<'a> {
+    pub model: &'a std::sync::Arc<cortiq_core::CmfModel>,
+    pub idx: usize,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+impl<'a> SvMat<'a> {
+    /// Whether both backends have a kernel that decodes the matrix.
+    pub fn decodes_on_card(&self) -> bool {
+        use cortiq_core::TensorDtype as T;
+        matches!(self.model.tensors[self.idx].dtype, T::Q8Row | T::Q8_2f | T::Q4TiledP) && self.rows.is_multiple_of(16) && self.cols.is_multiple_of(32)
+    }
+
+    /// The plane row-major in f16: the container's own bytes, or the tensor
+    /// decoded by the host.
+    pub fn half(&self) -> Result<std::borrow::Cow<'a, [u8]>, String> {
+        let e = &self.model.tensors[self.idx];
+        let bytes = self.model.entry_bytes(e);
+        let n = self.rows * self.cols;
+        if e.dtype == cortiq_core::TensorDtype::F16 {
+            return bytes.get(..n * 2).map(std::borrow::Cow::Borrowed).ok_or_else(|| format!("{}: a short tensor", e.name));
+        }
+        let threads = crate::pool::Pool::effective_threads().max(1);
+        let w = crate::seedvr2::matrix_f32(self.model, self.idx, threads)?;
+        if w.len() != n {
+            return Err(format!("{}: {} values for {}x{}", e.name, w.len(), self.rows, self.cols));
+        }
+        let mut out = vec![0u8; n * 2];
+        let per = n.div_ceil(threads).max(1 << 16);
+        std::thread::scope(|s| {
+            for (o, v) in out.chunks_mut(per * 2).zip(w.chunks(per)) {
+                s.spawn(move || {
+                    for (o, v) in o.chunks_exact_mut(2).zip(v) {
+                        o.copy_from_slice(&cortiq_core::quant::f32_to_f16(*v).to_le_bytes());
+                    }
+                });
+            }
+        });
+        Ok(std::borrow::Cow::Owned(out))
+    }
+}
+
+/// One AdaSingle layer's modulation of a stream (`[dim]` each).
+#[derive(Clone, Copy)]
+pub struct SvMod<'a> {
+    pub scale: &'a [f32],
+    pub shift: &'a [f32],
+    pub gate: &'a [f32],
+}
+
+/// One stream's (video, text or shared `all`) weights of a SeedVR2 block.
+#[derive(Clone, Copy)]
+pub struct SvStream<'a> {
+    pub qkv: SvMat<'a>,
+    pub qkv_b: Option<&'a [f32]>,
+    pub out: SvMat<'a>,
+    pub out_b: &'a [f32],
+    /// Per-head q/k RMS norm weights (`[128]`).
+    pub nq: &'a [f32],
+    pub nk: &'a [f32],
+    pub mlp_in: SvMat<'a>,
+    pub mlp_in_b: Option<&'a [f32]>,
+    pub mlp_gate: Option<SvMat<'a>>,
+    pub mlp_out: SvMat<'a>,
+    pub mlp_out_b: Option<&'a [f32]>,
+    /// The modulation of `[attention, mlp]`.
+    pub mods: [SvMod<'a>; 2],
+}
+
+/// One NaDiT block: the video stream and the text stream (`None`: shared).
+#[derive(Clone, Copy)]
+pub struct SvBlock<'a> {
+    pub vid: SvStream<'a>,
+    pub txt: Option<SvStream<'a>>,
+    pub txt_skip_mlp: bool,
+}
+
+impl<'a> SvBlock<'a> {
+    /// The block's weight matrices, of both streams.
+    pub fn mats(&self) -> impl Iterator<Item = &SvMat<'a>> {
+        std::iter::once(&self.vid)
+            .chain(self.txt.as_ref())
+            .flat_map(|s| [&s.qkv, &s.out, &s.mlp_in, &s.mlp_out].into_iter().chain(s.mlp_gate.as_ref()))
+    }
+}
+
+/// The window plan of one layer kind, as the card reads it.
+pub struct SvPlan<'a> {
+    /// Video rows into the window-major attention buffer: `(dst, src)`.
+    pub gv_dst: &'a [u32],
+    pub gv_src: &'a [u32],
+    /// Text rows into every window: `(dst, src)`.
+    pub gt_dst: &'a [u32],
+    pub gt_src: &'a [u32],
+    /// Rotation tables in the original row order: cos/sin `[n_v][pairs]`.
+    pub cos: &'a [f32],
+    pub sin: &'a [f32],
+    /// The text's rotation (`None`: the 7B, no text rotation).
+    pub tcos: Option<&'a [f32]>,
+    pub tsin: Option<&'a [f32]>,
+    /// Per video row in the original order: its row in the attention output.
+    pub av_src: &'a [u32],
+    /// Window prefix sums over the attention rows (`n_win + 1` entries): the
+    /// segment of window `w` is `cu[w]..cu[w + 1]`, its video rows first.
+    pub cu: &'a [u32],
+    /// Per window: its video token count.
+    pub vid_len: &'a [u32],
+    /// Rows of the attention buffer.
+    pub cat_rows: usize,
+}
+
+/// The transformer stack over `x` `[n_v][dim]` and `t` `[n_t][dim]`, in place
+/// on the card from the first block to the last. `false`: nothing was
+/// written and the caller runs its host path.
+pub struct SvDitJob<'a> {
+    /// The container the weights came from (the card cache's validity).
+    pub model: usize,
+    pub dim: usize,
+    pub heads: usize,
+    pub pairs: usize,
+    pub n_v: usize,
+    pub n_t: usize,
+    pub swiglu: bool,
+    pub x: &'a mut [f32],
+    pub t: &'a mut [f32],
+    pub blocks: &'a [SvBlock<'a>],
+    pub block_plan: &'a [usize],
+    pub plans: &'a [SvPlan<'a>],
+}
+
+/// The SeedVR2 block stack on the card. `false`: not done, run the host path.
+#[allow(unused_variables)]
+pub fn sv_dit(job: &mut SvDitJob<'_>) -> bool {
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::seedvr2_dit(job),
+        #[cfg(all(feature = "gpu", not(target_os = "macos")))]
+        Backend::Wgpu => crate::gpu_wgpu::seedvr2::dit(job),
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
+}
+
+/// One stage of a SeedVR2 VAE half over an activation `[c][h][w]`.
+pub enum SvVaeOp<'a> {
+    /// A 3x3 zero-padded convolution (stride 1) and its bias; `w` `[oc][ic][9]`.
+    Conv { w: &'a [f32], b: &'a [f32], ic: usize, oc: usize },
+    /// The downsampler: a 3x3 convolution at stride 2 with one zero row and
+    /// column on the far side; `w` `[oc][ic][9]`.
+    Down { w: &'a [f32], b: &'a [f32], ic: usize, oc: usize },
+    /// A 1x1 convolution and its bias; `w` `[oc][ic]`.
+    Point { w: &'a [f32], b: &'a [f32], ic: usize, oc: usize },
+    /// GroupNorm(32, affine) then optional SiLU, in place.
+    Gn { w: &'a [f32], b: &'a [f32], c: usize, silu: bool },
+    /// Keep the activation for the resnet's add.
+    Save,
+    /// Add the kept activation, through a 1x1 convolution (and its bias) when
+    /// the branch changes the channel count.
+    Add { via: Option<(&'a [f32], &'a [f32])> },
+    /// The mid-block attention: GN, q/k/v, one 512-wide head at 1/sqrt(512),
+    /// the output projection and the residual, over `c` channels.
+    Attn {
+        gn_w: &'a [f32],
+        gn_b: &'a [f32],
+        q: (&'a [f32], &'a [f32]),
+        k: (&'a [f32], &'a [f32]),
+        v: (&'a [f32], &'a [f32]),
+        o: (&'a [f32], &'a [f32]),
+        c: usize,
+    },
+    /// The upsampler: 1x1 to `4c` channels with bias, then the 2x pixel shuffle.
+    Upsample { w: &'a [f32], b: &'a [f32], c: usize },
+}
+
+/// A SeedVR2 VAE half over `x` `[c][h][w]` on the card: the result and its
+/// `(c, h, w)`. `None`: the caller runs its host path.
+#[allow(unused_variables)]
+pub fn sv_vae(
+    ops: &[SvVaeOp<'_>],
+    model: usize,
+    x: &[f32],
+    c: usize,
+    h: usize,
+    w: usize,
+) -> Option<(Vec<f32>, usize, usize, usize)> {
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::seedvr2_vae(ops, model, x, c, h, w),
+        #[cfg(all(feature = "gpu", not(target_os = "macos")))]
+        Backend::Wgpu => crate::gpu_wgpu::seedvr2::vae(ops, model, x, c, h, w),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    }
+}
+
+/// Whether the backend has a SeedVR2 device path at all.
+pub fn sv_available() -> bool {
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::seedvr2_available(),
+        #[cfg(all(feature = "gpu", not(target_os = "macos")))]
+        Backend::Wgpu => crate::gpu_wgpu::seedvr2::available(),
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
+}
+
+/// Drop the card-side SeedVR2 weight cache (a new model or run: its host
+/// weights are keyed by addresses the old ones may have freed).
+pub fn sv_release() {
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::seedvr2_release(),
+        #[cfg(all(feature = "gpu", not(target_os = "macos")))]
+        Backend::Wgpu => crate::gpu_wgpu::seedvr2::release(),
+        #[allow(unreachable_patterns)]
+        _ => {}
     }
 }
 

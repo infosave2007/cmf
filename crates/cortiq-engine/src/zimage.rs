@@ -479,6 +479,50 @@ pub(crate) mod host_gemm {
         gemm_nt_ld(x, w, y, m, n, k, m, pool)
     }
 
+    /// `gemm_nt` on the host only: the AVX2 kernel when K is a multiple of
+    /// 8, otherwise the plain host dot (`fcd_ops::gemm_nt_host`). Callers
+    /// that need f32 host arithmetic take this instead of `gemm_nt`: the
+    /// latter hands the first calls of an undecided shape class to the probed
+    /// device arm, whose f16 tensor-core numbers stay in `y` after the probe
+    /// settles on the CPU. SeedVR2's parity check caught exactly that.
+    pub(crate) fn gemm_nt_host(
+        x: &[f32],
+        w: &[f32],
+        y: &mut [f32],
+        n: usize,
+        k: usize,
+        m: usize,
+        pool: Option<&Pool>,
+    ) {
+        gemm_nt_ld_host(x, w, y, m, n, k, m, pool)
+    }
+
+    /// `gemm_nt_ld` on the host only (see `gemm_nt_host`).
+    pub(crate) fn gemm_nt_ld_host(
+        x: &[f32],
+        w: &[f32],
+        y: &mut [f32],
+        ldy: usize,
+        n: usize,
+        k: usize,
+        m: usize,
+        pool: Option<&Pool>,
+    ) {
+        if native() && k % 8 == 0 {
+            gemm_nt_ld(x, w, y, ldy, n, k, m, pool);
+            return;
+        }
+        if ldy == m {
+            crate::fcd_ops::gemm_nt_host(&x[..n * k], &w[..m * k], &mut y[..n * m], n, k, m, pool);
+        } else {
+            let mut tmp = vec![0f32; n * m];
+            crate::fcd_ops::gemm_nt_host(&x[..n * k], &w[..m * k], &mut tmp, n, k, m, pool);
+            for i in 0..n {
+                y[i * ldy..i * ldy + m].copy_from_slice(&tmp[i * m..(i + 1) * m]);
+            }
+        }
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn hsum(v: std::arch::x86_64::__m256) -> f32 {
