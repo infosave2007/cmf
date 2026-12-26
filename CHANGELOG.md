@@ -42,6 +42,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (GLM-5.4's coding file).
 - CUDA, the same models: when a file's experts fit neither the cards nor the memory, the log names `CMF_GLM_KEEP=fit`. Ling-3.3-flash's
   4-bit file (296 GB) on a 96 GB card and 176 GB of memory: 1.3 tok/s with all its experts, 46 with `fit` on new coding questions.
+- CUDA, Hy4.1-flash over several cards (`CMF_CUDA_SPREAD=all`): each card computes the experts it holds, their inputs go to it once a
+  layer, and the arenas of all the cards are filled evenly. On four Tesla V100 `q4tp` writes code at 40.9 tok/s for 33.2 without drafts and
+  67.0 with them, `q2tp` 42.9 and 47.8. The routing, the field-wise layers, the hyper-connections' norms and the pooling before the sparse
+  attention's index have kernels of their own for one row.
+- The web panel's studio: a job shows its stage, the time left, the model and the card it runs on; before the start, whether the job
+  fits the free memory of the card and the machine. On several cards a job goes to the one with the most free memory
+  (`CMF_MEDIA_CUDA_DEVICE`).
+
+### Fixed
+- The web panel's studio: a finished job stayed at "Starting", because the check of the shelf had replaced the check of the jobs (since
+  0.9.66).
+- Cancelling a studio job ends the programs it started as well, and what it had written in part is removed.
 
 ## [0.9.70] — 2026-12-25
 
