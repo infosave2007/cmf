@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the row parameters of incoming experts, and the host selects cache victims without rescanning all their scores.
   The order in which the experts' outputs are summed is unchanged.
 
+### Fixed
+- Hy4.1-flash on CUDA reads long prompts in long calls again after several conversations at once. Those that were over kept their caches
+  on the card, 5.3 GB for three of them with `q4tp` on an RTX PRO 6000, and prompts went on in calls of 512 rows instead of 2,048. Now a
+  long prompt takes that room when it is worth more than the next turn of the conversation it belonged to: 3,791 tokens are read in 2.4 s
+  and 6,785 in 4.4 s, as before the others came.
+
 ## [0.9.72] — 2026-12-26
 
 ### Changed
