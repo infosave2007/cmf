@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- NemoChonk on CUDA shares a single token's off-card `q4tp` experts across CPU threads through the activation as well as
+  both projections. On AVX2 the host packs inputs in registers and schedules rows in groups of four. The order in which
+  the experts' outputs are summed is unchanged.
+
 ## [0.9.72] — 2026-12-26
 
 ### Changed
