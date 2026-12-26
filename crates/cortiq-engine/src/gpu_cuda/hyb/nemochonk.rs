@@ -5155,8 +5155,49 @@ fn eval_cpu_overflow_moe(
             all_q4_or_q2 && crate::qtensor::a8w8_enabled()
         };
 
+        let add_picks = |extra: &mut [f32], outputs: &[f32]| {
+            for (&(_, w), y) in scr.picks_cpu.iter().zip(outputs.chunks_exact(lat_dim)) {
+                for (a, &v) in extra.iter_mut().zip(y) {
+                    *a += w * v;
+                }
+            }
+        };
+
+        // As for verification, let each worker apply clamped_relu2 to the W1 rows it
+        // just wrote. Keep the single-row scalar reference when FMA is off, and
+        // keep the original pick order (including the order of the weighted sum).
+        #[cfg(target_arch = "x86_64")]
+        if exact
+            && !cpu_fused_decode()
+            && crate::qtensor::q4tp_host_fma_enabled(lat_dim)
+            && scr
+                .picks_cpu
+                .iter()
+                .all(|&(e, _)| crate::qtensor::q4tp_host_groups_enabled(width(e)))
+        {
+            scr.active_buf.clear();
+            for (i, &(e, _)) in scr.picks_cpu.iter().enumerate() {
+                scr.active_buf.push((e, i, 1));
+            }
+            if eval_host_split(
+                model,
+                m_cpu,
+                &scr.active_buf,
+                &[],
+                &scr.lat[..lat_dim],
+                cfg,
+                exact,
+                pool,
+                &mut scr.h_e,
+                &mut scr.y_e,
+            ) {
+                add_picks(&mut scr.extra, &scr.y_e);
+                return true;
+            }
+        }
+
         if m == 1 && can_tiledp {
-            let (e, wt) = scr.picks_cpu[0];
+            let e = scr.picks_cpu[0].0;
             let [w1, w2] = &m_cpu.experts[e];
             let inter = w1.rows();
             let dt1 = w1.model_dtype().unwrap();
@@ -5188,9 +5229,7 @@ fn eval_cpu_overflow_moe(
                     Some(pool),
                     exact,
                 ) {
-                    for (a, &v) in scr.extra[..lat_dim].iter_mut().zip(&scr.y_e[..lat_dim]) {
-                        *a += wt * v;
-                    }
+                    add_picks(&mut scr.extra, &scr.y_e);
                     return true;
                 }
             }
@@ -5260,11 +5299,7 @@ fn eval_cpu_overflow_moe(
                 }
             });
             if ok.load(Ordering::Relaxed) {
-                for (&(_, w), y) in scr.picks_cpu.iter().zip(scr.y_e.chunks(lat_dim)) {
-                    for (a, &v) in scr.extra[..lat_dim].iter_mut().zip(y) {
-                        *a += w * v;
-                    }
-                }
+                add_picks(&mut scr.extra, &scr.y_e);
                 return true;
             }
         }
@@ -5321,11 +5356,7 @@ fn eval_cpu_overflow_moe(
                 ok = crate::qtensor::tiledp_rows_host_own(&mut sets, &xs, Some(pool), exact);
             }
             if ok {
-                for (&(_, w), y) in scr.picks_cpu.iter().zip(scr.y_e.chunks(lat_dim)) {
-                    for (a, &v) in scr.extra[..lat_dim].iter_mut().zip(y) {
-                        *a += w * v;
-                    }
-                }
+                add_picks(&mut scr.extra, &scr.y_e);
                 return true;
             }
         }

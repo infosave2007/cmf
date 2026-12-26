@@ -93,8 +93,8 @@ pub(crate) fn cpu_exact_decode() -> bool {
     })
 }
 
-/// The experts `active` (number, first row of its output, rows) of a step of
-/// several rows on all the threads together, into `y_e`: q4tp ones as float rows (`exact`), q2tp ones
+/// The experts `active` (number, first row of its output, rows) in output order, on all the threads
+/// together, into `y_e`. For a single token `by_exp` may be empty. q4tp ones as float rows (`exact`), q2tp ones
 /// by the integer rows of `QTensor::matmat`, to the bit. False: another or a mixed codec, or no kernel here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_host_split(
@@ -127,13 +127,25 @@ pub(crate) fn eval_host_split(
     let hidden: usize = active.iter().map(|&(e, _, b)| b * width(e)).sum();
     h_e.resize(hidden, 0.0);
     y_e.resize(rows * lat_dim, 0.0);
-    let toks: Vec<Vec<usize>> = active.iter().map(|&(e, _, _)| by_exp[e].iter().map(|&(t, _)| t).collect()).collect();
-    let at: Vec<Vec<usize>> = active.iter().map(|&(_, first, b)| (first..first + b).collect()).collect();
+    // Both projections use the same contiguous row ranges. Avoid allocating
+    // two index lists per expert, especially for single-token misses.
+    let toks: Vec<usize> = if by_exp.is_empty() {
+        debug_assert_eq!(lat.len(), lat_dim);
+        vec![0; rows]
+    } else {
+        let mut toks = Vec::with_capacity(rows);
+        for &(e, _, _) in active {
+            toks.extend(by_exp[e].iter().map(|&(t, _)| t));
+        }
+        toks
+    };
+    let at: Vec<usize> = (0..rows).collect();
     let relu2 = |row: &mut [f32]| row.iter_mut().for_each(|v| *v = clamped_relu2(*v, cfg.clamp_scale));
-    let one = |i: usize, xs: &[&[f32]], offs: &[Vec<usize>], out: &mut [f32]| {
+    let one = |i: usize, xs: &[&[f32]], offs: &[usize], out: &mut [f32]| {
         let mut sets = Vec::with_capacity(active.len());
         let mut rest = out;
-        for (&(e, _, b), x_offs) in active.iter().zip(offs) {
+        for &(e, first, b) in active {
+            let x_offs = &offs[first..first + b];
             let Some(bytes) = bytes(e, i) else { return false };
             let n_out = if i == 0 { width(e) } else { lat_dim };
             let (out, tail) = rest.split_at_mut(b * n_out);
@@ -144,6 +156,13 @@ pub(crate) fn eval_host_split(
         if !q4 {
             return tiledp_matmat_host_own_then(&mut sets, xs, Some(pool), false, then);
         }
+        // Let the costlier rows go first, so a wide expert shared by
+        // several tokens doesn't leave most threads idle at the barrier.
+        // The output slices move with the jobs, not the final reduction.
+        sets.sort_unstable_by_key(|s| {
+            let cols = s.x_offs.first().and_then(|&j| xs.get(j)).map_or(0, |x| x.len());
+            std::cmp::Reverse(cols * s.x_offs.len())
+        });
         float_activations_scope(|| tiledp_matmat_host_own_then(&mut sets, xs, Some(pool), true, then))
     };
     let xs: Vec<&[f32]> = lat.chunks_exact(lat_dim).collect();

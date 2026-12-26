@@ -882,7 +882,12 @@ impl Pool {
     /// computed exactly as in the serial path → bit-identical output.
     pub fn run_rows(&self, rows: usize, f: &(dyn Fn(usize, usize) + Sync)) {
         let grain = grain_for(rows, self.threads.len() + 1);
-        let chunks = rows.div_ceil(grain.max(1));
+        self.run_rows_grain(rows, grain, f);
+    }
+
+    /// As `run_rows`, with a chunk size chosen for the kernel's row tile.
+    pub(crate) fn run_rows_grain(&self, rows: usize, grain: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+        let chunks = rows.div_ceil(grain);
         let next = AtomicUsize::new(0);
         self.run_limited(chunks, &|_w, _n| loop {
             let start = next.fetch_add(grain, Ordering::Relaxed);
