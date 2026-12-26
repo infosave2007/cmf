@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - `cortiq-engine`'s package leaves out the test models of GLM-5.4 and Ling-3.3-flash, over crates.io's 10 MB with them.
+- wgpu on Windows through DX12, by @vaskes (#328): the compute programs that FXC, the compiler wgpu uses there without `dxcompiler.dll`,
+  refused are written so that it takes them; workgroup memory is no longer zeroed there, which had cost minutes of compiling; the two
+  attention programs over its 32 KB of shared memory give way to their smaller twins. SeedVR2 measured on Windows 11 through the
+  processor, Vulkan, DX12 and CUDA: `scripts/seedvr2/accept_wsa_report_windows.md`.
 
 ## [0.9.71] — 2026-12-26
 
