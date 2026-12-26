@@ -26,6 +26,7 @@
 //! host path.
 
 use crate::gpu::{SvDitJob, SvMat, SvPlan, SvStream, SvVaeOp};
+use crate::seedvr2_plan::{plan, SvAttn, SvConv, SvNorm, SvProgram, SvStep, SvWork};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -65,17 +66,15 @@ fn mp_of(m: usize) -> usize {
 // new container drops the old set), released by `gpu::sv_release`.
 // ════════════════════════════════════════════════════════════════════
 
-struct Ent {
-    buf: Arc<wgpu::Buffer>,
-    bytes: u64,
-}
-
 struct SvState {
     model: usize,
-    bytes: u64,
-    mats: HashMap<(u64, usize), Ent>,
-    vecs: HashMap<(u64, usize), Ent>,
+    /// The transformer's planes, everyone's vectors, the autoencoder's
+    /// convolutions, and what each kind takes.
+    mats: HashMap<usize, Arc<wgpu::Buffer>>,
+    vecs: HashMap<(u64, usize), Arc<wgpu::Buffer>>,
     convs: HashMap<(u64, usize), Arc<VConvEnt>>,
+    mbytes: u64,
+    vbytes: u64,
     cbytes: u64,
     /// Weight bytes written but not yet submitted: `queue.write_buffer` keeps
     /// its staging copy until the next submit, and a 7B stack uploads 15 GiB
@@ -84,6 +83,10 @@ struct SvState {
 }
 
 impl SvState {
+    fn new(model: usize) -> Self {
+        SvState { model, mats: HashMap::new(), vecs: HashMap::new(), convs: HashMap::new(), mbytes: 0, vbytes: 0, cbytes: 0, staged: 0 }
+    }
+
     /// Submit an empty command buffer once enough weight bytes are staged, so
     /// the copies run and the staging memory is released.
     fn flush_staged(&mut self, c: &Ctx) {
@@ -104,39 +107,90 @@ pub(crate) fn release() {
     }
 }
 
+/// Which weights a program is about to read.
+#[derive(Clone, Copy, PartialEq)]
+enum Kept {
+    /// The transformer's planes.
+    Mats,
+    /// The autoencoder's convolutions.
+    Convs,
+}
+
+/// `need` more bytes beside the weights on the card, under its budget. The
+/// other half's go when they are in the way: a picture runs the halves one
+/// after another, and an upload costs less than the host's path.
+fn make_room(c: &Ctx, model: usize, need: u64, kept: Kept) -> Res<()> {
+    let mut g = SV.lock().map_err(|_| "the weight cache lock")?;
+    let mut held = 0;
+    if g.as_ref().is_some_and(|st| st.model != model) {
+        *g = None;
+    }
+    if let Some(st) = g.as_mut() {
+        held = st.mbytes + st.vbytes + st.cbytes;
+        if held.saturating_add(need) > c.vram_budget {
+            if kept == Kept::Mats {
+                st.convs.clear();
+                st.cbytes = 0;
+            } else {
+                st.mats.clear();
+                st.mbytes = 0;
+            }
+            held = st.mbytes + st.vbytes + st.cbytes;
+            drop(g);
+            // a buffer's memory comes back once the queue has let go of it
+            zi::wait(c);
+        }
+    }
+    if held.saturating_add(need) > c.vram_budget {
+        return Err(format!(
+            "this size needs {} MB beside {} MB of weights, over the card's {} MB",
+            need >> 20,
+            held >> 20,
+            c.vram_budget >> 20
+        ));
+    }
+    Ok(())
+}
+
 /// Whether this backend has a SeedVR2 device path at all.
 pub(crate) fn available() -> bool {
     enabled() && zi::zctx().is_some()
 }
 
+/// A weight matrix's plane on the card: rows padded to 128, columns to 32.
+fn plane_bytes(m: &SvMat<'_>) -> u64 {
+    (m.rows.next_multiple_of(128) * m.cols.next_multiple_of(32) * 2) as u64
+}
+
 /// A weight matrix as an f16 plane, the tensor cores' tile padding applied
-/// (rows to 128, columns to 32) when the container's own shape does not
-/// already line up. `bytes` is the row-major `[rows][cols]` f16 source.
+/// when the container's own shape does not already line up.
 fn mat_buf(c: &Ctx, model: usize, m: &SvMat<'_>) -> Res<Arc<wgpu::Buffer>> {
-    let n = m.rows * m.cols;
-    if m.rows == 0 || m.cols == 0 || m.bytes.len() != n * 2 {
-        return err("a weight matrix whose bytes do not match its shape");
-    }
-    let rows_p = m.rows.next_multiple_of(128);
-    let cols_p = m.cols.next_multiple_of(32);
-    let bytes_p = rows_p * cols_p * 2;
-    let key = (m.key, n);
     {
         let mut g = SV.lock().map_err(|_| "the weight cache lock")?;
         if let Some(st) = g.as_mut() {
             if st.model != model {
                 *g = None;
-            } else if let Some(e) = st.mats.get(&key) {
-                return Ok(e.buf.clone());
+            } else if let Some(e) = st.mats.get(&m.idx) {
+                return Ok(e.clone());
             }
         }
     }
-    let buf = if rows_p == m.rows && cols_p == m.cols {
-        zi::sbuf_init(c, m.bytes, "sv_plane")
+    let (rows_p, cols_p) = (m.rows.next_multiple_of(128), m.cols.next_multiple_of(32));
+    let bytes_p = plane_bytes(m);
+    let whole = rows_p == m.rows && cols_p == m.cols;
+    let half = if whole && m.decodes_on_card() { Default::default() } else { m.half()? };
+    let buf = if half.is_empty() {
+        let b = zi::sbuf(c, bytes_p, "sv_plane");
+        zi::tensor_to_plane(c, m.model, m.idx, m.rows, m.cols, &b, &|p| 16 * p).ok_or("a weight matrix this backend does not decode")?;
+        b
+    } else if half.len() != m.rows * m.cols * 2 {
+        return err("a weight matrix whose bytes do not match its shape");
+    } else if whole {
+        zi::sbuf_init(c, &half, "sv_plane")
     } else {
         let mut p = vec![0u16; rows_p * cols_p];
         for r in 0..m.rows {
-            let src = &m.bytes[r * m.cols * 2..(r + 1) * m.cols * 2];
+            let src = &half[r * m.cols * 2..(r + 1) * m.cols * 2];
             let dst = &mut p[r * cols_p..r * cols_p + m.cols];
             for (i, v) in dst.iter_mut().enumerate() {
                 *v = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
@@ -146,10 +200,10 @@ fn mat_buf(c: &Ctx, model: usize, m: &SvMat<'_>) -> Res<Arc<wgpu::Buffer>> {
     };
     let buf = Arc::new(buf);
     let mut g = SV.lock().map_err(|_| "the weight cache lock")?;
-    let st = g.get_or_insert_with(|| SvState { model, bytes: 0, mats: HashMap::new(), vecs: HashMap::new(), convs: HashMap::new(), cbytes: 0, staged: 0 });
-    st.bytes += bytes_p as u64;
-    st.mats.insert(key, Ent { buf: buf.clone(), bytes: bytes_p as u64 });
-    st.staged += bytes_p as u64;
+    let st = g.get_or_insert_with(|| SvState::new(model));
+    st.mbytes += bytes_p;
+    st.mats.insert(m.idx, buf.clone());
+    st.staged += bytes_p;
     st.flush_staged(c);
     Ok(buf)
 }
@@ -169,7 +223,7 @@ fn vec_buf(c: &Ctx, model: usize, v: &[f32], pad: usize) -> Res<Arc<wgpu::Buffer
             if st.model != model {
                 *g = None;
             } else if let Some(e) = st.vecs.get(&key) {
-                return Ok(e.buf.clone());
+                return Ok(e.clone());
             }
         }
     }
@@ -177,9 +231,9 @@ fn vec_buf(c: &Ctx, model: usize, v: &[f32], pad: usize) -> Res<Arc<wgpu::Buffer
     data[..v.len()].copy_from_slice(v);
     let buf = Arc::new(zi::sbuf_init(c, bytemuck::cast_slice(&data), "sv_vec"));
     let mut g = SV.lock().map_err(|_| "the weight cache lock")?;
-    let st = g.get_or_insert_with(|| SvState { model, bytes: 0, mats: HashMap::new(), vecs: HashMap::new(), convs: HashMap::new(), cbytes: 0, staged: 0 });
-    st.bytes += (len * 4) as u64;
-    st.vecs.insert(key, Ent { buf: buf.clone(), bytes: (len * 4) as u64 });
+    let st = g.get_or_insert_with(|| SvState::new(model));
+    st.vbytes += (len * 4) as u64;
+    st.vecs.insert(key, buf.clone());
     st.staged += (len * 4) as u64;
     st.flush_staged(c);
     Ok(buf)
@@ -214,7 +268,7 @@ var<workgroup> red: array<f32, 256>;
 
 @compute @workgroup_size(256)
 fn sv_norm(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) t: u32) {
-  let row = wid.x;
+  let row = wid.x + wid.y * 65535u;
   let w4 = p.dmp / 4u;
   let hw = (p.flags & 1u) != 0u;
   let hm = (p.flags & 2u) != 0u;
@@ -359,82 +413,6 @@ fn sv_qkg(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
 }
 "#;
 
-/// The windowed flash attention: one workgroup (8 query rows, a lane per
-/// four head dimensions) per tile of every window segment its x index
-/// reaches; f32 online softmax, scale 1/sqrt(128).
-const FLASH_SRC: &str = r#"
-enable f16;
-struct FP { d: u32, scale: f32, nwin: u32, _a: u32, _b: u32, _c: u32, _d: u32, _e: u32 };
-@group(0) @binding(0) var<storage, read> qkv: array<vec4<f16>>;
-@group(0) @binding(1) var<storage, read> cu: array<u32>;
-@group(0) @binding(2) var<storage, read_write> outp: array<f32>;
-@group(0) @binding(3) var<uniform> p: FP;
-var<workgroup> sh: array<f32, 256>;
-
-@compute @workgroup_size(256)
-fn sv_flash(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
-  let tx = wid.x;
-  let h = wid.y;
-  let r = tid / 32u;
-  let lane = tid % 32u;
-  let d = p.d;
-  let ld4 = 3u * d / 4u;
-  let kw = d / 4u;
-  let hw = h * 32u;
-  for (var w = 0u; w < p.nwin; w = w + 1u) {
-    let s0 = cu[w];
-    let s1 = cu[w + 1u];
-    let len = s1 - s0;
-    let q0 = tx * 8u + r;
-    let valid = q0 < len;
-    var q = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
-    if (valid) {
-      let qv = qkv[(s0 + q0) * ld4 + hw + lane];
-      q[0] = f32(qv.x);
-      q[1] = f32(qv.y);
-      q[2] = f32(qv.z);
-      q[3] = f32(qv.w);
-    }
-    var m = -1.0e30;
-    var ls = 0.0;
-    var acc = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
-    for (var j = 0u; j < len; j = j + 1u) {
-      let kbase = (s0 + j) * ld4 + hw + lane;
-      let kv = qkv[kbase + kw];
-      sh[tid] = q[0] * f32(kv.x) + q[1] * f32(kv.y) + q[2] * f32(kv.z) + q[3] * f32(kv.w);
-      workgroupBarrier();
-      var st = 16u;
-      loop {
-        if (st == 0u) { break; }
-        if (lane < st) { sh[r * 32u + lane] = sh[r * 32u + lane] + sh[r * 32u + lane + st]; }
-        workgroupBarrier();
-        st = st >> 1u;
-      }
-      let sc = sh[r * 32u] * p.scale;
-      workgroupBarrier();
-      let mn = max(m, sc);
-      let alpha = exp(m - mn);
-      let pv = exp(sc - mn);
-      ls = ls * alpha + pv;
-      m = mn;
-      let vv = qkv[kbase + 2u * kw];
-      acc[0] = acc[0] * alpha + pv * f32(vv.x);
-      acc[1] = acc[1] * alpha + pv * f32(vv.y);
-      acc[2] = acc[2] * alpha + pv * f32(vv.z);
-      acc[3] = acc[3] * alpha + pv * f32(vv.w);
-    }
-    if (valid) {
-      let inv = 1.0 / ls;
-      let ob = (s0 + q0) * d + h * 128u + lane * 4u;
-      outp[ob] = acc[0] * inv;
-      outp[ob + 1u] = acc[1] * inv;
-      outp[ob + 2u] = acc[2] * inv;
-      outp[ob + 3u] = acc[3] * inv;
-    }
-  }
-}
-"#;
-
 /// The attention output back into a stream's pixel order: mode 0 takes the
 /// video rows through the per-pixel map, mode 1 averages the text rows over
 /// the windows; written f16 into the next GEMM's panel (`[rows][dmp]`, the
@@ -442,7 +420,7 @@ fn sv_flash(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_ind
 const GATH_SRC: &str = r#"
 enable f16;
 struct GP { mode: u32, rows: u32, real: u32, dim: u32, dmp: u32, nwin: u32, invn: f32, ldatt: u32 };
-@group(0) @binding(0) var<storage, read> att: array<f32>;
+@group(0) @binding(0) var<storage, read> att: array<vec2<u32>>;
 @group(0) @binding(1) var<storage, read> map: array<u32>;
 @group(0) @binding(2) var<storage, read> cu: array<u32>;
 @group(0) @binding(3) var<storage, read> vl: array<u32>;
@@ -455,23 +433,19 @@ fn sv_gath(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
   if (idx >= p.rows * w4) { return; }
   let row = idx / w4;
   let c0 = (idx % w4) * 4u;
-  var v = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
-  if (row < p.real) {
+  var v = vec4<f32>(0.0);
+  if (row < p.real && c0 < p.dim) {
     if (p.mode == 0u) {
-      let src = map[row] * p.ldatt;
-      for (var u = 0u; u < 4u; u = u + 1u) {
-        if (c0 + u < p.dim) { v[u] = att[src + c0 + u]; }
-      }
+      let a = att[(map[row] * p.ldatt + c0) / 4u];
+      v = vec4<f32>(unpack2x16float(a.x), unpack2x16float(a.y));
     } else {
       for (var w = 0u; w < p.nwin; w = w + 1u) {
-        let base = (cu[w] + vl[w] + row) * p.ldatt;
-        for (var u = 0u; u < 4u; u = u + 1u) {
-          if (c0 + u < p.dim) { v[u] = v[u] + att[base + c0 + u] * p.invn; }
-        }
+        let a = att[((cu[w] + vl[w] + row) * p.ldatt + c0) / 4u];
+        v = v + vec4<f32>(unpack2x16float(a.x), unpack2x16float(a.y)) * p.invn;
       }
     }
   }
-  outp[idx] = vec2<u32>(pack2x16float(vec2<f32>(v[0], v[1])), pack2x16float(vec2<f32>(v[2], v[3])));
+  outp[idx] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
 }
 "#;
 
@@ -552,9 +526,38 @@ fn sv_gres(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
 struct Rec<'a> {
     c: &'a Ctx,
     calls: ZCalls,
+    /// The products recorded and not yet submitted, in multiplications.
+    work: u64,
 }
 
-impl Rec<'_> {
+/// What one submission holds at the most: a display's driver resets a card
+/// that a single one keeps busy for seconds.
+const SUBMIT: u64 = 1 << 40;
+
+impl<'a> Rec<'a> {
+    fn new(c: &'a Ctx) -> Self {
+        Rec { c, calls: ZCalls::default(), work: 0 }
+    }
+
+    /// Hand the card what is recorded.
+    fn submit(&mut self) {
+        let calls = std::mem::take(&mut self.calls);
+        self.work = 0;
+        let mut enc = self.c.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            calls.record(&mut pass, None);
+        }
+        self.c.queue.submit(Some(enc.finish()));
+    }
+
+    /// The same once there is enough of it.
+    fn split(&mut self) {
+        if self.work >= SUBMIT {
+            self.submit();
+        }
+    }
+
     fn k(&mut self, key: &str, src: &str, entry: &str, bufs: &[&wgpu::Buffer], grid: (u32, u32, u32)) -> Res<()> {
         let pipe = zi::pipeline(self.c, key, src, entry).ok_or("the kernel pipeline")?;
         let bg = zi::bg(self.c, &pipe, bufs);
@@ -562,27 +565,47 @@ impl Rec<'_> {
         Ok(())
     }
 
+    /// One product into `out` from byte `off` on, `len` bytes of it (0: whole).
+    fn mm(&mut self, g: MmCfg, a: &MmArgs, plane: &wgpu::Buffer, act: &wgpu::Buffer, (out, off, len): (&wgpu::Buffer, u64, u64)) -> Res<()> {
+        if !a.n.is_multiple_of(g.bn) || !a.k.is_multiple_of(g.bk) {
+            return err("a product of this shape");
+        }
+        let grid = (a.n / g.bn, a.m.div_ceil(g.bm));
+        if grid.0 > 65535 || grid.1 > 65535 {
+            return err("a product over the dispatch limit");
+        }
+        let pipe = zi::mm_pipe(self.c, g).ok_or("a product's pipeline")?;
+        let u = zi::mm_uniform(self.c, a);
+        let bg = self.c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sv_mm"),
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[
+                super::bind_buf(0, plane),
+                super::bind_buf(1, act),
+                if len == 0 { super::bind_buf(2, out) } else { super::bind_buf_off(2, out, off, len) },
+                super::bind_buf(3, &u),
+            ],
+        });
+        self.split();
+        self.work += a.m as u64 * a.n as u64 * a.k as u64;
+        self.calls.push_mm(Class::Io, MmCall { pipe, bg, grid, mnk: [a.m, a.n, a.k], bits: false });
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn gemm(&mut self, m: usize, n: usize, k: usize, ldo: usize, epi: Epi, plane: &wgpu::Buffer, act: &wgpu::Buffer, out: &wgpu::Buffer) -> Res<()> {
-        let g = zi::default_cfg(epi);
         let a = MmArgs { m: m as u32, n: n as u32, k: k as u32, ldo: ldo as u32, ocol: 0, arow: 0, oscale: 1.0, conv: [0; 3] };
-        let mc = zi::mm_call(self.c, g, &a, plane, act, out).ok_or("a GEMM of this shape")?;
-        self.calls.push_mm(Class::Io, mc);
-        Ok(())
+        self.mm(zi::default_cfg(epi), &a, plane, act, (out, 0, 0))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn conv(&mut self, mode: u32, m: usize, n: usize, k: usize, ldo: usize, conv: [u32; 3], plane: &wgpu::Buffer, act: &wgpu::Buffer, out: &wgpu::Buffer) -> Res<()> {
         let g = MmCfg { conv: mode, ..zi::default_cfg(Epi::F32) };
         let a = MmArgs { m: m as u32, n: n as u32, k: k as u32, ldo: ldo as u32, ocol: 0, arow: 0, oscale: 1.0, conv };
-        if !a.n.is_multiple_of(g.bn) || !a.k.is_multiple_of(g.bk) {
-            return err("a convolution of this shape");
-        }
-        let mc = zi::mm_call(self.c, g, &a, plane, act, out).ok_or("a convolution of this shape")?;
-        self.calls.push_mm(Class::Io, mc);
-        Ok(())
+        self.mm(g, &a, plane, act, (out, 0, 0))
     }
 }
+
 // ════════════════════════════════════════════════════════════════════
 // The transformer stack.
 // ════════════════════════════════════════════════════════════════════
@@ -601,7 +624,8 @@ struct PlanDev {
     cu: wgpu::Buffer,
     vl: wgpu::Buffer,
     nwin: usize,
-    max_tiles: usize,
+    /// Each window's first row and its rows, the text's included.
+    wins: Vec<(usize, usize)>,
 }
 
 fn check_stream(s: &SvStream<'_>, dim: usize, ff: usize, swiglu: bool) -> Res<()> {
@@ -665,7 +689,7 @@ fn norm_k(
     off: usize,
 ) -> Res<()> {
     let u = zi::ubuf(rec.c, &[rows_real as u32, dim as u32, dim as u32, flags, NORM_EPS.to_bits(), off as u32, (off + dim) as u32, 0]);
-    rec.k("sv_norm", NORM_SRC, "sv_norm", &[x, zero, mods, xn, &u], (rows_p as u32, 1, 1))
+    rec.k("sv_norm", NORM_SRC, "sv_norm", &[x, zero, mods, xn, &u], (rows_p.min(65535) as u32, rows_p.div_ceil(65535) as u32, 1))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -697,6 +721,36 @@ fn qkg_k(
 ) -> Res<()> {
     let u = zi::ubuf(rec.c, &[dim as u32, dim as u32, pairs as u32, rope, 0, 0, 0, 0]);
     rec.k("sv_qkg", QKG_SRC, "sv_qkg", &[src, md, ms, cos, sin, nq, nk, dst, &u], (n as u32, heads as u32, 1))
+}
+
+/// One window's attention (`n` rows of the panel from `r0` on, every head) on
+/// the tensor cores: MiniMax-H3's kernel, which takes any number of rows.
+fn flash_k(rec: &mut Rec, qkv: &wgpu::Buffer, att: &wgpu::Buffer, r0: usize, n: usize, dim: usize, heads: usize) -> Res<()> {
+    let f = zi::default_flash();
+    if super::h3::vit_flash_shared(f, 128) > rec.c.device.limits().max_compute_workgroup_storage_size {
+        return err("an attention tile over the workgroup memory");
+    }
+    let src = super::h3::vit_flash_src(f, 128).ok_or("the attention's tile")?;
+    let pipe = zi::pipeline(rec.c, &format!("sv_flash_{}_{}_{}", f.nw, f.bc, zi::flash_thr()), &src, "vit_flash").ok_or("the attention's pipeline")?;
+    let scl = std::f32::consts::LOG2_E / 128f32.sqrt();
+    let d = dim as u32;
+    let u = zi::ubuf(rec.c, &[n as u32, n as u32, 3 * d, d, 2 * d, d, scl.to_bits(), 1f32.to_bits()]);
+    // a tile of queries reads whole, whatever of it the window fills
+    let (at, len) = ((r0 * 3 * dim * 2) as u64, ((n + 64) * 3 * dim * 2) as u64);
+    let bg = rec.c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sv_flash"),
+        layout: &pipe.get_bind_group_layout(0),
+        entries: &[
+            super::bind_buf_off(0, qkv, at, len),
+            super::bind_buf_off(1, qkv, at, len),
+            super::bind_buf_off(2, att, (r0 * dim * 2) as u64, (n * dim * 2) as u64),
+            super::bind_buf(3, &u),
+        ],
+    });
+    rec.split();
+    rec.work += (n * n * dim * 2) as u64;
+    rec.calls.push(Class::Io, Call { pipe, bg, grid: (n.div_ceil(f.nw as usize * 16) as u32, heads as u32, 1) });
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -819,52 +873,46 @@ fn run_dit(c: &Ctx, job: &mut SvDitJob<'_>) -> Res<()> {
     if cat_max == 0 {
         return err("a plan without rows");
     }
-    // The planes' bytes (unique keys) and this stack's activations, against
+    // The planes not yet on the card and this stack's activations, against
     // the adapter's weight budget before anything is uploaded.
-    let mut keys: HashMap<(u64, usize), u64> = HashMap::new();
-    for b in job.blocks.iter() {
-        for s in std::iter::once(&b.vid).chain(b.txt.as_ref()) {
-            for m in [&s.qkv, &s.out, &s.mlp_in, &s.mlp_out].into_iter().chain(s.mlp_gate.as_ref()) {
-                let n = m.rows * m.cols;
-                let bytes = (m.rows.next_multiple_of(128) * m.cols.next_multiple_of(32) * 2) as u64;
-                keys.entry((m.key, n)).or_insert(bytes);
-            }
-        }
-    }
-    let planes: u64 = keys.values().sum();
+    let missing = || -> Res<Vec<u64>> {
+        let g = SV.lock().map_err(|_| "the weight cache lock")?;
+        let have = g.as_ref().filter(|st| st.model == model);
+        Ok(job.blocks.iter().map(|b| b.mats().filter(|m| !have.is_some_and(|st| st.mats.contains_key(&m.idx))).map(plane_bytes).sum()).collect())
+    };
     let (w2, f2) = (dim as u64 * 2, ff as u64 * 2);
     let act: u64 = (n_v as u64 * dim as u64 * 4 + n_t as u64 * dim as u64 * 4)
-        + (nv_p as u64 * w2 + nt_p as u64 * w2) * 2
-        + (nv_p as u64 * f2 + nt_p as u64 * f2) * (if job.swiglu { 4 } else { 2 })
+        + (nv_p as u64 * w2 + nt_p as u64 * w2)
+        + (nv_p as u64 * f2 + nt_p as u64 * f2) * (if job.swiglu { 3 } else { 2 })
         + (nv_p as u64 * 3 * w2 + nt_p as u64 * 3 * w2)
-        + cat_max as u64 * 3 * w2
-        + cat_max as u64 * dim as u64 * 4
+        + (cat_max as u64 + 64) * 3 * w2
+        + cat_max as u64 * w2
         + (nv_p as u64 * dim as u64 * 4 + nt_p as u64 * dim as u64 * 4);
-    let cached_other: u64 = {
-        let g = SV.lock().map_err(|_| "the weight cache lock")?;
-        match g.as_ref() {
-            Some(st) if st.model == model => st
-                .mats
-                .iter()
-                .filter(|(k, _)| !keys.contains_key(k))
-                .map(|(_, e)| e.bytes)
-                .sum::<u64>()
-                + st.vecs.values().map(|e| e.bytes).sum::<u64>()
-                + st.cbytes,
-            _ => 0,
+    let act = act + (64 << 20);
+    // All the planes beside the buffers, or, on a card too small for that, one
+    // block's at a time: the last blocks' pass through instead of staying.
+    let mut pass = vec![false; nb];
+    if make_room(c, model, missing()?.iter().sum::<u64>() + act, Kept::Mats).is_err() {
+        let slot = job.blocks.iter().map(|b| b.mats().map(plane_bytes).sum()).max().unwrap_or(0);
+        if make_room(c, model, slot + act, Kept::Mats).is_err() {
+            // the planes an earlier picture left may be what is in the way
+            release();
+            zi::wait(c);
+            make_room(c, model, slot + act, Kept::Mats)?;
         }
-    };
-    if cached_other.saturating_add(planes).saturating_add(act).saturating_add(64 << 20) > c.vram_budget {
-        return Err(format!(
-            "the stack needs {} MB of planes and {} MB of activations, over the card's {} MB budget",
-            (cached_other + planes) >> 20,
-            act >> 20,
-            c.vram_budget >> 20
-        ));
+        let held = SV.lock().map_err(|_| "the weight cache lock")?.as_ref().map_or(0, |st| st.mbytes + st.vbytes + st.cbytes);
+        let mut room = c.vram_budget.saturating_sub(held + act + slot);
+        for (p, n) in pass.iter_mut().zip(missing()?) {
+            *p = n > room;
+            room -= if *p { 0 } else { n };
+        }
     }
     let lim = c.device.limits();
     let maxb = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size);
-    if cat_max as u64 * 3 * w2 > maxb || nv_p as u64 * dim as u64 * 4 > maxb {
+    if n_v > 65535 || n_t > 65535 {
+        return err("a stream over the dispatch limit");
+    }
+    if (cat_max as u64 + 64) * 3 * w2 > maxb || nv_p as u64 * dim as u64 * 4 > maxb {
         return err("an activation over the binding limit");
     }
     // The plans' index and rotation tables.
@@ -897,7 +945,10 @@ fn run_dit(c: &Ctx, job: &mut SvDitJob<'_>) -> Res<()> {
         };
         moff[bi] = (v, t);
     }
+    // both open until the last block is submitted: a plane that does not fit
+    // is as much a refusal as an activation
     let osc = c.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let vsc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let zero = zi::sbuf(c, 64, "sv_zero");
     let mods = zi::sbuf_init(c, bytemuck::cast_slice(&mvec), "sv_mods");
     let xb = zi::sbuf(c, (n_v * dim * 4) as u64, "sv_x");
@@ -908,96 +959,107 @@ fn run_dit(c: &Ctx, job: &mut SvDitJob<'_>) -> Res<()> {
     let xa_t = zi::sbuf(c, (nt_p * ff * 2) as u64, "sv_xa_t");
     let qkv_v = zi::sbuf(c, (nv_p * 3 * dim * 2) as u64, "sv_qkv_v");
     let qkv_t = zi::sbuf(c, (nt_p * 3 * dim * 2) as u64, "sv_qkv_t");
-    let qkv_w = zi::sbuf(c, (cat_max * 3 * dim * 2) as u64, "sv_qkv_w");
-    let att = zi::sbuf(c, (cat_max * dim * 4) as u64, "sv_att");
+    // the last window's tiles read up to a block of rows past its end
+    let qkv_w = zi::sbuf(c, ((cat_max + 64) * 3 * dim * 2) as u64, "sv_qkv_w");
+    let att = zi::sbuf(c, (cat_max * dim * 2) as u64, "sv_att");
     let y_v = zi::sbuf(c, (nv_p * dim * 4) as u64, "sv_y_v");
     let y_t = zi::sbuf(c, (nt_p * dim * 4) as u64, "sv_y_t");
     let h_v = zi::sbuf(c, (nv_p * ff * 2) as u64, "sv_h_v");
     let g_v = zi::sbuf(c, if job.swiglu { (nv_p * ff * 2) as u64 } else { 64 }, "sv_g_v");
     let h_t = zi::sbuf(c, (nt_p * ff * 2) as u64, "sv_h_t");
     let g_t = zi::sbuf(c, if job.swiglu { (nt_p * ff * 2) as u64 } else { 64 }, "sv_g_t");
-    if let Some(e) = pollster::block_on(osc.pop()) {
-        return Err(format!("the stack's buffers do not fit the card: {e:?}"));
-    }
     c.queue.write_buffer(&xb, 0, bytemuck::cast_slice(job.x));
     c.queue.write_buffer(&tb, 0, bytemuck::cast_slice(job.t));
 
-    let mut rec = Rec { c, calls: ZCalls::default() };
-    let scale = 1.0f32 / 128f32.sqrt();
-    for (bi, b) in job.blocks.iter().enumerate() {
-        let pd = &pdev[job.block_plan[bi]];
-        let vid = &b.vid;
-        let ts = b.txt.as_ref().unwrap_or(&b.vid);
-        let skip = b.txt_skip_mlp;
-        let (vo, to) = moff[bi];
-        // ── attention: norm + modulation, the projections, the window gather
-        norm_k(&mut rec, &xb, &xn_v, &zero, &mods, n_v, nv_p, dim, 2, vo)?;
-        norm_k(&mut rec, &tb, &xn_t, &zero, &mods, n_t, nt_p, dim, if skip { 0 } else { 2 }, to)?;
-        let pq = mat_buf(c, model, &vid.qkv)?;
-        rec.gemm(nv_p, 3 * dim, dim, 3 * dim, Epi::F16, &pq, &xn_v, &qkv_v)?;
-        let qb = opt_vec(c, model, vid.qkv_b, 3 * dim)?;
-        bias16_k(&mut rec, &qkv_v, qb.as_ref(), &zero, n_v, 3 * dim, 3 * dim)?;
-        let pqt = mat_buf(c, model, &ts.qkv)?;
-        rec.gemm(nt_p, 3 * dim, dim, 3 * dim, Epi::F16, &pqt, &xn_t, &qkv_t)?;
-        let qbt = opt_vec(c, model, ts.qkv_b, 3 * dim)?;
-        bias16_k(&mut rec, &qkv_t, qbt.as_ref(), &zero, n_t, 3 * dim, 3 * dim)?;
-        let nq_v = vec_buf(c, model, vid.nq, 128)?;
-        let nk_v = vec_buf(c, model, vid.nk, 128)?;
-        qkg_k(&mut rec, &qkv_v, &qkv_w, &pd.gv_dst, &pd.gv_src, pd.gv_len, &pd.cos, &pd.sin, 1, &nq_v, &nk_v, dim, pairs, heads)?;
-        let nq_t = vec_buf(c, model, ts.nq, 128)?;
-        let nk_t = vec_buf(c, model, ts.nk, 128)?;
-        let (tcos, tsin, trope) = match &pd.tcos {
-            Some((a, b)) => (a, b, 1u32),
-            None => (&zero, &zero, 0u32),
-        };
-        qkg_k(&mut rec, &qkv_t, &qkv_w, &pd.gt_dst, &pd.gt_src, pd.gt_len, tcos, tsin, trope, &nq_t, &nk_t, dim, pairs, heads)?;
-        if pd.max_tiles > 65535 || heads > 65535 {
-            return err("a window grid over the dispatch limit");
+    let run = || -> Res<()> {
+        let mut rec = Rec::new(c);
+        for (bi, b) in job.blocks.iter().enumerate() {
+            let pd = &pdev[job.block_plan[bi]];
+            let vid = &b.vid;
+            let ts = b.txt.as_ref().unwrap_or(&b.vid);
+            let skip = b.txt_skip_mlp;
+            let (vo, to) = moff[bi];
+            // ── attention: norm + modulation, the projections, the window gather
+            norm_k(&mut rec, &xb, &xn_v, &zero, &mods, n_v, nv_p, dim, 2, vo)?;
+            norm_k(&mut rec, &tb, &xn_t, &zero, &mods, n_t, nt_p, dim, if skip { 0 } else { 2 }, to)?;
+            let pq = mat_buf(c, model, &vid.qkv)?;
+            rec.gemm(nv_p, 3 * dim, dim, 3 * dim, Epi::F16, &pq, &xn_v, &qkv_v)?;
+            let qb = opt_vec(c, model, vid.qkv_b, 3 * dim)?;
+            bias16_k(&mut rec, &qkv_v, qb.as_ref(), &zero, n_v, 3 * dim, 3 * dim)?;
+            let pqt = mat_buf(c, model, &ts.qkv)?;
+            rec.gemm(nt_p, 3 * dim, dim, 3 * dim, Epi::F16, &pqt, &xn_t, &qkv_t)?;
+            let qbt = opt_vec(c, model, ts.qkv_b, 3 * dim)?;
+            bias16_k(&mut rec, &qkv_t, qbt.as_ref(), &zero, n_t, 3 * dim, 3 * dim)?;
+            let nq_v = vec_buf(c, model, vid.nq, 128)?;
+            let nk_v = vec_buf(c, model, vid.nk, 128)?;
+            qkg_k(&mut rec, &qkv_v, &qkv_w, &pd.gv_dst, &pd.gv_src, pd.gv_len, &pd.cos, &pd.sin, 1, &nq_v, &nk_v, dim, pairs, heads)?;
+            let nq_t = vec_buf(c, model, ts.nq, 128)?;
+            let nk_t = vec_buf(c, model, ts.nk, 128)?;
+            let (tcos, tsin, trope) = match &pd.tcos {
+                Some((a, b)) => (a, b, 1u32),
+                None => (&zero, &zero, 0u32),
+            };
+            qkg_k(&mut rec, &qkv_t, &qkv_w, &pd.gt_dst, &pd.gt_src, pd.gt_len, tcos, tsin, trope, &nq_t, &nk_t, dim, pairs, heads)?;
+            for &(r0, n) in &pd.wins {
+                flash_k(&mut rec, &qkv_w, &att, r0, n, dim, heads)?;
+            }
+            gath_k(&mut rec, &att, &xn_v, &pd.av_src, &pd.cu, &pd.vl, nv_p, n_v, dim, 0, pd.nwin)?;
+            gath_k(&mut rec, &att, &xn_t, &zero, &pd.cu, &pd.vl, nt_p, n_t, dim, 1, pd.nwin)?;
+            // ── the output projections and the gated residuals
+            let po = mat_buf(c, model, &vid.out)?;
+            rec.gemm(nv_p, dim, dim, dim, Epi::F32, &po, &xn_v, &y_v)?;
+            let pot = mat_buf(c, model, &ts.out)?;
+            rec.gemm(nt_p, dim, dim, dim, Epi::F32, &pot, &xn_t, &y_t)?;
+            let ob_v = vec_buf(c, model, vid.out_b, dim)?;
+            let ob_t = vec_buf(c, model, ts.out_b, dim)?;
+            gres_k(&mut rec, &xb, &y_v, &mods, Some(&ob_v), &zero, n_v, dim, dim, 0, 1, vo + 2 * dim)?;
+            gres_k(&mut rec, &tb, &y_t, &mods, Some(&ob_t), &zero, n_t, dim, dim, 0, if skip { 0 } else { 1 }, to + 2 * dim)?;
+            // ── the MLPs
+            mlp_stream(&mut rec, c, job, vid, &xb, &xn_v, &xa_v, &h_v, &g_v, &y_v, &mods, &zero, n_v, nv_p, dim, ff, 2, vo + 3 * dim)?;
+            if skip {
+                gres_k(&mut rec, &tb, &zero, &mods, None, &zero, n_t, dim, dim, 1, 0, 0)?;
+            } else {
+                mlp_stream(&mut rec, c, job, ts, &tb, &xn_t, &xa_t, &h_t, &g_t, &y_t, &mods, &zero, n_t, nt_p, dim, ff, 2, to + 3 * dim)?;
+            }
+            if pass[bi] {
+                rec.submit();
+                if let Some(st) = SV.lock().map_err(|_| "the weight cache lock")?.as_mut() {
+                    for m in b.mats() {
+                        if st.mats.remove(&m.idx).is_some() {
+                            st.mbytes -= plane_bytes(m);
+                        }
+                    }
+                }
+                zi::wait(c);
+            } else {
+                rec.split();
+            }
         }
-        let u = zi::ubuf(c, &[dim as u32, scale.to_bits(), pd.nwin as u32, 0, 0, 0, 0, 0]);
-        rec.k("sv_flash", FLASH_SRC, "sv_flash", &[&qkv_w, &pd.cu, &att, &u], (pd.max_tiles as u32, heads as u32, 1))?;
-        gath_k(&mut rec, &att, &xn_v, &pd.av_src, &pd.cu, &pd.vl, nv_p, n_v, dim, 0, pd.nwin)?;
-        gath_k(&mut rec, &att, &xn_t, &zero, &pd.cu, &pd.vl, nt_p, n_t, dim, 1, pd.nwin)?;
-        // ── the output projections and the gated residuals
-        let po = mat_buf(c, model, &vid.out)?;
-        rec.gemm(nv_p, dim, dim, dim, Epi::F32, &po, &xn_v, &y_v)?;
-        let pot = mat_buf(c, model, &ts.out)?;
-        rec.gemm(nt_p, dim, dim, dim, Epi::F32, &pot, &xn_t, &y_t)?;
-        let ob_v = vec_buf(c, model, vid.out_b, dim)?;
-        let ob_t = vec_buf(c, model, ts.out_b, dim)?;
-        gres_k(&mut rec, &xb, &y_v, &mods, Some(&ob_v), &zero, n_v, dim, dim, 0, 1, vo + 2 * dim)?;
-        gres_k(&mut rec, &tb, &y_t, &mods, Some(&ob_t), &zero, n_t, dim, dim, 0, if skip { 0 } else { 1 }, to + 2 * dim)?;
-        // ── the MLPs
-        mlp_stream(&mut rec, c, job, vid, &xb, &xn_v, &xa_v, &h_v, &g_v, &y_v, &mods, &zero, n_v, nv_p, dim, ff, 2, vo + 3 * dim)?;
-        if skip {
-            gres_k(&mut rec, &tb, &zero, &mods, None, &zero, n_t, dim, dim, 1, 0, 0)?;
-        } else {
-            mlp_stream(&mut rec, c, job, ts, &tb, &xn_t, &xa_t, &h_t, &g_t, &y_t, &mods, &zero, n_t, nt_p, dim, ff, 2, to + 3 * dim)?;
-        }
-    }
-    let vsc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let mut enc = c.device.create_command_encoder(&Default::default());
-    {
-        let mut pass = enc.begin_compute_pass(&Default::default());
-        rec.calls.record(&mut pass, None);
-    }
-    c.queue.submit(Some(enc.finish()));
+        rec.submit();
+        Ok(())
+    };
+    let done = run();
     zi::wait(c);
-    if let Some(e) = pollster::block_on(vsc.pop()) {
-        return Err(format!("the transformer stack failed on the device: {e:?}"));
+    let (bad, full) = (pollster::block_on(vsc.pop()), pollster::block_on(osc.pop()));
+    if let Some(e) = full {
+        return Err(format!("the stack does not fit the card: {e}"));
     }
-    let raw = zi::read_bytes(c, &xb, (n_v * dim * 4) as u64).ok_or("the video stream's readback")?;
-    let v: &[f32] = bytemuck::cast_slice(&raw);
-    if v.iter().any(|x| !x.is_finite()) {
-        return err("the video stream came back with a value that is not finite");
+    if let Some(e) = bad {
+        return Err(format!("the transformer stack failed on the device: {e}"));
     }
-    job.x.copy_from_slice(v);
-    let raw = zi::read_bytes(c, &tb, (n_t * dim * 4) as u64).ok_or("the text stream's readback")?;
-    let v: &[f32] = bytemuck::cast_slice(&raw);
-    if v.iter().any(|x| !x.is_finite()) {
-        return err("the text stream came back with a value that is not finite");
-    }
-    job.t.copy_from_slice(v);
+    done?;
+    // both streams back and whole before either replaces the caller's
+    let read = |b: &wgpu::Buffer, n: usize, what: &str| -> Res<Vec<u8>> {
+        let raw = zi::read_bytes(c, b, (n * dim * 4) as u64).ok_or_else(|| format!("the {what} stream's readback"))?;
+        let v: &[f32] = bytemuck::cast_slice(&raw);
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err(format!("the {what} stream came back with a value that is not finite"));
+        }
+        Ok(raw)
+    };
+    let (xr, tr) = (read(&xb, n_v, "video")?, read(&tb, n_t, "text")?);
+    job.x.copy_from_slice(bytemuck::cast_slice(&xr));
+    job.t.copy_from_slice(bytemuck::cast_slice(&tr));
     Ok(())
 }
 
@@ -1025,11 +1087,7 @@ fn plan_dev(c: &Ctx, p: &SvPlan<'_>, n_v: usize, n_t: usize, pairs: usize, out: 
         (None, None) => None,
         _ => return err("a plan's text rotation table"),
     };
-    let mut max_tiles = 0usize;
-    for w in 0..nwin {
-        let len = (p.cu[w + 1] - p.cu[w]) as usize;
-        max_tiles = max_tiles.max(len.div_ceil(8));
-    }
+    let wins = p.cu.windows(2).map(|c| (c[0] as usize, (c[1] - c[0]) as usize)).collect();
     out.push(PlanDev {
         gv_dst: idx_buf(c, p.gv_dst),
         gv_src: idx_buf(c, p.gv_src),
@@ -1044,7 +1102,7 @@ fn plan_dev(c: &Ctx, p: &SvPlan<'_>, n_v: usize, n_t: usize, pairs: usize, out: 
         cu: idx_buf(c, p.cu),
         vl: idx_buf(c, p.vid_len),
         nwin,
-        max_tiles,
+        wins,
     });
     Ok(())
 }
@@ -1084,6 +1142,36 @@ struct VConvEnt {
     k: usize,
 }
 
+fn conv_key(w: &[f32], b: &[f32], ic: usize, oc: usize, k: usize) -> (u64, usize) {
+    ((w.as_ptr() as u64) ^ (b.as_ptr() as u64).rotate_left(21) ^ ((w.len() as u64) << 32), (oc << 20) | (ic << 4) | k)
+}
+
+/// The bytes of a half's convolutions that are not on the card yet.
+fn convs_missing(p: &SvProgram<'_>) -> Res<u64> {
+    let g = SV.lock().map_err(|_| "the weight cache lock")?;
+    let mut sum = 0u64;
+    let mut one = |(w, b): (&[f32], &[f32]), ic: usize, oc: usize, k: usize| {
+        if !g.as_ref().is_some_and(|st| st.convs.contains_key(&conv_key(w, b, ic, oc, k))) {
+            sum += (oc.next_multiple_of(128) * ic.next_multiple_of(32) * k * k * 2) as u64;
+        }
+    };
+    for s in &p.steps {
+        match &s.work {
+            SvWork::Conv(v) => {
+                one((v.w, v.b), v.ic, v.oc, 3);
+                if let Some(up) = v.up {
+                    one(up, v.ic, 4 * v.ic, 1);
+                }
+            }
+            SvWork::Point { w, b, oc } => one((w, b), s.c, *oc, 1),
+            SvWork::Add { via: Some(via), sc } => one(*via, *sc, s.c, 1),
+            SvWork::Add { .. } => {}
+            SvWork::Attn(a) => [a.q, a.k, a.v, a.o].into_iter().for_each(|w| one(w, s.c, s.c, 1)),
+        }
+    }
+    Ok(sum)
+}
+
 fn vconv_buf(c: &Ctx, model: usize, w: &[f32], b: &[f32], ic: usize, oc: usize, k: usize) -> Res<Arc<VConvEnt>> {
     let kk = k * k;
     if (k != 1 && k != 3) || ic == 0 || oc == 0 || w.len() != oc * ic * kk || b.len() != oc {
@@ -1091,10 +1179,7 @@ fn vconv_buf(c: &Ctx, model: usize, w: &[f32], b: &[f32], ic: usize, oc: usize, 
     }
     let cin_p = ic.next_multiple_of(32);
     let cout_p = oc.next_multiple_of(128);
-    let key = (
-        (w.as_ptr() as u64) ^ (b.as_ptr() as u64).rotate_left(21) ^ ((w.len() as u64) << 32),
-        (oc << 20) | (ic << 4) | k,
-    );
+    let key = conv_key(w, b, ic, oc, k);
     {
         let mut g = SV.lock().map_err(|_| "the weight cache lock")?;
         if let Some(st) = g.as_mut() {
@@ -1131,15 +1216,7 @@ fn vconv_buf(c: &Ctx, model: usize, w: &[f32], b: &[f32], ic: usize, oc: usize, 
         k,
     });
     let mut g = SV.lock().map_err(|_| "the weight cache lock")?;
-    let st = g.get_or_insert_with(|| SvState {
-        model,
-        bytes: 0,
-        mats: HashMap::new(),
-        vecs: HashMap::new(),
-        convs: HashMap::new(),
-        cbytes: 0,
-        staged: 0,
-    });
+    let st = g.get_or_insert_with(|| SvState::new(model));
     st.cbytes += bytes;
     st.convs.insert(key, e.clone());
     st.staged += bytes;
@@ -1147,40 +1224,21 @@ fn vconv_buf(c: &Ctx, model: usize, w: &[f32], b: &[f32], ic: usize, oc: usize, 
     Ok(e)
 }
 
-/// x[i] vec4 copy (mode 0: dst = src) or add (mode 1: dst += src).
-const VMOV_SRC: &str = r#"
-struct MP { n: u32, mode: u32, _a: u32, _b: u32 };
-@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read_write> dst: array<vec4<f32>>;
-@group(0) @binding(2) var<uniform> p: MP;
-@compute @workgroup_size(256)
-fn svv_mov(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let i = gid.y * (nwg.x * 256u) + gid.x;
-  if (i >= p.n) { return; }
-  if (p.mode == 0u) { dst[i] = src[i]; } else { dst[i] = dst[i] + src[i]; }
-}
-"#;
-
-/// Planar input [nch][m] f32 to NHWC f16 panel [mp][c] (zeros past the
-/// channels and the rows).
+/// Planar input `[nch][hw]` to NHWC f32 rows of `c` channels (zeros past the
+/// `nch` real ones), `m` pixels from pixel `off` on.
 const VIN_SRC: &str = r#"
-struct IP { m: u32, mp: u32, c: u32, nch: u32 };
+struct IP { m: u32, off: u32, hw: u32, c: u32, nch: u32, _a: u32, _b: u32, _d: u32 };
 @group(0) @binding(0) var<storage, read> x: array<f32>;
-@group(0) @binding(1) var<storage, read_write> outp: array<u32>;
+@group(0) @binding(1) var<storage, read_write> outp: array<f32>;
 @group(0) @binding(2) var<uniform> p: IP;
 @compute @workgroup_size(256)
 fn svv_in(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
-  let c2 = p.c / 2u;
-  let idx = gid.y * (nwg.x * 256u) + gid.x;
-  if (idx >= p.mp * c2) { return; }
-  let row = idx / c2;
-  let ch = (idx % c2) * 2u;
-  var v = vec2<f32>(0.0);
-  if (row < p.m) {
-    if (ch < p.nch) { v.x = x[ch * p.m + row]; }
-    if (ch + 1u < p.nch) { v.y = x[(ch + 1u) * p.m + row]; }
-  }
-  outp[idx] = pack2x16float(v);
+  let i = gid.y * (nwg.x * 256u) + gid.x;
+  if (i >= p.m * p.c) { return; }
+  let ch = i % p.c;
+  var v = 0.0;
+  if (ch < p.nch) { v = x[ch * p.hw + p.off + i / p.c]; }
+  outp[i] = v;
 }
 "#;
 
@@ -1200,542 +1258,609 @@ fn svv_out(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
 }
 "#;
 
-/// The upsampler's pixel shuffle: the raw f16 panel [h*w][4c] (group g,
-/// channel ch at g*c + ch), with the bias, into the f32 NHWC image at twice
-/// the size: input pixel (ry, rx), group g = 2*gx + gy to output pixel
+/// `n` vec4s of a band's f32 rows from `src` on into the f16 panel at `dst`:
+/// as they are, or through the norm (flags 1) and the SiLU (flags 2).
+const BAND_SRC: &str = r#"
+enable f16;
+struct BP { n: u32, src: u32, dst: u32, c: u32, flags: u32, _a: u32, _b: u32, _d: u32 };
+@group(0) @binding(0) var<storage, read> x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> stat: array<f32>;
+@group(0) @binding(2) var<storage, read> gw: array<f32>;
+@group(0) @binding(3) var<storage, read> gb: array<f32>;
+@group(0) @binding(4) var<storage, read_write> outp: array<vec2<u32>>;
+@group(0) @binding(5) var<uniform> p: BP;
+@compute @workgroup_size(256)
+fn svv_band(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let i = gid.y * (nwg.x * 256u) + gid.x;
+  if (i >= p.n) { return; }
+  var v = x[p.src + i];
+  if ((p.flags & 1u) != 0u) {
+    let ch = (i % (p.c / 4u)) * 4u;
+    let cpg = p.c / 32u;
+    for (var j = 0u; j < 4u; j = j + 1u) {
+      let g = (ch + j) / cpg;
+      var y = (v[j] - stat[g]) * stat[32u + g] * gw[ch + j] + gb[ch + j];
+      if ((p.flags & 2u) != 0u) { y = y / (1.0 + exp(-y)); }
+      v[j] = y;
+    }
+  }
+  outp[p.dst + i] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+}
+"#;
+
+/// Rows of the f16 panel itself: `n` vec4s at `dst` from `src` (the row under
+/// the last band's, which is the row over this one's), or zeros (mode 1).
+const EDGE_SRC: &str = r#"
+struct EP { n: u32, src: u32, dst: u32, mode: u32 };
+@group(0) @binding(0) var<storage, read_write> x: array<vec2<u32>>;
+@group(0) @binding(1) var<uniform> p: EP;
+@compute @workgroup_size(256)
+fn svv_edge(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let i = gid.y * (nwg.x * 256u) + gid.x;
+  if (i >= p.n) { return; }
+  if (p.mode == 1u) { x[p.dst + i] = vec2<u32>(0u, 0u); } else { x[p.dst + i] = x[p.src + i]; }
+}
+"#;
+
+/// The bands' partial sums (`[band][group][chunk]`, `nc` chunks a band, only
+/// the ones its pixels fill) to the means (pass 1) or the inverse deviations
+/// (pass 2) of the 32 groups.
+const GNFIN_SRC: &str = r#"
+struct FP { m: u32, mb: u32, nb: u32, nc: u32, rows: u32, cpg: u32, pass2: u32, eps: f32 };
+@group(0) @binding(0) var<storage, read> part: array<f32>;
+@group(0) @binding(1) var<storage, read_write> stat: array<f32>;
+@group(0) @binding(2) var<uniform> p: FP;
+var<workgroup> sh: array<f32, 256>;
+@compute @workgroup_size(256)
+fn svv_gnfin(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) t: u32) {
+  let g = wid.x;
+  var s = 0.0;
+  for (var b = 0u; b < p.nb; b = b + 1u) {
+    let n = (min(p.m - b * p.mb, p.mb) + p.rows - 1u) / p.rows;
+    let at = (b * 32u + g) * p.nc;
+    for (var i = t; i < n; i = i + 256u) { s = s + part[at + i]; }
+  }
+  sh[t] = s;
+  workgroupBarrier();
+  var st = 128u;
+  loop {
+    if (st == 0u) { break; }
+    if (t < st) { sh[t] = sh[t] + sh[t + st]; }
+    workgroupBarrier();
+    st = st >> 1u;
+  }
+  if (t == 0u) {
+    let n = f32(p.m) * f32(p.cpg);
+    if (p.pass2 != 0u) { stat[32u + g] = inverseSqrt(sh[0] / n + p.eps); } else { stat[g] = sh[0] / n; }
+  }
+}
+"#;
+
+/// `x[i] += b[i % c]` over `n` values.
+const VBIAS_SRC: &str = r#"
+struct BP { n: u32, c: u32, _a: u32, _b: u32 };
+@group(0) @binding(0) var<storage, read_write> x: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> b: array<vec4<f32>>;
+@group(0) @binding(2) var<uniform> p: BP;
+@compute @workgroup_size(256)
+fn svv_bias(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let i = gid.y * (nwg.x * 256u) + gid.x;
+  if (i >= p.n) { return; }
+  x[i] = x[i] + b[i % p.c];
+}
+"#;
+
+/// `dst += src` (vec4s), with a bias of `c` vec4s when `hasb`.
+const VADD_SRC: &str = r#"
+struct AP { n: u32, c: u32, hasb: u32, _b: u32 };
+@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> dst: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> b: array<vec4<f32>>;
+@group(0) @binding(3) var<uniform> p: AP;
+@compute @workgroup_size(256)
+fn svv_add(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+  let i = gid.y * (nwg.x * 256u) + gid.x;
+  if (i >= p.n) { return; }
+  var v = src[i];
+  if (p.hasb != 0u) { v = v + b[i % p.c]; }
+  dst[i] = dst[i] + v;
+}
+"#;
+
+/// The upsampler's pixel shuffle: the raw f16 rows `[h * w][4c]` (group g,
+/// channel ch at g*c + ch), with the bias, into the f16 panel of the image at
+/// twice the size: input pixel (ry, rx), group g = 2*gx + gy to output pixel
 /// (2*ry + gx, 2*rx + gy).
 const PIXSHUF_SRC: &str = r#"
 enable f16;
-struct PP { m: u32, ow: u32, win: u32, c: u32 };
+struct PP { n: u32, ow: u32, c: u32, dst: u32 };
 @group(0) @binding(0) var<storage, read> raw: array<vec2<u32>>;
-@group(0) @binding(1) var<storage, read> b: array<f32>;
-@group(0) @binding(2) var<storage, read_write> outp: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> b: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> outp: array<vec2<u32>>;
 @group(0) @binding(3) var<uniform> p: PP;
 @compute @workgroup_size(256)
 fn svv_pixshuf(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
   let c4 = p.c / 4u;
-  let idx = gid.y * (nwg.x * 256u) + gid.x;
-  if (idx >= p.m * c4) { return; }
-  let row = idx / c4;
-  let ch = (idx % c4) * 4u;
-  let oy = row / p.ow;
-  let ox = row % p.ow;
-  let g = (oy & 1u) * 2u + (ox & 1u);
-  let ir = (oy / 2u) * p.win + (ox / 2u);
-  let s = (ir * 4u * p.c + g * p.c + ch) / 4u;
-  let v = raw[s];
-  let lo = unpack2x16float(v.x);
-  let hi = unpack2x16float(v.y);
-  let bc = g * p.c + ch;
-  outp[idx] = vec4<f32>(
-    lo.x + b[bc],
-    lo.y + b[bc + 1u],
-    hi.x + b[bc + 2u],
-    hi.y + b[bc + 3u]
-  );
+  let i = gid.y * (nwg.x * 256u) + gid.x;
+  if (i >= p.n) { return; }
+  let px = i / c4;
+  let oy = px / p.ow;
+  let ox = px % p.ow;
+  let bc = ((oy & 1u) * 2u + (ox & 1u)) * c4 + i % c4;
+  let r = raw[((oy / 2u) * (p.ow / 2u) + ox / 2u) * p.c + bc];
+  let v = vec4<f32>(unpack2x16float(r.x), unpack2x16float(r.y)) + b[bc];
+  outp[p.dst + i] = vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
 }
 "#;
 
-/// GroupNorm(32, affine) of x [mp][ch] f32 to the f16 panel [mp][ch], SiLU
-/// when asked (the Z-Image decoder's kernels).
-#[allow(clippy::too_many_arguments)]
-fn gn_k(
-    rec: &mut Rec,
-    x: &wgpu::Buffer,
-    bias: Option<&wgpu::Buffer>,
-    gw: &wgpu::Buffer,
-    gb: &wgpu::Buffer,
-    stat: &wgpu::Buffer,
-    part: &wgpu::Buffer,
-    dummy: &wgpu::Buffer,
-    m: usize,
-    mp: usize,
-    ch: usize,
-    silu: bool,
-    out: &wgpu::Buffer,
-) -> Res<()> {
-    let g = GROUPS;
-    if !ch.is_multiple_of(g) || !ch.is_multiple_of(4) || ch > 512 || g > 256 {
-        return err("a norm width the kernel cannot take");
+/// The largest buffer a band's f32 rows take: the panels beside the two
+/// activation arrays hold one band each.
+const BAND: u64 = 1 << 30;
+
+/// A half's frame cut into bands of `lat` rows of its smallest activation
+/// (`hl` rows), the last one shorter: the same cut at every size, so a band's
+/// rows never leave its buffer.
+#[derive(Clone, Copy)]
+struct Cut {
+    hl: usize,
+    lat: usize,
+}
+
+impl Cut {
+    fn bands(&self) -> usize {
+        self.hl.div_ceil(self.lat)
     }
-    let cpg = ch / g;
-    let nchunk = m.div_ceil(GN_ROWS).max(1);
-    let hb = bias.is_some() as u32;
-    let bb = bias.unwrap_or(dummy);
-    for pass2 in [false, true] {
-        let flags = hb | if pass2 { 4 } else { 0 };
-        let u = zi::ubuf(rec.c, &[m as u32, ch as u32, cpg as u32, GN_ROWS as u32, nchunk as u32, flags, g as u32, 0]);
-        rec.k("zv_gn_part", zi::VAE_GN_PART_SRC, "vae_gn_part", &[x, bb, stat, part, &u], (nchunk as u32, 1, 1))?;
-        let u = zi::ubuf(rec.c, &[m as u32, ch as u32, cpg as u32, GN_ROWS as u32, nchunk as u32, flags, g as u32, GN_EPS.to_bits()]);
-        rec.k("zv_gn_fin", zi::VAE_GN_FIN_SRC, "vae_gn_fin", &[part, stat, &u], (g as u32, 1, 1))?;
+
+    /// The first row and the rows of band `b` where the activation is `h` rows
+    /// high.
+    fn rows(&self, b: usize, h: usize) -> (usize, usize) {
+        let s = h / self.hl;
+        let r0 = b * self.lat;
+        (r0 * s, self.lat.min(self.hl - r0) * s)
     }
-    let flags = hb | if silu { 2 } else { 0 };
-    let u = zi::ubuf(rec.c, &[m as u32, ch as u32, cpg as u32, 0, 0, flags, g as u32, mp as u32]);
-    rec.k("zv_gn_apply", zi::VAE_GN_APPLY_SRC, "vae_gn_apply", &[x, bb, stat, gw, gb, out, &u], grid1(mp * ch / 4))
+
+    /// The rows of the largest band.
+    fn most(&self, h: usize) -> usize {
+        self.rows(0, h).1
+    }
 }
 
-/// One element-wise combine (the Z-Image decoder's kernel): mode 0
-/// x += h + hb, mode 2 x = h + hb.
-#[allow(clippy::too_many_arguments)]
-fn comb_k(rec: &mut Rec, x: &wgpu::Buffer, h: &wgpu::Buffer, hb: &wgpu::Buffer, dummy: &wgpu::Buffer, mode: u32, n: usize, ch: usize) -> Res<()> {
-    let u = zi::ubuf(rec.c, &[n as u32, ch as u32, mode, 0]);
-    rec.k("zv_combine", zi::VAE_COMBINE_SRC, "vae_combine", &[x, h, hb, dummy, dummy, &u], grid1(n))
+/// The bytes one band of every buffer takes under a cut.
+#[derive(Default)]
+struct Need {
+    /// The two activation arrays, f32.
+    arr: [u64; 2],
+    /// The f16 operand panel.
+    xn: u64,
+    /// The upsampler's raw rows, or a shortcut's f32 product.
+    aux: u64,
+    /// The operand of the upsampler's 1x1.
+    op: u64,
 }
 
-/// The f16 panel of x [mp][ch] f32 (hasb adds the bias on the way).
-#[allow(clippy::too_many_arguments)]
-fn cast_k(rec: &mut Rec, x: &wgpu::Buffer, b: Option<&wgpu::Buffer>, dummy: &wgpu::Buffer, m: usize, mp: usize, ch: usize, out: &wgpu::Buffer) -> Res<()> {
-    let (bb, hasb) = match b {
-        Some(b) => (b, 1u32),
-        None => (dummy, 0u32),
-    };
-    let u = zi::ubuf(rec.c, &[m as u32, mp as u32, ch as u32, hasb]);
-    rec.k("zv_cast", zi::VAE_CAST_SRC, "vae_cast", &[x, bb, out, &u], grid1(mp * ch / 4))
+impl Need {
+    fn largest(&self) -> u64 {
+        self.arr.iter().copied().chain([self.xn, self.aux, self.op]).max().unwrap_or(0)
+    }
 }
 
-/// The buffer sizes a chain needs, walked once before anything is allocated.
-struct VaeDims {
-    elems: usize,
-    xn: usize,
-    up: usize,
-    max_m: usize,
-    real_ch: usize,
-    oh: usize,
-    ow: usize,
+/// The widths the arrays hold a step's rows at: what it reads, what it writes.
+type Lds = Vec<(usize, usize)>;
+
+/// The channels a step leaves.
+fn out_ch(s: &SvStep<'_>) -> usize {
+    match s.work {
+        SvWork::Conv(v) => v.oc,
+        SvWork::Point { oc, .. } => oc,
+        _ => s.c,
+    }
 }
 
-fn vae_dims(ops: &[SvVaeOp<'_>], c0: usize, h0: usize, w0: usize) -> Res<VaeDims> {
-    let mut hh = h0;
-    let mut ww = w0;
-    let mut ch = c0;
-    let mut real_ch = c0;
-    let mut elems = mp_of(h0 * w0) * c0;
-    let mut xn = 0usize;
-    let mut up = 0usize;
-    let mut max_m = h0 * w0;
-    let mut saved: Option<(usize, usize, usize)> = None;
-    for (i, op) in ops.iter().enumerate() {
-        let m = hh * ww;
-        let mp = mp_of(m);
-        max_m = max_m.max(m);
-        match op {
-            SvVaeOp::Conv { w, b, ic, oc } => {
-                if i == 0 {
-                    if *ic != c0 || w.len() != oc * ic * 9 || b.len() != *oc {
-                        return err("a convolution of the wrong shape");
-                    }
-                    xn = xn.max(mp * ic.next_multiple_of(32));
-                } else {
-                    if *ic != ch || w.len() != oc * ic * 9 || b.len() != *oc || ic.next_multiple_of(32) != *ic {
-                        return err("a convolution of the wrong shape");
-                    }
-                    xn = xn.max(mp * ch);
-                }
-                ch = oc.next_multiple_of(128);
-                real_ch = *oc;
-                elems = elems.max(mp * ch);
+/// The size a step leaves.
+fn out_hw(s: &SvStep<'_>) -> (usize, usize) {
+    match s.work {
+        SvWork::Conv(v) if v.up.is_some() => (2 * s.h, 2 * s.w),
+        SvWork::Conv(v) if v.down => (s.h / 2, s.w / 2),
+        _ => (s.h, s.w),
+    }
+}
+
+/// The tiles write 128 columns at a time, so an activation is as wide as its
+/// channels rounded up; one that is read again has no columns to round.
+fn widths(p: &SvProgram<'_>, c0: usize) -> Res<Lds> {
+    let mut ld = [c0.next_multiple_of(32), 0];
+    let mut out = Vec::with_capacity(p.steps.len());
+    for s in &p.steps {
+        let r = ld[s.src];
+        let read = if let SvWork::Add { sc, .. } = s.work { sc } else { s.c };
+        if read.next_multiple_of(32) != r || (r != read && r != c0.next_multiple_of(32)) {
+            return err("an activation of a width the tiles cannot take");
+        }
+        if matches!(s.work, SvWork::Attn(_)) && (r > 512 || !r.is_multiple_of(128)) {
+            return err("an attention width the tiles cannot take");
+        }
+        if matches!(s.work, SvWork::Conv(SvConv { norm: Some(_), .. })) && r > 512 {
+            return err("a norm width the kernel cannot take");
+        }
+        if !matches!(s.work, SvWork::Add { .. }) {
+            ld[s.dst] = out_ch(s).next_multiple_of(128);
+        }
+        out.push((r, ld[s.dst]));
+    }
+    Ok(out)
+}
+
+fn needs(p: &SvProgram<'_>, lds: &Lds, c0: usize, first: (usize, usize), cut: Cut) -> Need {
+    let mut n = Need::default();
+    let px = |rows: usize, w: usize, c: usize, b: usize| (mp_of(rows * w) * c * b) as u64;
+    n.arr[0] = px(cut.most(first.0), first.1, c0.next_multiple_of(32), 4);
+    for (s, &(r, wr)) in p.steps.iter().zip(lds) {
+        let rows = cut.most(s.h);
+        let (oh, ow) = out_hw(s);
+        n.arr[s.dst] = n.arr[s.dst].max(px(cut.most(oh), ow, wr, 4));
+        match s.work {
+            SvWork::Conv(v) if v.up.is_some() => {
+                n.op = n.op.max(px(rows + 1, s.w, r, 2));
+                n.aux = n.aux.max(px(rows + 1, s.w, 4 * r, 2));
+                n.xn = n.xn.max(px(2 * rows + 2, ow, r, 2));
             }
-            SvVaeOp::Down { w, b, ic, oc } => {
-                if i == 0 || *ic != ch || w.len() != oc * ic * 9 || b.len() != *oc || ic.next_multiple_of(32) != *ic {
-                    return err("a downsampler of the wrong shape");
-                }
-                if hh % 2 != 0 || ww % 2 != 0 {
-                    return err("a downsampler on an odd grid");
-                }
-                xn = xn.max(mp * ch);
-                hh /= 2;
-                ww /= 2;
-                ch = oc.next_multiple_of(128);
-                real_ch = *oc;
-                elems = elems.max(mp_of(hh * ww) * ch);
+            SvWork::Conv(_) => n.xn = n.xn.max(px(rows + 2, s.w, r, 2)),
+            SvWork::Point { .. } => n.xn = n.xn.max(px(rows, s.w, r, 2)),
+            SvWork::Add { via: Some(_), .. } => {
+                n.xn = n.xn.max(px(rows, s.w, r, 2));
+                n.aux = n.aux.max(px(rows, s.w, wr, 4));
             }
-            SvVaeOp::Point { w, b, ic, oc } => {
-                if i == 0 || *ic != ch || w.len() != oc * ic || b.len() != *oc || ic.next_multiple_of(32) != *ic {
-                    return err("a pointwise convolution of the wrong shape");
-                }
-                xn = xn.max(mp * ch);
-                ch = oc.next_multiple_of(128);
-                real_ch = *oc;
-                elems = elems.max(mp * ch);
-            }
-            SvVaeOp::Gn { w, b, c: cc, .. } => {
-                if i == 0 || *cc != ch || w.len() != ch || b.len() != ch {
-                    return err("a norm of the wrong shape");
-                }
-                if !ch.is_multiple_of(GROUPS) || !ch.is_multiple_of(4) || ch > 512 {
-                    return err("a norm width the kernel cannot take");
-                }
-                xn = xn.max(mp * ch);
-            }
-            SvVaeOp::Save => {
-                saved = Some((ch, hh, ww));
-                elems = elems.max(mp * ch);
-            }
-            SvVaeOp::Add { via } => {
-                let Some((sch, shh, sww)) = saved else {
-                    return err("an add without a save");
-                };
-                if shh != hh || sww != ww {
-                    return err("an add at a different size");
-                }
-                match via {
-                    None => {
-                        if sch != ch {
-                            return err("an add of two widths");
-                        }
-                    }
-                    Some((w, b)) => {
-                        let (ic, oc) = (sch, ch);
-                        if w.len() != oc * ic || b.len() != oc || ic.next_multiple_of(32) != ic {
-                            return err("a shortcut of the wrong shape");
-                        }
-                        xn = xn.max(mp * ic);
-                    }
-                }
-            }
-            SvVaeOp::Attn { gn_w, gn_b, q, k, v, o, c: cc } => {
-                let cc = *cc;
-                if i == 0 || cc != ch || gn_w.len() != cc || gn_b.len() != cc {
-                    return err("an attention of the wrong width");
-                }
-                for (w, b) in [q, k, v, o] {
-                    if w.len() != cc * cc || b.len() != cc {
-                        return err("an attention projection of the wrong shape");
-                    }
-                }
-                if cc % 128 != 0 || cc % 4 != 0 || cc % GROUPS != 0 || cc > 512 {
-                    return err("an attention width the tiles cannot take");
-                }
-                xn = xn.max(mp * cc);
-            }
-            SvVaeOp::Upsample { w, b, c: cc } => {
-                if i == 0 || *cc != ch || w.len() != 4 * cc * cc || b.len() != 4 * cc {
-                    return err("an upsample of the wrong shape");
-                }
-                xn = xn.max(mp * *cc);
-                up = up.max(mp * 4 * *cc);
-                hh *= 2;
-                ww *= 2;
-                elems = elems.max(mp_of(hh * ww) * ch);
-            }
+            _ => {}
         }
     }
-    Ok(VaeDims { elems, xn, up, max_m, real_ch, oh: hh, ow: ww })
+    n
+}
+
+/// The score rows an attention over `mp` keys takes at a time.
+fn att_rows(mp: usize) -> usize {
+    ((256usize << 20) / (mp * 4)).next_multiple_of(128).min(mp)
+}
+
+/// Beside the bands: the attention's whole-frame buffers.
+fn att_bytes(p: &SvProgram<'_>) -> u64 {
+    if p.attn == 0 {
+        return 0;
+    }
+    let mp = mp_of(p.attn_px) + 128;
+    let c = p.attn / p.attn_px;
+    (mp * c * (4 * 2 + 4) + att_rows(mp_of(p.attn_px)) * mp * 6) as u64
+}
+
+/// What a half's steps share.
+struct Half<'a> {
+    c: &'a Ctx,
+    model: usize,
+    cut: Cut,
+    arr: [Vec<wgpu::Buffer>; 2],
+    xn: wgpu::Buffer,
+    aux: wgpu::Buffer,
+    op: wgpu::Buffer,
+    stat: wgpu::Buffer,
+    part: wgpu::Buffer,
+    /// The chunks a band's partial sums are laid out for.
+    chunks: usize,
+    none: wgpu::Buffer,
+}
+
+impl Half<'_> {
+    /// The mean and the inverse deviation of the 32 groups of array `a`.
+    fn stats(&self, rec: &mut Rec, a: usize, h: usize, w: usize, ch: usize) -> Res<()> {
+        let (m, mb, nb) = (h * w, self.cut.most(h) * w, self.cut.bands());
+        let nc = self.chunks;
+        for pass2 in [0u32, 1] {
+            for b in 0..nb {
+                let mm = self.cut.rows(b, h).1 * w;
+                let pipe = zi::pipeline(self.c, "zv_gn_part", zi::VAE_GN_PART_SRC, "vae_gn_part").ok_or("the norm's pipeline")?;
+                let u = zi::ubuf(self.c, &[mm as u32, ch as u32, (ch / GROUPS) as u32, GN_ROWS as u32, nc as u32, pass2 * 4, GROUPS as u32, 0]);
+                let each = (GROUPS * nc * 4) as u64;
+                let bg = self.c.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sv_gn_part"),
+                    layout: &pipe.get_bind_group_layout(0),
+                    entries: &[
+                        super::bind_buf(0, &self.arr[a][b]),
+                        super::bind_buf(1, &self.none),
+                        super::bind_buf(2, &self.stat),
+                        super::bind_buf_off(3, &self.part, b as u64 * each, each),
+                        super::bind_buf(4, &u),
+                    ],
+                });
+                rec.calls.push(Class::Io, Call { pipe, bg, grid: (mm.div_ceil(GN_ROWS) as u32, 1, 1) });
+            }
+            let u = zi::ubuf(self.c, &[m as u32, mb as u32, nb as u32, nc as u32, GN_ROWS as u32, (ch / GROUPS) as u32, pass2, GN_EPS.to_bits()]);
+            rec.k("svv_gnfin", GNFIN_SRC, "svv_gnfin", &[&self.part, &self.stat, &u], (GROUPS as u32, 1, 1))?;
+        }
+        Ok(())
+    }
+
+    /// `rows` rows from row `r0` of a band of array `a` (`w` pixels of `ch`
+    /// channels each) into row `at` of a panel, through the norm if there is one.
+    #[allow(clippy::too_many_arguments)]
+    fn band(&self, rec: &mut Rec, x: &wgpu::Buffer, r0: usize, rows: usize, w: usize, ch: usize, norm: Option<&SvNorm<'_>>, out: &wgpu::Buffer, at: usize) -> Res<()> {
+        let row = w * ch / 4;
+        let (gw, gb, flags) = match norm {
+            Some(n) => (vec_buf(self.c, self.model, n.w, ch)?, vec_buf(self.c, self.model, n.b, ch)?, 1 | (n.silu as u32) << 1),
+            None => return self.cast(rec, x, r0 * row, rows * row, ch, out, at * row),
+        };
+        let u = zi::ubuf(self.c, &[(rows * row) as u32, (r0 * row) as u32, (at * row) as u32, ch as u32, flags, 0, 0, 0]);
+        rec.k("svv_band", BAND_SRC, "svv_band", &[x, &self.stat, &gw, &gb, out, &u], grid1(rows * row))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cast(&self, rec: &mut Rec, x: &wgpu::Buffer, src: usize, n: usize, ch: usize, out: &wgpu::Buffer, dst: usize) -> Res<()> {
+        let u = zi::ubuf(self.c, &[n as u32, src as u32, dst as u32, ch as u32, 0, 0, 0, 0]);
+        rec.k("svv_band", BAND_SRC, "svv_band", &[x, &self.none, &self.none, &self.none, out, &u], grid1(n))
+    }
+
+    /// `rows` rows of the operand panel at row `at`: copied from row `from`,
+    /// or zeros.
+    fn edge(&self, rec: &mut Rec, from: Option<usize>, at: usize, rows: usize, w: usize, ch: usize) -> Res<()> {
+        let row = w * ch / 4;
+        let u = zi::ubuf(self.c, &[(rows * row) as u32, (from.unwrap_or(0) * row) as u32, (at * row) as u32, from.is_none() as u32]);
+        rec.k("svv_edge", EDGE_SRC, "svv_edge", &[&self.xn, &u], grid1(rows * row))
+    }
+
+    fn bias(&self, rec: &mut Rec, x: &wgpu::Buffer, b: &wgpu::Buffer, m: usize, ch: usize) -> Res<()> {
+        let u = zi::ubuf(self.c, &[(m * ch / 4) as u32, (ch / 4) as u32, 0, 0]);
+        rec.k("svv_bias", VBIAS_SRC, "svv_bias", &[x, b, &u], grid1(m * ch / 4))
+    }
+
+    /// A 3x3 convolution with what goes in front of it, band after band: the
+    /// operand panel holds a band's rows between the last row of the band
+    /// above (still in the panel from its own turn, so that a convolution may
+    /// write over what it reads) and the first of the band below.
+    fn conv(&self, rec: &mut Rec, v: &SvConv<'_>, s: &SvStep<'_>, ch: usize) -> Res<()> {
+        let c = self.c;
+        let cv = vconv_buf(c, self.model, v.w, v.b, v.ic, v.oc, 3)?;
+        if cv.cin_p != ch {
+            return err("a convolution of the wrong width");
+        }
+        if v.norm.is_some() {
+            self.stats(rec, s.src, s.h, s.w, ch)?;
+        }
+        let up = v.up.map(|(w, b)| vconv_buf(c, self.model, w, b, ch, 4 * ch, 1)).transpose()?;
+        let nb = self.cut.bands();
+        let (_, ow) = out_hw(s);
+        let mut above = 0;
+        for b in 0..nb {
+            let (src, dst) = (&self.arr[s.src][b], &self.arr[s.dst][b]);
+            let below = self.arr[s.src].get(b + 1).filter(|_| b + 1 < nb);
+            let rows = self.cut.rows(b, s.h).1;
+            if v.down {
+                // two rows of the image a row, and the one under them
+                self.band(rec, src, 0, rows, s.w, ch, None, &self.xn, 0)?;
+                match below {
+                    Some(n) => self.band(rec, n, 0, 1, s.w, ch, None, &self.xn, rows)?,
+                    None => self.edge(rec, None, rows, 1, s.w, ch)?,
+                }
+                let m = rows / 2 * ow;
+                rec.conv(7, mp_of(m), cv.cout_p, 9 * ch, cv.cout_p, [ow as u32, (rows / 2 + 1) as u32, ch as u32], &cv.plane, &self.xn, dst)?;
+                self.bias(rec, dst, &cv.bias, m, cv.cout_p)?;
+                continue;
+            }
+            let orows = if up.is_some() { 2 * rows } else { rows };
+            self.edge(rec, (b > 0).then_some(above), 0, 1, ow, ch)?;
+            if let Some(uc) = &up {
+                self.band(rec, src, 0, rows, s.w, ch, None, &self.op, 0)?;
+                if let Some(n) = below {
+                    self.band(rec, n, 0, 1, s.w, ch, None, &self.op, rows)?;
+                }
+                let m = (rows + below.is_some() as usize) * s.w;
+                rec.gemm(mp_of(m), 4 * ch, ch, 4 * ch, Epi::F16, &uc.plane, &self.op, &self.aux)?;
+                let n = (orows + below.is_some() as usize) * ow * ch / 4;
+                let u = zi::ubuf(c, &[n as u32, ow as u32, ch as u32, (ow * ch / 4) as u32]);
+                rec.k("svv_pixshuf", PIXSHUF_SRC, "svv_pixshuf", &[&self.aux, &uc.bias, &self.xn, &u], grid1(n))?;
+            } else {
+                self.band(rec, src, 0, rows, s.w, ch, v.norm.as_ref(), &self.xn, 1)?;
+                if let Some(n) = below {
+                    self.band(rec, n, 0, 1, s.w, ch, v.norm.as_ref(), &self.xn, rows + 1)?;
+                }
+            }
+            if below.is_none() {
+                self.edge(rec, None, orows + 1, 1, ow, ch)?;
+            }
+            above = orows;
+            let m = orows * ow;
+            rec.conv(8, mp_of(m), cv.cout_p, 9 * ch, cv.cout_p, [ow as u32, (orows + 2) as u32, ch as u32], &cv.plane, &self.xn, dst)?;
+            self.bias(rec, dst, &cv.bias, m, cv.cout_p)?;
+        }
+        Ok(())
+    }
+
+    /// The mid block's attention: the frame's q, k and v whole, the scores a
+    /// run of rows at a time.
+    fn attn(&self, rec: &mut Rec, a: &SvAttn<'_>, s: &SvStep<'_>) -> Res<()> {
+        let c = self.c;
+        let (cc, m) = (s.c, s.h * s.w);
+        let mp = mp_of(m);
+        self.stats(rec, s.src, s.h, s.w, cc)?;
+        // the last band's products read up to a tile past its rows
+        let half = |what: &str| zi::sbuf(c, ((mp + 128) * cc * 2) as u64, what);
+        let (xn, q16, k16, vt16) = (half("sv_vax"), half("sv_vq"), half("sv_vk"), half("sv_vvt"));
+        let o32 = zi::sbuf(c, (mp * cc * 4) as u64, "sv_vo32");
+        for b in 0..self.cut.bands() {
+            let (r0, rows) = self.cut.rows(b, s.h);
+            self.band(rec, &self.arr[s.src][b], 0, rows, s.w, cc, Some(&a.norm), &xn, r0)?;
+        }
+        let conv = |(w, b): (&[f32], &[f32])| vconv_buf(c, self.model, w, b, cc, cc, 1);
+        let (aq, ak, av, ao) = (conv(a.q)?, conv(a.k)?, conv(a.v)?, conv(a.o)?);
+        // a panel of the product with its bias, zeros past the frame
+        let cast = |rec: &mut Rec, b: &wgpu::Buffer, out: &wgpu::Buffer| {
+            let u = zi::ubuf(c, &[m as u32, mp as u32, cc as u32, 1]);
+            rec.k("zv_cast", zi::VAE_CAST_SRC, "vae_cast", &[&o32, b, out, &u], grid1(mp * cc / 4))
+        };
+        for (p, out) in [(&aq, &q16), (&ak, &k16)] {
+            rec.gemm(mp, cc, cc, cc, Epi::F32, &p.plane, &xn, &o32)?;
+            cast(rec, &p.bias, out)?;
+        }
+        // v with its rows as columns; its bias goes onto the output, since a
+        // row of weights sums to one
+        let args = |m: usize, n: usize, k: usize, arow: usize, oscale: f32| MmArgs { m: m as u32, n: n as u32, k: k as u32, ldo: n as u32, ocol: 0, arow: arow as u32, oscale, conv: [0; 3] };
+        rec.mm(zi::default_cfg(Epi::F16), &args(cc, mp, cc, 0, 1.0), &xn, &av.plane, (&vt16, 0, 0))?;
+        let scale = 1.0f32 / (cc as f32).sqrt();
+        let rows = att_rows(mp);
+        let sc = zi::sbuf(c, (rows * mp * 4) as u64, "sv_vsc");
+        let pr = zi::sbuf(c, (rows * mp * 2) as u64, "sv_vpr");
+        let g = zi::default_cfg(Epi::F32);
+        for q0 in (0..mp).step_by(rows) {
+            let rq = rows.min(mp - q0);
+            rec.mm(g, &args(rq, mp, cc, q0, scale), &k16, &q16, (&sc, 0, 0))?;
+            let u = zi::ubuf(c, &[mp as u32, m as u32, 0, 0]);
+            rec.k("zv_softmax", zi::VAE_SOFTMAX_SRC, "vae_softmax", &[&sc, &pr, &u], (rq.min(65535) as u32, rq.div_ceil(65535) as u32, 1))?;
+            rec.mm(g, &args(rq, cc, mp, 0, 1.0), &vt16, &pr, (&o32, (q0 * cc * 4) as u64, (rq * cc * 4) as u64))?;
+        }
+        cast(rec, &av.bias, &xn)?;
+        for b in 0..self.cut.bands() {
+            let (r0, r) = self.cut.rows(b, s.h);
+            let dst = &self.arr[s.dst][b];
+            rec.mm(g, &args(mp_of(r * s.w), cc, cc, r0 * s.w, 1.0), &ao.plane, &xn, (dst, 0, 0))?;
+            self.bias(rec, dst, &ao.bias, r * s.w, cc)?;
+        }
+        Ok(())
+    }
 }
 
 /// One VAE half on the card: the result [c][h][w] planar f32 and its
 /// (c, h, w). Nothing is kept between calls but the weight planes.
-#[allow(clippy::too_many_arguments)]
-fn run_vae(
-    c: &Ctx,
-    ops: &[SvVaeOp<'_>],
-    model: usize,
-    x: &[f32],
-    c0: usize,
-    h0: usize,
-    w0: usize,
-    out: &mut Vec<f32>,
-) -> Res<(usize, usize, usize)> {
-    if ops.is_empty() || c0 == 0 || h0 == 0 || w0 == 0 || x.len() != c0 * h0 * w0 {
+///
+/// The activations lie in two arrays (`seedvr2_plan`), each cut into bands of
+/// whole rows no larger than a binding takes; the panels hold a band each, so
+/// what a frame needs beside its two arrays does not grow with it.
+fn run_vae(c: &Ctx, ops: &[SvVaeOp<'_>], model: usize, x: &[f32], c0: usize, h0: usize, w0: usize, out: &mut Vec<f32>) -> Res<(usize, usize, usize)> {
+    if x.len() != c0 * h0 * w0 {
         return err("a VAE input of the wrong shape");
     }
-    let SvVaeOp::Conv { ic: ic0, .. } = &ops[0] else {
-        return err("a VAE program not starting with its input convolution");
-    };
-    if *ic0 != c0 {
-        return err("a VAE input of the wrong width");
+    let p = plan(ops, c0, h0, w0)?;
+    let lds = widths(&p, c0)?;
+    let hl = p.steps.iter().map(|s| s.h.min(out_hw(s).0)).min().unwrap_or(h0);
+    if p.steps.iter().any(|s| !s.h.is_multiple_of(hl) || !out_hw(s).0.is_multiple_of(hl)) {
+        return err("a frame whose rows do not halve");
     }
-    let d = vae_dims(ops, c0, h0, w0)?;
     let lim = c.device.limits();
     let maxb = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size);
-    let mut act_bytes: u64 = 0;
-    for b in [d.elems as u64 * 4 * 3, d.xn as u64 * 2, d.up as u64 * 2] {
-        if b > maxb {
-            return err("a VAE tensor over the binding limit");
+    let cap = std::env::var("CMF_SEEDVR2_BAND_MB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(BAND, |v| v << 20).min(maxb);
+    let at = |lat: usize| needs(&p, &lds, c0, (h0, w0), Cut { hl, lat });
+    let (mut lo, mut hi) = (1, hl);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if at(mid).largest() <= cap {
+            lo = mid;
+        } else {
+            hi = mid - 1;
         }
-        act_bytes += b;
     }
-    let cached: u64 = {
-        let g = SV.lock().map_err(|_| "the weight cache lock")?;
-        match g.as_ref() {
-            Some(st) if st.model == model => st.bytes + st.cbytes,
-            _ => 0,
-        }
-    };
-    let nchunk_max = d.max_m.div_ceil(GN_ROWS) + 1;
-    act_bytes += (1024 * 4 + GROUPS * nchunk_max * 4) as u64;
-    if cached.saturating_add(act_bytes).saturating_add(64 << 20) > c.vram_budget {
-        return Err(format!(
-            "the VAE needs {} MB beside its {} MB of cached weights, over the card's {} MB budget",
-            act_bytes >> 20,
-            cached >> 20,
-            c.vram_budget >> 20
-        ));
+    let cut = Cut { hl, lat: lo };
+    let n = at(lo);
+    let att = att_bytes(&p);
+    if n.largest() > maxb || (p.attn_px + 128) as u64 * (p.attn / p.attn_px.max(1)) as u64 * 4 > maxb {
+        return err("a VAE tensor over the binding limit");
     }
+    let nb = cut.bands();
+    let tallest = p.steps.iter().map(|s| cut.most(s.h) * s.w).max().unwrap_or(0);
+    // two chunks at a time keep a band's part of the sums where a binding may start
+    let chunks = tallest.div_ceil(GN_ROWS).next_multiple_of(2);
+    let (oa, oc, oh, ow) = p.out;
+    let io = (x.len() * 4 + oc * cut.most(oh) * ow * 4) as u64;
+    let need = (n.arr[0] + n.arr[1]) * nb as u64 + n.xn + n.aux + n.op + att + io + (nb * GROUPS * chunks * 4) as u64;
+    make_room(c, model, need + convs_missing(&p)? + (64 << 20), Kept::Convs)?;
+
     let osc = c.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let dummy = zi::sbuf(c, 64, "sv_vdummy");
-    let stat = zi::sbuf(c, 4096, "sv_vstat");
-    let part = zi::sbuf(c, (GROUPS * nchunk_max * 4) as u64, "sv_vpart");
-    let xb = zi::sbuf(c, (d.elems * 4) as u64, "sv_vx");
-    let hb = zi::sbuf(c, (d.elems * 4) as u64, "sv_vh");
-    let sb = zi::sbuf(c, (d.elems * 4) as u64, "sv_vs");
-    let xn = zi::sbuf(c, (d.xn * 2) as u64, "sv_vxn");
-    let xz = if d.up > 0 { Some(zi::sbuf(c, (d.up * 2) as u64, "sv_vup")) } else { None };
-    if let Some(e) = pollster::block_on(osc.pop()) {
+    let vsc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let run = || -> Res<Vec<wgpu::Buffer>> {
+        let bands = |bytes: u64| (0..nb).map(|_| zi::sbuf(c, bytes, "sv_varr")).collect::<Vec<_>>();
+        let t = Half {
+            c,
+            model,
+            cut,
+            arr: [bands(n.arr[0]), bands(n.arr[1])],
+            xn: zi::sbuf(c, n.xn, "sv_vxn"),
+            aux: zi::sbuf(c, n.aux, "sv_vaux"),
+            op: zi::sbuf(c, n.op, "sv_vop"),
+            stat: zi::sbuf(c, 4096, "sv_vstat"),
+            part: zi::sbuf(c, (nb * GROUPS * chunks * 4) as u64, "sv_vpart"),
+            chunks,
+            none: zi::sbuf(c, 64, "sv_vnone"),
+        };
+        let mut rec = Rec::new(c);
+        let xin = zi::sbuf_init(c, bytemuck::cast_slice(x), "sv_vxin");
+        for b in 0..nb {
+            let (r0, rows) = cut.rows(b, h0);
+            let ld = c0.next_multiple_of(32);
+            let u = zi::ubuf(c, &[(rows * w0) as u32, (r0 * w0) as u32, (h0 * w0) as u32, ld as u32, c0 as u32, 0, 0, 0]);
+            rec.k("svv_in", VIN_SRC, "svv_in", &[&xin, &t.arr[0][b], &u], grid1(rows * w0 * ld))?;
+        }
+        for (s, &(r, wr)) in p.steps.iter().zip(&lds) {
+            match &s.work {
+                SvWork::Conv(v) => t.conv(&mut rec, v, s, r)?,
+                SvWork::Attn(a) => t.attn(&mut rec, a, s)?,
+                SvWork::Point { w, b, oc } => {
+                    let cv = vconv_buf(c, model, w, b, r, *oc, 1)?;
+                    for k in 0..nb {
+                        let m = cut.rows(k, s.h).1 * s.w;
+                        let dst = &t.arr[s.dst][k];
+                        t.cast(&mut rec, &t.arr[s.src][k], 0, m * r / 4, r, &t.xn, 0)?;
+                        rec.gemm(mp_of(m), wr, r, wr, Epi::F32, &cv.plane, &t.xn, dst)?;
+                        t.bias(&mut rec, dst, &cv.bias, m, wr)?;
+                    }
+                }
+                SvWork::Add { via, .. } => {
+                    let cv = via.map(|(w, b)| vconv_buf(c, model, w, b, r, wr, 1)).transpose()?;
+                    for k in 0..nb {
+                        let m = cut.rows(k, s.h).1 * s.w;
+                        let (src, dst) = (&t.arr[s.src][k], &t.arr[s.dst][k]);
+                        let (from, b) = match &cv {
+                            Some(cv) => {
+                                t.cast(&mut rec, src, 0, m * r / 4, r, &t.xn, 0)?;
+                                rec.gemm(mp_of(m), wr, r, wr, Epi::F32, &cv.plane, &t.xn, &t.aux)?;
+                                (&t.aux, &cv.bias)
+                            }
+                            None => (src, &t.none),
+                        };
+                        let u = zi::ubuf(c, &[(m * wr / 4) as u32, (wr / 4) as u32, cv.is_some() as u32, 0]);
+                        rec.k("svv_add", VADD_SRC, "svv_add", &[from, dst, b, &u], grid1(m * wr / 4))?;
+                    }
+                }
+            }
+            rec.split();
+        }
+        let ld = oc.next_multiple_of(128);
+        let obs: Vec<wgpu::Buffer> = (0..nb).map(|b| zi::sbuf(c, (oc * cut.rows(b, oh).1 * ow * 4) as u64, "sv_vout")).collect();
+        for (b, ob) in obs.iter().enumerate() {
+            let m = cut.rows(b, oh).1 * ow;
+            let u = zi::ubuf(c, &[m as u32, ld as u32, oc as u32, 0]);
+            rec.k("svv_out", VOUT_SRC, "svv_out", &[&t.arr[oa][b], ob, &u], grid1(m))?;
+        }
+        rec.submit();
+        zi::wait(c);
+        Ok(obs)
+    };
+    let done = run();
+    let (bad, full) = (pollster::block_on(vsc.pop()), pollster::block_on(osc.pop()));
+    if let Some(e) = full {
         return Err(format!("the VAE's buffers do not fit the card: {e}"));
     }
-    let mut rec = Rec { c, calls: ZCalls::default() };
-    let m0 = h0 * w0;
-    let mp0 = mp_of(m0);
-    let cin0 = c0.next_multiple_of(32);
-    let xin = zi::sbuf_init(c, bytemuck::cast_slice(x), "sv_vxin");
-    let u = zi::ubuf(c, &[m0 as u32, mp0 as u32, cin0 as u32, c0 as u32]);
-    rec.k("svv_in", VIN_SRC, "svv_in", &[&xin, &xn, &u], grid1(mp0 * cin0 / 2))?;
-    let mut hh = h0;
-    let mut ww = w0;
-    let mut ch = c0;
-    let mut real_ch = c0;
-    let mut saved: Option<(usize, usize, usize)> = None;
-    let dbg = std::env::var_os("CMF_SEEDVR2_VAE_DBG").is_some();
-    for (i, op) in ops.iter().enumerate() {
-        let m = hh * ww;
-        let mp = mp_of(m);
-        let opname = match op {
-            SvVaeOp::Conv { .. } => "Conv",
-            SvVaeOp::Down { .. } => "Down",
-            SvVaeOp::Point { .. } => "Point",
-            SvVaeOp::Gn { .. } => "Gn",
-            SvVaeOp::Save => "Save",
-            SvVaeOp::Add { .. } => "Add",
-            SvVaeOp::Attn { .. } => "Attn",
-            SvVaeOp::Upsample { .. } => "Upsample",
-        };
-        match op {
-            SvVaeOp::Conv { w, b, ic, oc } => {
-                let cv = vconv_buf(c, model, w, b, *ic, *oc, 3)?;
-                if i > 0 {
-                    if *ic != ch || cv.cin_p != *ic {
-                        return err("a convolution of the wrong width");
-                    }
-                    // a norm right before this convolution already wrote the
-                    // panel `xn`; anything else leaves it in `xb`
-                    if !matches!(ops[i - 1], SvVaeOp::Gn { .. }) {
-                        cast_k(&mut rec, &xb, None, &dummy, m, mp, ch, &xn)?;
-                    }
-                } else if cv.cin_p != cin0 {
-                    return err("a convolution of the wrong input width");
-                }
-                rec.conv(1, mp, cv.cout_p, 9 * cv.cin_p, cv.cout_p, [ww as u32, hh as u32, cv.cin_p as u32], &cv.plane, &xn, &hb)?;
-                comb_k(&mut rec, &xb, &hb, &cv.bias, &dummy, 2, mp * cv.cout_p, cv.cout_p)?;
-                ch = cv.cout_p;
-                real_ch = *oc;
-            }
-            SvVaeOp::Down { w, b, ic, oc } => {
-                let cv = vconv_buf(c, model, w, b, *ic, *oc, 3)?;
-                if *ic != ch || cv.cin_p != *ic {
-                    return err("a downsampler of the wrong width");
-                }
-                if hh % 2 != 0 || ww % 2 != 0 {
-                    return err("a downsampler on an odd grid");
-                }
-                cast_k(&mut rec, &xb, None, &dummy, m, mp, ch, &xn)?;
-                let (oh, ow) = (hh / 2, ww / 2);
-                let mp2 = mp_of(oh * ow);
-                rec.conv(7, mp2, cv.cout_p, 9 * cv.cin_p, cv.cout_p, [ow as u32, oh as u32, cv.cin_p as u32], &cv.plane, &xn, &hb)?;
-                comb_k(&mut rec, &xb, &hb, &cv.bias, &dummy, 2, mp2 * cv.cout_p, cv.cout_p)?;
-                hh = oh;
-                ww = ow;
-                ch = cv.cout_p;
-                real_ch = *oc;
-            }
-            SvVaeOp::Point { w, b, ic, oc } => {
-                let cv = vconv_buf(c, model, w, b, *ic, *oc, 1)?;
-                if *ic != ch || cv.cin_p != *ic {
-                    return err("a pointwise convolution of the wrong width");
-                }
-                cast_k(&mut rec, &xb, None, &dummy, m, mp, ch, &xn)?;
-                rec.gemm(mp, cv.cout_p, cv.cin_p, cv.cout_p, Epi::F32, &cv.plane, &xn, &hb)?;
-                comb_k(&mut rec, &xb, &hb, &cv.bias, &dummy, 2, mp * cv.cout_p, cv.cout_p)?;
-                ch = cv.cout_p;
-                real_ch = *oc;
-            }
-            SvVaeOp::Gn { w, b, c: cc, silu } => {
-                if *cc != ch || w.len() != ch || b.len() != ch {
-                    return err("a norm of the wrong shape");
-                }
-                let gw = vec_buf(c, model, w, ch)?;
-                let gb = vec_buf(c, model, b, ch)?;
-                gn_k(&mut rec, &xb, None, &gw, &gb, &stat, &part, &dummy, m, mp, ch, *silu, &xn)?;
-            }
-            SvVaeOp::Save => {
-                let n = mp * ch / 4;
-                let u = zi::ubuf(c, &[n as u32, 0, 0, 0]);
-                rec.k("svv_mov", VMOV_SRC, "svv_mov", &[&xb, &sb, &u], grid1(n))?;
-                saved = Some((ch, hh, ww));
-            }
-            SvVaeOp::Add { via } => {
-                let Some((sch, shh, sww)) = saved else {
-                    return err("an add without a save");
-                };
-                if shh != hh || sww != ww {
-                    return err("an add at a different size");
-                }
-                match via {
-                    None => {
-                        if sch != ch {
-                            return err("an add of two widths");
-                        }
-                        let n = mp * ch / 4;
-                        let u = zi::ubuf(c, &[n as u32, 1, 0, 0]);
-                        rec.k("svv_mov", VMOV_SRC, "svv_mov", &[&sb, &xb, &u], grid1(n))?;
-                    }
-                    Some((w, b)) => {
-                        let (ic, oc) = (sch, ch);
-                        let cv = vconv_buf(c, model, w, b, ic, oc, 1)?;
-                        if cv.cin_p != ic || cv.cout_p != oc {
-                            return err("a shortcut of the wrong width");
-                        }
-                        cast_k(&mut rec, &sb, None, &dummy, m, mp, ic, &xn)?;
-                        rec.gemm(mp, oc, ic, oc, Epi::F32, &cv.plane, &xn, &hb)?;
-                        comb_k(&mut rec, &xb, &hb, &cv.bias, &dummy, 0, mp * oc, oc)?;
-                    }
-                }
-            }
-            SvVaeOp::Attn { gn_w, gn_b, q, k, v, o, c: cc } => {
-                let cc = *cc;
-                if cc != ch || gn_w.len() != cc || gn_b.len() != cc {
-                    return err("an attention of the wrong width");
-                }
-                let gw = vec_buf(c, model, gn_w, cc)?;
-                let gb = vec_buf(c, model, gn_b, cc)?;
-                gn_k(&mut rec, &xb, None, &gw, &gb, &stat, &part, &dummy, m, mp, cc, false, &xn)?;
-                let aq = vconv_buf(c, model, q.0, q.1, cc, cc, 1)?;
-                let ak = vconv_buf(c, model, k.0, k.1, cc, cc, 1)?;
-                let av = vconv_buf(c, model, v.0, v.1, cc, cc, 1)?;
-                let ao = vconv_buf(c, model, o.0, o.1, cc, cc, 1)?;
-                let q16 = zi::sbuf(c, (mp * cc * 2) as u64, "sv_vq");
-                let k16 = zi::sbuf(c, (mp * cc * 2) as u64, "sv_vk");
-                let vt16 = zi::sbuf(c, (mp * cc * 2) as u64, "sv_vvt");
-                rec.gemm(mp, cc, cc, cc, Epi::F32, &aq.plane, &xn, &hb)?;
-                cast_k(&mut rec, &hb, Some(&aq.bias), &dummy, m, mp, cc, &q16)?;
-                rec.gemm(mp, cc, cc, cc, Epi::F32, &ak.plane, &xn, &hb)?;
-                cast_k(&mut rec, &hb, Some(&ak.bias), &dummy, m, mp, cc, &k16)?;
-                {
-                    let g = zi::default_cfg(Epi::F16);
-                    let a = MmArgs { m: cc as u32, n: mp as u32, k: cc as u32, ldo: mp as u32, ocol: 0, arow: 0, oscale: 1.0, conv: [0; 3] };
-                    let mc = zi::mm_call(c, g, &a, &xn, &av.plane, &vt16).ok_or("an attention V of this shape")?;
-                    rec.calls.push_mm(Class::Io, mc);
-                }
-                let scale = 1.0f32 / (cc as f32).sqrt();
-                let rows = {
-                    let r = ((8usize << 20) / (mp * 4).max(1)).clamp(128, mp.max(128));
-                    ((r / 128) * 128).clamp(128, mp)
-                };
-                let sc = zi::sbuf(c, (rows * mp * 4) as u64, "sv_vsc");
-                let pr = zi::sbuf(c, (rows * mp * 2) as u64, "sv_vpr");
-                let o32 = zi::sbuf(c, (mp * cc * 4) as u64, "sv_vo32");
-                let gk = zi::default_cfg(Epi::F32);
-                let mut q0 = 0usize;
-                while q0 < mp {
-                    let rq = rows.min(mp - q0);
-                    let a = MmArgs { m: rq as u32, n: mp as u32, k: cc as u32, ldo: mp as u32, ocol: 0, arow: q0 as u32, oscale: scale, conv: [0; 3] };
-                    let mc = zi::mm_call(c, gk, &a, &k16, &q16, &sc).ok_or("an attention score of this shape")?;
-                    rec.calls.push_mm(Class::Io, mc);
-                    let u = zi::ubuf(c, &[mp as u32, m as u32, 0, 0]);
-                    rec.k("zv_softmax", zi::VAE_SOFTMAX_SRC, "vae_softmax", &[&sc, &pr, &u], ((rq as u32).min(65535), (rq as u32).div_ceil(65535), 1))?;
-                    let a = MmArgs { m: rq as u32, n: cc as u32, k: mp as u32, ldo: cc as u32, ocol: 0, arow: 0, oscale: 1.0, conv: [0; 3] };
-                    if !a.n.is_multiple_of(gk.bn) || !a.k.is_multiple_of(gk.bk) {
-                        return err("an attention output of this shape");
-                    }
-                    let pipe = zi::mm_pipe(c, gk).ok_or("an attention output pipeline")?;
-                    let u = zi::mm_uniform(c, &a);
-                    let off = (q0 * cc * 4) as u64;
-                    let bgr = c.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("sv_pv"),
-                        layout: &pipe.get_bind_group_layout(0),
-                        entries: &[
-                            super::bind_buf(0, &vt16),
-                            super::bind_buf(1, &pr),
-                            super::bind_buf_off(2, &o32, off, (rq * cc * 4) as u64),
-                            super::bind_buf(3, &u),
-                        ],
-                    });
-                    rec.calls.push_mm(Class::Io, MmCall { pipe, bg: bgr, grid: (a.n / gk.bn, a.m.div_ceil(gk.bm)), mnk: [a.m, a.n, a.k], bits: false });
-                    q0 += rq;
-                }
-                cast_k(&mut rec, &o32, Some(&av.bias), &dummy, m, mp, cc, &xn)?;
-                rec.gemm(mp, cc, cc, cc, Epi::F32, &ao.plane, &xn, &hb)?;
-                comb_k(&mut rec, &xb, &hb, &ao.bias, &dummy, 2, mp * cc, cc)?;
-            }
-            SvVaeOp::Upsample { w, b, c: cc } => {
-                let cc = *cc;
-                let cv = vconv_buf(c, model, w, b, cc, 4 * cc, 1)?;
-                if cc != ch || cv.cin_p != cc {
-                    return err("an upsample of the wrong width");
-                }
-                let xz = xz.as_ref().ok_or("the upsample's raw buffer")?;
-                cast_k(&mut rec, &xb, None, &dummy, m, mp, ch, &xn)?;
-                rec.gemm(mp, 4 * cc, cc, 4 * cc, Epi::F16, &cv.plane, &xn, xz)?;
-                let (oh, ow) = (hh * 2, ww * 2);
-                let m2 = oh * ow;
-                let mp2 = mp_of(m2);
-                let u = zi::ubuf(c, &[m2 as u32, ow as u32, ww as u32, cc as u32]);
-                rec.k("svv_pixshuf", PIXSHUF_SRC, "svv_pixshuf", &[xz, &cv.bias, &xb, &u], grid1(mp2 * cc / 4))?;
-                hh = oh;
-                ww = ow;
-            }
-        }
-        if dbg {
-            let mut enc = c.device.create_command_encoder(&Default::default());
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                rec.calls.record(&mut pass, None);
-            }
-            c.queue.submit(Some(enc.finish()));
-            zi::wait(c);
-            rec.calls = ZCalls::default();
-            let nn = mp * ch;
-            if let Some(raw) = zi::read_bytes(c, &xb, (nn * 4) as u64) {
-                let v: &[f32] = bytemuck::cast_slice(&raw);
-                let nf = v.iter().filter(|z| !z.is_finite()).count();
-                let mut mn = f32::MAX;
-                let mut mx = f32::MIN;
-                for z in v.iter().filter(|z| z.is_finite()) {
-                    mn = mn.min(*z);
-                    mx = mx.max(*z);
-                }
-                let head: Vec<f32> = v[..6.min(v.len())].to_vec();
-                eprintln!("svv dbg op {i} {opname} m={m} ch={ch}: n={nn} nf={nf} min={mn:e} max={mx:e} head={head:?}");
-            }
-        }
-    }
-    let (oh, ow, real_ch) = (hh, ww, real_ch);
-    if (oh, ow) != (d.oh, d.ow) || real_ch != d.real_ch {
-        return err("a VAE chain whose sizes moved");
-    }
-    let m = oh * ow;
-    let ob = zi::sbuf(c, (real_ch * m * 4) as u64, "sv_vout");
-    let u = zi::ubuf(c, &[m as u32, ch as u32, real_ch as u32, 0]);
-    rec.k("svv_out", VOUT_SRC, "svv_out", &[&xb, &ob, &u], grid1(m))?;
-    let vsc = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let mut enc = c.device.create_command_encoder(&Default::default());
-    {
-        let mut pass = enc.begin_compute_pass(&Default::default());
-        rec.calls.record(&mut pass, None);
-    }
-    c.queue.submit(Some(enc.finish()));
-    zi::wait(c);
-    if let Some(e) = pollster::block_on(vsc.pop()) {
+    if let Some(e) = bad {
         return Err(format!("the VAE failed on the device: {e}"));
     }
-    let raw = zi::read_bytes(c, &ob, (real_ch * m * 4) as u64).ok_or("the VAE's readback")?;
-    let v: &[f32] = bytemuck::cast_slice(&raw);
-    if v.iter().any(|z| !z.is_finite()) {
-        return err("the VAE came back with a value that is not finite");
+    let obs = done?;
+    let mut res = vec![0f32; oc * oh * ow];
+    for (b, ob) in obs.iter().enumerate() {
+        let (r0, rows) = cut.rows(b, oh);
+        let raw = zi::read_bytes(c, ob, (oc * rows * ow * 4) as u64).ok_or("the VAE's readback")?;
+        let v: &[f32] = bytemuck::cast_slice(&raw);
+        if v.iter().any(|z| !z.is_finite()) {
+            return err("the VAE came back with a value that is not finite");
+        }
+        for (ch, from) in v.chunks_exact(rows * ow).enumerate() {
+            res[(ch * oh + r0) * ow..][..rows * ow].copy_from_slice(from);
+        }
     }
-    out.clear();
-    out.extend_from_slice(v);
-    Ok((real_ch, oh, ow))
+    *out = res;
+    Ok((oc, oh, ow))
 }
 
 /// One VAE half on the card. None: nothing was written and the caller runs

@@ -597,12 +597,37 @@ pub(crate) struct EngineArgs<'a> {
     pub scale: usize,
     pub resolution: Option<usize>,
     pub max_resolution: Option<usize>,
+    pub tile: usize,
     pub color: &'a str,
     pub alpha: &'a str,
     pub noise: Option<&'a str>,
     pub seed: u64,
     pub timings: bool,
     pub check: Option<&'a str>,
+}
+
+/// The file of every picture: `output` itself for one, `NAME_seedvr2.png` in
+/// the directory `output` for several (or when it is a directory already).
+fn out_paths(input: &[String], output: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let dir = Path::new(output);
+    if input.len() == 1 && !dir.is_dir() {
+        cortiq_engine::seedvr2::Picture::format_of(dir).map_err(anyhow::Error::msg)?;
+        if let Some(up) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ensure!(up.is_dir(), "{output}: there is no directory {}", up.display());
+        }
+        return Ok(vec![dir.to_path_buf()]);
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("{output}: create output dir"))?;
+    let mut seen = std::collections::HashSet::new();
+    input
+        .iter()
+        .map(|i| {
+            let stem = Path::new(i).file_stem().and_then(|s| s.to_str()).unwrap_or("picture");
+            let out = dir.join(format!("{stem}_seedvr2.png"));
+            ensure!(seen.insert(out.clone()), "{i}: another picture of this run is written to {} already", out.display());
+            Ok(out)
+        })
+        .collect()
 }
 
 /// `cortiq upscale` on a SeedVR2 container: one step per picture.
@@ -616,6 +641,8 @@ pub(crate) fn upscale_engine(a: EngineArgs) -> anyhow::Result<()> {
         a.model
     );
     ensure!(!a.input.is_empty(), "pass --input PICTURE (or several)");
+    // where every picture goes, before the minutes the first one may take
+    let outs = out_paths(a.input, a.output)?;
     let t0 = std::time::Instant::now();
     let up = cortiq_engine::seedvr2::Upscaler::from_cmf(&model, cortiq_engine::pool::Pool::from_env())
         .map_err(anyhow::Error::msg)?;
@@ -633,37 +660,28 @@ pub(crate) fn upscale_engine(a: EngineArgs) -> anyhow::Result<()> {
         None => None,
     };
     let params = cortiq_engine::seedvr2::UpscaleParams {
-        scale: a.scale.max(1) as f32,
+        scale: a.scale as f32,
         resolution: a.resolution,
         max_resolution: a.max_resolution.unwrap_or(0),
         color: cortiq_engine::seedvr2::ColorFix::parse(a.color).map_err(anyhow::Error::msg)?,
         alpha: cortiq_engine::seedvr2::AlphaMode::parse(a.alpha).map_err(anyhow::Error::msg)?,
         noise,
         seed: a.seed,
+        tile: a.tile,
     };
     let dump = std::env::var_os("CMF_SEEDVR2_DUMP").map(PathBuf::from);
-    if a.input.len() > 1 {
-        std::fs::create_dir_all(a.output).with_context(|| format!("{}: create output dir", a.output))?;
-    }
-    for (i, input) in a.input.iter().enumerate() {
+    for (i, (input, out_path)) in a.input.iter().zip(&outs).enumerate() {
         let pic = cortiq_engine::seedvr2::Picture::read(Path::new(input)).map_err(anyhow::Error::msg)?;
         if let Some(dir) = a.check {
             up.check(Path::new(dir), &pic, &params).map_err(anyhow::Error::msg)?;
             continue;
         }
-        let out_path = match a.input.len() {
-            1 => PathBuf::from(a.output),
-            _ => {
-                let stem = Path::new(input).file_stem().and_then(|s| s.to_str()).unwrap_or("picture");
-                Path::new(a.output).join(format!("{stem}_seedvr2.png"))
-            }
-        };
         let (out, tm) = up
             .run(&pic, &params, dump.as_deref(), &mut |stage| eprint!("\rseedvr2: {stage:<8}"))
             .map_err(anyhow::Error::msg)?;
         eprintln!();
         let t1 = std::time::Instant::now();
-        out.save(&out_path).map_err(anyhow::Error::msg)?;
+        out.save(out_path).map_err(anyhow::Error::msg)?;
         println!(
             "{}: {}x{} -> {}x{}, {:.2} s",
             out_path.display(),
@@ -714,6 +732,20 @@ mod tests {
         for (_, _, _, data) in tensors {
             f.write_all(data).unwrap();
         }
+    }
+
+    #[test]
+    fn every_picture_has_a_place_before_the_run() {
+        let dir = std::env::temp_dir().join(format!("sv2_out_{}", std::process::id()));
+        let d = dir.to_str().unwrap();
+        let of = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(out_paths(&of(&["a.png"]), &format!("{d}/no/b.png")).is_err());
+        assert!(out_paths(&of(&["a.png"]), "b.bmp").is_err());
+        assert_eq!(out_paths(&of(&["a.png"]), "b.jpg").unwrap(), [PathBuf::from("b.jpg")]);
+        assert_eq!(out_paths(&of(&["x/a.png", "x/b.jpg"]), d).unwrap(), [dir.join("a_seedvr2.png"), dir.join("b_seedvr2.png")]);
+        assert_eq!(out_paths(&of(&["a.png"]), d).unwrap(), [dir.join("a_seedvr2.png")]);
+        assert!(out_paths(&of(&["x/a.png", "y/a.png"]), d).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn leaked(s: String) -> &'static str {

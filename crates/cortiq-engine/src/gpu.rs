@@ -6566,16 +6566,51 @@ pub fn conv_chain(steps: &[ConvStep<'_>], x: &[f32], c: usize, h: usize, w: usiz
     }
 }
 
-/// A SeedVR2 weight matrix as f16 row-major `[rows][cols]`: the bytes of an
-/// F16 container tensor (or host-converted bytes), padded for the tensor cores
-/// (`rows % 128 == 0`, `cols % 32 == 0`). `key` is the card cache's identity
-/// (the container tensor index with the top bit set, or a host address).
+/// A SeedVR2 weight matrix `[rows][cols]` where it lies in the container. The
+/// card keeps it as an f16 plane under `idx`; the bytes are read, and a
+/// quantized tensor decoded, only when that plane is not there.
 #[derive(Clone, Copy)]
 pub struct SvMat<'a> {
-    pub bytes: &'a [u8],
+    pub model: &'a std::sync::Arc<cortiq_core::CmfModel>,
+    pub idx: usize,
     pub rows: usize,
     pub cols: usize,
-    pub key: u64,
+}
+
+impl<'a> SvMat<'a> {
+    /// Whether both backends have a kernel that decodes the matrix.
+    pub fn decodes_on_card(&self) -> bool {
+        use cortiq_core::TensorDtype as T;
+        matches!(self.model.tensors[self.idx].dtype, T::Q8Row | T::Q8_2f | T::Q4TiledP) && self.rows.is_multiple_of(16) && self.cols.is_multiple_of(32)
+    }
+
+    /// The plane row-major in f16: the container's own bytes, or the tensor
+    /// decoded by the host.
+    pub fn half(&self) -> Result<std::borrow::Cow<'a, [u8]>, String> {
+        let e = &self.model.tensors[self.idx];
+        let bytes = self.model.entry_bytes(e);
+        let n = self.rows * self.cols;
+        if e.dtype == cortiq_core::TensorDtype::F16 {
+            return bytes.get(..n * 2).map(std::borrow::Cow::Borrowed).ok_or_else(|| format!("{}: a short tensor", e.name));
+        }
+        let threads = crate::pool::Pool::effective_threads().max(1);
+        let w = crate::seedvr2::matrix_f32(self.model, self.idx, threads)?;
+        if w.len() != n {
+            return Err(format!("{}: {} values for {}x{}", e.name, w.len(), self.rows, self.cols));
+        }
+        let mut out = vec![0u8; n * 2];
+        let per = n.div_ceil(threads).max(1 << 16);
+        std::thread::scope(|s| {
+            for (o, v) in out.chunks_mut(per * 2).zip(w.chunks(per)) {
+                s.spawn(move || {
+                    for (o, v) in o.chunks_exact_mut(2).zip(v) {
+                        o.copy_from_slice(&cortiq_core::quant::f32_to_f16(*v).to_le_bytes());
+                    }
+                });
+            }
+        });
+        Ok(std::borrow::Cow::Owned(out))
+    }
 }
 
 /// One AdaSingle layer's modulation of a stream (`[dim]` each).
@@ -6611,6 +6646,15 @@ pub struct SvBlock<'a> {
     pub vid: SvStream<'a>,
     pub txt: Option<SvStream<'a>>,
     pub txt_skip_mlp: bool,
+}
+
+impl<'a> SvBlock<'a> {
+    /// The block's weight matrices, of both streams.
+    pub fn mats(&self) -> impl Iterator<Item = &SvMat<'a>> {
+        std::iter::once(&self.vid)
+            .chain(self.txt.as_ref())
+            .flat_map(|s| [&s.qkv, &s.out, &s.mlp_in, &s.mlp_out].into_iter().chain(s.mlp_gate.as_ref()))
+    }
 }
 
 /// The window plan of one layer kind, as the card reads it.

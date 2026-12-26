@@ -57,6 +57,8 @@ pub const VAE_SCALE: f32 = 0.9152;
 pub const TIMESTEP: f32 = 1000.0;
 /// The width of the VAE's mid-block attention (one head of 512).
 const VAE_ATTN: usize = 512;
+/// The autoencoder's factor in space.
+const VAE_DOWN: usize = 8;
 /// The VAE's group norm: 32 groups, ε 1e-6.
 const VAE_GROUPS: usize = 32;
 const GN_EPS: f64 = 1e-6;
@@ -140,9 +142,19 @@ pub struct Picture {
 
 impl Picture {
     /// Read a picture file (PNG and the formats the engine's `image` crate
-    /// decodes), keeping its alpha channel when it has one.
+    /// decodes), the way up its EXIF says, keeping its alpha channel when it
+    /// has one.
     pub fn read(path: &Path) -> Result<Picture, String> {
-        let img = image::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        use image::ImageDecoder;
+        let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        let mut dec = image::ImageReader::open(path)
+            .and_then(|r| r.with_guessed_format())
+            .map_err(|e| bad(&e))?
+            .into_decoder()
+            .map_err(|e| bad(&e))?;
+        let turn = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+        let mut img = image::DynamicImage::from_decoder(dec).map_err(|e| bad(&e))?;
+        img.apply_orientation(turn);
         let (w, h) = (img.width() as usize, img.height() as usize);
         let has_alpha = img.color().has_alpha();
         let rgba = img.to_rgba8();
@@ -159,24 +171,39 @@ impl Picture {
         Ok(Picture { w, h, rgb, alpha })
     }
 
-    /// Write the picture as PNG: RGBA when it has an alpha channel.
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        use image::ImageEncoder;
-        let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let buf = std::io::BufWriter::new(file);
-        let enc = image::codecs::png::PngEncoder::new(buf);
-        match &self.alpha {
-            Some(a) => {
-                let mut rgba = vec![0u8; self.w * self.h * 4];
-                for i in 0..self.w * self.h {
-                    rgba[i * 4..i * 4 + 3].copy_from_slice(&self.rgb[i * 3..i * 3 + 3]);
-                    rgba[i * 4 + 3] = a[i];
-                }
-                enc.write_image(&rgba, self.w as u32, self.h as u32, image::ExtendedColorType::Rgba8)
-            }
-            None => enc.write_image(&self.rgb, self.w as u32, self.h as u32, image::ExtendedColorType::Rgb8),
+    /// The format a file name asks for, or why it cannot be written.
+    pub fn format_of(path: &Path) -> Result<image::ImageFormat, String> {
+        use image::ImageFormat::{Jpeg, Png, WebP};
+        match image::ImageFormat::from_path(path) {
+            Ok(f @ (Png | Jpeg | WebP)) => Ok(f),
+            _ => Err(format!("{}: name the result .png, .jpg or .webp", path.display())),
         }
-        .map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Write the picture in the format of its name: PNG and WebP without
+    /// loss and with the alpha channel when there is one, JPEG at quality 95
+    /// without it.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        use image::{ExtendedColorType, ImageEncoder, ImageFormat};
+        let format = Self::format_of(path)?;
+        let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut buf = std::io::BufWriter::new(file);
+        let rgba: Vec<u8>;
+        let (data, kind) = match &self.alpha {
+            Some(a) if format != ImageFormat::Jpeg => {
+                rgba = self.rgb.chunks_exact(3).zip(a).flat_map(|(p, &a)| [p[0], p[1], p[2], a]).collect();
+                (&rgba, ExtendedColorType::Rgba8)
+            }
+            _ => (&self.rgb, ExtendedColorType::Rgb8),
+        };
+        let (w, h) = (self.w as u32, self.h as u32);
+        match format {
+            ImageFormat::Jpeg => image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 95).write_image(data, w, h, kind),
+            ImageFormat::WebP => image::codecs::webp::WebPEncoder::new_lossless(&mut buf).write_image(data, w, h, kind),
+            _ => image::codecs::png::PngEncoder::new(&mut buf).write_image(data, w, h, kind),
+        }
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        std::io::Write::flush(&mut buf).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// The picture as f32 planes `[3][h][w]` in 0..1 (rows of `w`).
@@ -487,52 +514,81 @@ pub fn resize_lanczos_u8(src: &[u8], w: usize, h: usize, ow: usize, oh: usize) -
 // ── the colour correction (color_fix.py) ────────────────────────────────
 
 /// `wavelet_blur`: the 3×3 Gaussian at `radius` dilation, replicate borders.
-fn wavelet_blur(img: &[f32], c: usize, h: usize, w: usize, radius: usize, threads: usize) -> Vec<f32> {
+fn wavelet_blur(img: &[f32], h: usize, w: usize, radius: usize, threads: usize) -> Vec<f32> {
     const K: [f32; 9] = [0.0625, 0.125, 0.0625, 0.125, 0.25, 0.125, 0.0625, 0.125, 0.0625];
     let r = radius.min((h.min(w) / 8).max(1));
     let mut out = vec![0f32; img.len()];
-    for ch in 0..c {
+    par_rows(&mut out, w, threads, &|t, row| {
+        let (ch, y) = (t / h, t % h);
         let pin = &img[ch * h * w..(ch + 1) * h * w];
-        let pout = &mut out[ch * h * w..(ch + 1) * h * w];
-        par_rows(pout, w, threads, &|y, row| {
-            let ys = [y.saturating_sub(r), y, (y + r).min(h - 1)];
-            for (x, o) in row.iter_mut().enumerate() {
-                let xs = [x.saturating_sub(r), x, (x + r).min(w - 1)];
-                let mut acc = 0f32;
-                for dy in 0..3 {
-                    let base = ys[dy] * w;
-                    for dx in 0..3 {
-                        acc += pin[base + xs[dx]] * K[dy * 3 + dx];
-                    }
+        let rows = [y.saturating_sub(r), y, (y + r).min(h - 1)].map(|y| &pin[y * w..(y + 1) * w]);
+        let one = |x: usize| {
+            let xs = [x.saturating_sub(r), x, (x + r).min(w - 1)];
+            let mut acc = 0f32;
+            for (dy, p) in rows.iter().enumerate() {
+                for dx in 0..3 {
+                    acc += p[xs[dx]] * K[dy * 3 + dx];
                 }
-                *o = acc;
             }
-        });
-    }
+            acc
+        };
+        if w <= 2 * r {
+            for (x, o) in row.iter_mut().enumerate() {
+                *o = one(x);
+            }
+            return;
+        }
+        // the inside of the row has no border to look at: a tap at a time
+        // over the whole of it, in the order of `one`
+        let n = w - 2 * r;
+        for x in (0..r).chain(w - r..w) {
+            row[x] = one(x);
+        }
+        let mid = &mut row[r..r + n];
+        for (dy, p) in rows.iter().enumerate() {
+            for dx in 0..3 {
+                let k = K[dy * 3 + dx];
+                for (o, v) in mid.iter_mut().zip(&p[dx * r..dx * r + n]) {
+                    *o += v * k;
+                }
+            }
+        }
+    });
     out
 }
 
-/// `wavelet_decomposition`: five levels, the high-frequency residual and the
-/// last low-pass image.
-fn wavelet_decomposition(img: &[f32], c: usize, h: usize, w: usize, threads: usize) -> (Vec<f32>, Vec<f32>) {
-    let mut high = vec![0f32; img.len()];
-    let mut cur = img.to_vec();
+/// `wavelet_decomposition`: five levels, the high-frequency residual (when
+/// `detail`) and the last low-pass image.
+fn wavelet_decomposition(img: &[f32], h: usize, w: usize, detail: bool, threads: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut high = vec![0f32; if detail { img.len() } else { 0 }];
+    let mut cur: Option<Vec<f32>> = None;
     for i in 0..5 {
-        let low = wavelet_blur(&cur, c, h, w, 1usize << i, threads);
-        for k in 0..high.len() {
-            high[k] = high[k] + cur[k] - low[k];
+        let from = cur.as_deref().unwrap_or(img);
+        let low = wavelet_blur(from, h, w, 1usize << i, threads);
+        if detail {
+            par_rows(&mut high, w, threads, &|t, row| {
+                let at = t * w..(t + 1) * w;
+                for ((o, a), b) in row.iter_mut().zip(&from[at.clone()]).zip(&low[at]) {
+                    *o = *o + a - b;
+                }
+            });
         }
-        cur = low;
+        cur = Some(low);
     }
-    (high, cur)
+    (high, cur.unwrap_or_default())
 }
 
 /// `wavelet_reconstruction`: the content's detail, the style's low-pass
 /// colour, clamped to −1..1.
-fn wavelet_reconstruction(content: &[f32], style: &[f32], c: usize, h: usize, w: usize, threads: usize) -> Vec<f32> {
-    let (ch, _) = wavelet_decomposition(content, c, h, w, threads);
-    let (_, sl) = wavelet_decomposition(style, c, h, w, threads);
-    ch.iter().zip(&sl).map(|(a, b)| (a + b).clamp(-1.0, 1.0)).collect()
+fn wavelet_reconstruction(content: &[f32], style: &[f32], h: usize, w: usize, threads: usize) -> Vec<f32> {
+    let (mut out, _) = wavelet_decomposition(content, h, w, true, threads);
+    let (_, low) = wavelet_decomposition(style, h, w, false, threads);
+    par_rows(&mut out, w, threads, &|t, row| {
+        for (o, b) in row.iter_mut().zip(&low[t * w..(t + 1) * w]) {
+            *o = (*o + b).clamp(-1.0, 1.0);
+        }
+    });
+    out
 }
 
 /// sRGB → CIELAB (D65), planar [3][h][w] in 0..1 → three planes in pixel
@@ -653,53 +709,126 @@ fn lab_to_rgb(l: &[f32], a: &[f32], b: &[f32], threads: usize) -> Vec<f32> {
     out
 }
 
+/// The bits of `v` as an integer that sorts as [`f32::total_cmp`] does.
+fn sort_key(v: f32) -> u32 {
+    let b = v.to_bits();
+    if b >> 31 == 1 { !b } else { b | 1 << 31 }
+}
+
+/// Sort by the 32 bits from `shift` on, in three passes; equal keys keep
+/// their order.
+fn radix_sort<T: Copy + Default>(v: &mut Vec<T>, key: impl Fn(T) -> u32) {
+    const BITS: [(u32, u32); 3] = [(0, 11), (11, 11), (22, 10)];
+    let mut other = vec![T::default(); v.len()];
+    for (shift, bits) in BITS {
+        let mask = (1u32 << bits) - 1;
+        let mut at = vec![0usize; 1 << bits];
+        for &x in v.iter() {
+            at[(key(x) >> shift & mask) as usize] += 1;
+        }
+        if at.contains(&v.len()) {
+            continue;
+        }
+        let mut sum = 0;
+        for n in at.iter_mut() {
+            sum += std::mem::replace(n, sum);
+        }
+        for &x in v.iter() {
+            let n = &mut at[(key(x) >> shift & mask) as usize];
+            other[*n] = x;
+            *n += 1;
+        }
+        std::mem::swap(v, &mut other);
+    }
+}
+
 /// `_histogram_matching_channel`: every pixel gets the reference value of
-/// its rank in the source.
+/// its rank in the source (equal values take their ranks in pixel order).
 fn hist_match(src: &[f32], reference: &[f32]) -> Vec<f32> {
-    let n = src.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_unstable_by(|&i, &j| src[i].total_cmp(&src[j]));
-    let mut sorted_ref = reference.to_vec();
-    sorted_ref.sort_unstable_by(|a, b| a.total_cmp(b));
-    let m = sorted_ref.len();
+    let (order, sorted) = std::thread::scope(|s| {
+        let order = s.spawn(|| {
+            let mut v: Vec<u64> = src.iter().enumerate().map(|(i, &x)| (sort_key(x) as u64) << 32 | i as u64).collect();
+            radix_sort(&mut v, |x| (x >> 32) as u32);
+            v
+        });
+        let mut v = reference.to_vec();
+        radix_sort(&mut v, sort_key);
+        (order.join().expect("the sort of a channel"), v)
+    });
+    let (n, m) = (src.len(), sorted.len());
     let mut out = vec![0f32; n];
     for (rank, &i) in order.iter().enumerate() {
-        out[i] = if n == m {
-            sorted_ref[rank]
+        out[i as u32 as usize] = if n == m {
+            sorted[rank]
         } else {
             let q = rank as f32 / (n.saturating_sub(1)).max(1) as f32;
             let ri = ((q * (m as f32 - 1.0)) as i64).clamp(0, m as i64 - 1) as usize;
-            sorted_ref[ri]
+            sorted[ri]
         };
     }
     out
 }
 
+/// `f` of each value, on `threads` cores.
+fn par_map(v: &[f32], threads: usize, f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
+    let mut out = vec![0f32; v.len()];
+    const ROW: usize = 4096;
+    let n = v.len().div_ceil(ROW);
+    let at = out.as_mut_ptr() as usize;
+    par_task_rows(n, threads, &|lo, hi| {
+        let (lo, hi) = (lo * ROW, (hi * ROW).min(v.len()));
+        // SAFETY: each task owns its own part of the output.
+        let o = unsafe { std::slice::from_raw_parts_mut((at as *mut f32).add(lo), hi - lo) };
+        for (o, x) in o.iter_mut().zip(&v[lo..hi]) {
+            *o = f(*x);
+        }
+    });
+    out
+}
+
 /// `lab_color_transfer(content, style, luminance_weight=0.8)`: the wavelet
 /// reconstruction, then LAB histogram matching (a*, b*, and 20% of L*).
-fn lab_color_transfer(content: &[f32], style: &[f32], c: usize, h: usize, w: usize, threads: usize) -> Vec<f32> {
-    let base = wavelet_reconstruction(content, style, c, h, w, threads);
-    let to01 = |v: &[f32]| -> Vec<f32> { v.iter().map(|x| ((x + 1.0) * 0.5).clamp(0.0, 1.0)).collect() };
-    let cs = to01(&base);
-    let ss = to01(style);
-    let [cl, ca, cb] = rgb_to_lab(&cs, h, w, threads);
-    let [sl, sa, sb] = rgb_to_lab(&ss, h, w, threads);
-    let ma = hist_match(&ca, &sa);
-    let mb = hist_match(&cb, &sb);
-    let ml = hist_match(&cl, &sl);
+fn lab_color_transfer(content: &[f32], style: &[f32], h: usize, w: usize, threads: usize) -> Vec<f32> {
+    let base = wavelet_reconstruction(content, style, h, w, threads);
+    let to01 = |v: &[f32]| par_map(v, threads, |x| ((x + 1.0) * 0.5).clamp(0.0, 1.0));
+    let [cl, ca, cb] = rgb_to_lab(&to01(&base), h, w, threads);
+    drop(base);
+    let [sl, sa, sb] = rgb_to_lab(&to01(style), h, w, threads);
+    // the channels do not wait for one another
+    let (ml, ma, mb) = std::thread::scope(|s| {
+        let a = s.spawn(|| hist_match(&ca, &sa));
+        let b = s.spawn(|| hist_match(&cb, &sb));
+        let l = hist_match(&cl, &sl);
+        (l, a.join().expect("the a* channel"), b.join().expect("the b* channel"))
+    });
     let rl: Vec<f32> = cl.iter().zip(&ml).map(|(c, m)| c * 0.8 + m * 0.2).collect();
-    let rgb = lab_to_rgb(&rl, &ma, &mb, threads);
-    rgb.iter().map(|v| v * 2.0 - 1.0).collect()
+    par_map(&lab_to_rgb(&rl, &ma, &mb, threads), threads, |v| v * 2.0 - 1.0)
 }
 
 // ── the weights: matrices and the VAE's collapsed convolutions ──────────
 
-/// A matrix weight: exact f32 in memory, or the container's F16 kept mapped
-/// and dequantized a band of rows at a time (the batch is wide, so the band
-/// goes through the packed host GEMM instead of a per-token f16 dot).
-enum WMat {
-    F32 { w: Vec<f32>, rows: usize, cols: usize },
-    F16 { model: Arc<CmfModel>, idx: usize, rows: usize, cols: usize },
+/// A container matrix in f32, decoded on every thread.
+pub(crate) fn matrix_f32(model: &Arc<CmfModel>, idx: usize, threads: usize) -> Result<Vec<f32>, String> {
+    use cortiq_core::TensorDtype as T;
+    let e = &model.tensors[idx];
+    let cols = e.shape.last().copied().unwrap_or(0).max(1);
+    let mut w = vec![0f32; e.shape.iter().product()];
+    if matches!(e.dtype, T::F32 | T::F16 | T::Bf16) {
+        cortiq_core::quant::dequant_tensor_par(e, model.entry_bytes(e), &mut w, threads)?;
+    } else {
+        let t = crate::qtensor::QTensor::from_model(model, &e.name)?;
+        par_rows(&mut w, cols, threads, &|r, row| t.row_f32(r, row));
+    }
+    Ok(w)
+}
+
+/// A matrix weight, left in the container: the host path decodes it as it
+/// multiplies, the card takes it as an f16 plane.
+struct WMat {
+    model: Arc<CmfModel>,
+    idx: usize,
+    rows: usize,
+    cols: usize,
 }
 
 impl WMat {
@@ -710,50 +839,51 @@ impl WMat {
             return Err(format!("{name}: a rank-{} matrix read as 2-D", e.shape.len()));
         }
         let (rows, cols) = (e.shape[0], e.shape[1]);
-        if e.dtype == cortiq_core::TensorDtype::F16 && model.entry_bytes(e).len() >= rows * cols * 2 {
-            return Ok(WMat::F16 { model: model.clone(), idx, rows, cols });
+        let bytes = model.entry_bytes(e);
+        use cortiq_core::TensorDtype as T;
+        match cortiq_core::quant::expected_nbytes(e.dtype, &e.shape) {
+            _ if matches!(e.dtype, T::U8 | T::U32 | T::U64) => return Err(format!("{name}: a table read as a matrix")),
+            Some(n) if bytes.len() < n => return Err(format!("{name}: {} bytes for {rows}×{cols}, {n} expected", bytes.len())),
+            Some(_) => {}
+            // a codec whose size only its payload tells
+            None => cortiq_core::quant::dequant_tensor(e, bytes, &mut vec![0f32; rows * cols]).map_err(|m| format!("{name}: {m}"))?,
         }
-        let w = cmf_f32(model, name)?;
-        if w.len() != rows * cols {
-            return Err(format!("{name}: {} values for {rows}×{cols}", w.len()));
-        }
-        Ok(WMat::F32 { w, rows, cols })
+        Ok(WMat { model: model.clone(), idx, rows, cols })
     }
 
     fn rows(&self) -> usize {
-        match self {
-            WMat::F32 { rows, .. } | WMat::F16 { rows, .. } => *rows,
-        }
+        self.rows
     }
 
     fn cols(&self) -> usize {
-        match self {
-            WMat::F32 { cols, .. } | WMat::F16 { cols, .. } => *cols,
-        }
+        self.cols
     }
 
-    /// `out [n][rows] = x [n][cols] · Wᵀ`.
+    /// `out [n][rows] = x [n][cols] · Wᵀ`. F16 goes a band of rows at a time
+    /// (the batch is wide, so the band takes the packed host GEMM), any other
+    /// codec whole.
     fn matmul(&self, x: &[f32], n: usize, out: &mut [f32], pool: Option<&Pool>) {
-        let (rows, cols) = (self.rows(), self.cols());
+        let (rows, cols) = (self.rows, self.cols);
         assert!(x.len() >= n * cols && out.len() >= n * rows, "matmul: buffers shorter than the shape");
-        match self {
-            WMat::F32 { w, .. } => host_gemm::gemm_nt_host(x, w, out, n, cols, rows, pool),
-            WMat::F16 { model, idx, .. } => {
-                let bytes = model.entry_bytes(&model.tensors[*idx]);
-                const CH: usize = 1024;
-                let mut wb = vec![0f32; CH.min(rows) * cols];
-                let mut r0 = 0;
-                while r0 < rows {
-                    let rc = CH.min(rows - r0);
-                    let buf = &mut wb[..rc * cols];
-                    for r in 0..rc {
-                        let at = (r0 + r) * cols * 2;
-                        f16_row_to_f32(&bytes[at..at + cols * 2], &mut buf[r * cols..(r + 1) * cols]);
-                    }
-                    host_gemm::gemm_nt_ld_host(x, buf, &mut out[r0..], rows, n, cols, rc, pool);
-                    r0 += rc;
-                }
+        let e = &self.model.tensors[self.idx];
+        let bytes = self.model.entry_bytes(e);
+        if e.dtype != cortiq_core::TensorDtype::F16 {
+            // the size was checked against the codec when the model was loaded
+            let w = matrix_f32(&self.model, self.idx, Pool::effective_threads().max(1)).expect("a weight checked at load");
+            return host_gemm::gemm_nt_host(x, &w, out, n, cols, rows, pool);
+        }
+        const CH: usize = 1024;
+        let mut wb = vec![0f32; CH.min(rows) * cols];
+        let mut r0 = 0;
+        while r0 < rows {
+            let rc = CH.min(rows - r0);
+            let buf = &mut wb[..rc * cols];
+            for r in 0..rc {
+                let at = (r0 + r) * cols * 2;
+                f16_row_to_f32(&bytes[at..at + cols * 2], &mut buf[r * cols..(r + 1) * cols]);
             }
+            host_gemm::gemm_nt_ld_host(x, buf, &mut out[r0..], rows, n, cols, rc, pool);
+            r0 += rc;
         }
     }
 }
@@ -814,6 +944,9 @@ fn conv_tensor(model: &Arc<CmfModel>, name: &str, threads: usize) -> Result<(Vec
     let mut full = vec![0f32; shape.iter().product()];
     cortiq_core::quant::dequant_tensor_par(e, bytes, &mut full, threads).map_err(|e| format!("{wn}: {e}"))?;
     let b = cmf_f32(model, &format!("{name}.bias"))?;
+    if shape.first() != Some(&b.len()) {
+        return Err(format!("{name}: a bias of {} for a convolution {shape:?}", b.len()));
+    }
     Ok((shape, full, b))
 }
 
@@ -828,9 +961,6 @@ fn load_conv(model: &Arc<CmfModel>, name: &str, threads: usize) -> Result<Conv2d
     let (oc, ic, kt, kh, kw) = (shape[0], shape[1], shape[2], shape[3], shape[4]);
     if kh != 3 || kw != 3 || !(kt == 1 || kt == 3) {
         return Err(format!("{name}: {kt}×{kh}×{kw} convolution unsupported"));
-    }
-    if b.len() != oc {
-        return Err(format!("{name}: bias of {} for {oc} channels", b.len()));
     }
     let mut w = vec![0f32; oc * ic * 9];
     for o in 0..oc {
@@ -1086,7 +1216,8 @@ impl VaeAttn {
             v: lin(&format!("{name}.to_v"))?,
             o: lin(&format!("{name}.to_out.0"))?,
         };
-        if a.q.0.len() != VAE_ATTN * VAE_ATTN || a.gn.w.len() != VAE_ATTN {
+        let wide = |(w, b): &(Vec<f32>, Vec<f32>)| w.len() == VAE_ATTN * VAE_ATTN && b.len() == VAE_ATTN;
+        if ![&a.q, &a.k, &a.v, &a.o].into_iter().all(wide) || a.gn.w.len() != VAE_ATTN || a.gn.b.len() != VAE_ATTN {
             return Err(format!("{name}: an attention of an unsupported width"));
         }
         Ok(a)
@@ -1265,6 +1396,18 @@ fn load_resnets(model: &Arc<CmfModel>, prefix: &str, threads: usize) -> Result<V
     Ok(v)
 }
 
+/// Every weight of an autoencoder half against the one before it, walked over
+/// a small square of `from` channels and side to one of `to`: a file with a
+/// tensor cut short or of another width stops here, not in the arithmetic.
+fn check_chain(name: &str, ops: &[SvVaeOp<'_>], from: (usize, usize), to: (usize, usize)) -> Result<(), String> {
+    let p = crate::seedvr2_plan::plan(ops, from.0, from.1, from.1).map_err(|e| format!("{name}: {e}"))?;
+    let (_, c, h, w) = p.out;
+    if (c, h, w) != (to.0, to.1, to.1) {
+        return Err(format!("{name}: {}x{}x{} becomes {c}x{h}x{w}, {}x{}x{} expected", from.0, from.1, from.1, to.0, to.1, to.1));
+    }
+    Ok(())
+}
+
 impl VaeEncoder {
     fn from_cmf(model: &Arc<CmfModel>, threads: usize) -> Result<VaeEncoder, String> {
         let b = "vae.encoder";
@@ -1290,7 +1433,7 @@ impl VaeEncoder {
         } else {
             None
         };
-        Ok(VaeEncoder {
+        let enc = VaeEncoder {
             key: Arc::as_ptr(model) as usize,
             conv_in,
             blocks,
@@ -1298,7 +1441,9 @@ impl VaeEncoder {
             mid_attn,
             norm_out: load_gn(model, &format!("{b}.conv_norm_out"))?,
             conv_out: load_conv(model, &format!("{b}.conv_out"), threads)?,
-        })
+        };
+        check_chain(b, &enc.ops(), (3, 8 * VAE_DOWN), (32, 8))?;
+        Ok(enc)
     }
 
     /// `x [3][h][w]` in −1..1 → the posterior's mean `[16][h/8][w/8]`.
@@ -1306,6 +1451,7 @@ impl VaeEncoder {
         if let Some(out) = self.encode_dev(x, h, w) {
             return out;
         }
+        say_host("encoder", h, w);
         let mut cur = self.conv_in.apply(x, h, w, pool, threads);
         let (mut hh, mut ww) = (h, w);
         for (res, down) in &self.blocks {
@@ -1334,6 +1480,13 @@ impl VaeEncoder {
     }
 }
 
+/// What a half too large for the card costs, and the way round it.
+fn say_host(half: &str, h: usize, w: usize) {
+    if crate::gpu::sv_available() && h.max(w) > 1024 {
+        eprintln!("seedvr2: the {half} runs on the processor at {w}x{h}, which is slow; `--tile 1024` takes less of the card's memory");
+    }
+}
+
 impl VaeDecoder {
     fn from_cmf(model: &Arc<CmfModel>, threads: usize) -> Result<VaeDecoder, String> {
         let b = "vae.decoder";
@@ -1359,7 +1512,7 @@ impl VaeDecoder {
             };
             blocks.push((res, up));
         }
-        Ok(VaeDecoder {
+        let dec = VaeDecoder {
             key: Arc::as_ptr(model) as usize,
             conv_in,
             mid_res,
@@ -1367,7 +1520,9 @@ impl VaeDecoder {
             blocks,
             norm_out: load_gn(model, &format!("{b}.conv_norm_out"))?,
             conv_out: load_conv(model, &format!("{b}.conv_out"), threads)?,
-        })
+        };
+        check_chain(b, &dec.ops(), (16, 8), (3, 8 * VAE_DOWN))?;
+        Ok(dec)
     }
 
     /// `z [16][h][w]` (the scaled latent) → the frame `[3][8h][8w]`.
@@ -1375,6 +1530,7 @@ impl VaeDecoder {
         if let Some(out) = self.decode_dev(z, h, w) {
             return out;
         }
+        say_host("decoder", h * VAE_DOWN, w * VAE_DOWN);
         let mut cur = self.conv_in.apply(z, h, w, pool, threads);
         let (mut hh, mut ww) = (h, w);
         cur = self.mid_res[0].apply(&cur, hh, ww, pool, threads);
@@ -1535,41 +1691,29 @@ impl VaeDecoder {
     }
 }
 
-/// A transformer weight matrix as the card's f16 plane: only the container's
-/// own f16 entries; a host-converted matrix keeps the stack on the host.
-fn sv_mat(m: &WMat) -> Option<SvMat<'_>> {
-    match m {
-        WMat::F16 { model, idx, rows, cols } => {
-            let bytes = model.entry_bytes(&model.tensors[*idx]);
-            Some(SvMat { bytes, rows: *rows, cols: *cols, key: (*idx as u64) | (1u64 << 63) })
-        }
-        WMat::F32 { .. } => None,
-    }
+fn sv_mat(m: &WMat) -> SvMat<'_> {
+    SvMat { model: &m.model, idx: m.idx, rows: m.rows, cols: m.cols }
 }
 
 fn sv_mod(m: &Mod) -> SvMod<'_> {
     SvMod { scale: &m.scale, shift: &m.shift, gate: &m.gate }
 }
 
-fn sv_stream<'a>(s: &'a StreamW, mods: [SvMod<'a>; 2]) -> Option<SvStream<'a>> {
-    let mlp_gate = match &s.mlp_gate {
-        Some(g) => Some(sv_mat(g)?),
-        None => None,
-    };
-    Some(SvStream {
-        qkv: sv_mat(&s.qkv)?,
+fn sv_stream<'a>(s: &'a StreamW, mods: [SvMod<'a>; 2]) -> SvStream<'a> {
+    SvStream {
+        qkv: sv_mat(&s.qkv),
         qkv_b: s.qkv_b.as_deref(),
-        out: sv_mat(&s.out)?,
+        out: sv_mat(&s.out),
         out_b: &s.out_b,
         nq: &s.nq,
         nk: &s.nk,
-        mlp_in: sv_mat(&s.mlp_in)?,
+        mlp_in: sv_mat(&s.mlp_in),
         mlp_in_b: s.mlp_in_b.as_deref(),
-        mlp_gate,
-        mlp_out: sv_mat(&s.mlp_out)?,
+        mlp_gate: s.mlp_gate.as_ref().map(sv_mat),
+        mlp_out: sv_mat(&s.mlp_out),
         mlp_out_b: s.mlp_out_b.as_deref(),
         mods,
-    })
+    }
 }
 
 /// The window plan of one layer kind as the card reads it: the window-major
@@ -1746,7 +1890,7 @@ struct StreamW {
     mlp_out_b: Option<Vec<f32>>,
 }
 
-fn load_stream(m: &Arc<CmfModel>, b: usize, branch: &str, swiglu: bool) -> Result<StreamW, String> {
+fn load_stream(m: &Arc<CmfModel>, b: usize, branch: &str, dim: usize, swiglu: bool) -> Result<StreamW, String> {
     let p = format!("dit.blocks.{b}");
     let ada = format!("{p}.ada.{branch}");
     let a = format!("{p}.attn");
@@ -1790,7 +1934,40 @@ fn load_stream(m: &Arc<CmfModel>, b: usize, branch: &str, swiglu: bool) -> Resul
         mlp_out,
         mlp_out_b,
     };
+    s.check(dim).map_err(|e| format!("{p} ({branch}): {e}"))?;
     Ok(s)
+}
+
+impl StreamW {
+    /// Every weight against the stream's width `dim`: the arithmetic below
+    /// takes the shapes as given.
+    fn check(&self, dim: usize) -> Result<(), String> {
+        let ff = self.mlp_in.rows();
+        let mat = |what: &str, m: &WMat, rows: usize, cols: usize| {
+            if (m.rows(), m.cols()) == (rows, cols) {
+                return Ok(());
+            }
+            Err(format!("{what} is {}x{}, {rows}x{cols} expected", m.rows(), m.cols()))
+        };
+        mat("proj_qkv", &self.qkv, 3 * dim, dim)?;
+        mat("proj_out", &self.out, dim, dim)?;
+        mat("proj_in", &self.mlp_in, ff, dim)?;
+        mat("the mlp's proj_out", &self.mlp_out, dim, ff)?;
+        if let Some(g) = &self.mlp_gate {
+            mat("proj_in_gate", g, ff, dim)?;
+        }
+        let mut vecs = vec![("norm_q", self.nq.len(), HEAD_DIM), ("norm_k", self.nk.len(), HEAD_DIM), ("the bias of proj_out", self.out_b.len(), dim)];
+        vecs.extend(self.shift.iter().chain(&self.scale).chain(&self.gate).map(|v| ("a modulation", v.len(), dim)));
+        for (what, b, n) in [("the bias of proj_qkv", &self.qkv_b, 3 * dim), ("the bias of proj_in", &self.mlp_in_b, ff), ("the bias of the mlp's proj_out", &self.mlp_out_b, dim)] {
+            if let Some(b) = b {
+                vecs.push((what, b.len(), n));
+            }
+        }
+        match vecs.iter().find(|(_, have, want)| have != want) {
+            Some((what, have, want)) => Err(format!("{what} holds {have} values, {want} expected")),
+            None => Ok(()),
+        }
+    }
 }
 
 /// A block's streams: `txt` is `None` where the block shares its `all`
@@ -2092,7 +2269,7 @@ impl Dit {
                 .as_array()
                 .map(|a| -> Vec<usize> { a.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect() })
                 .unwrap_or_default();
-            if w.len() != 3 {
+            if w.len() != 3 || w.contains(&0) {
                 return Err(format!("window of block {i} is not a triple"));
             }
             block_win.push(WinKey { shifted, win: [w[0], w[1], w[2]] });
@@ -2101,12 +2278,12 @@ impl Dit {
         for i in 0..cfg.layers {
             let (vid, txt, txt_skip_mlp) = if i < cfg.mm_layers {
                 (
-                    Arc::new(load_stream(model, i, "vid", cfg.swiglu)?),
-                    Some(Arc::new(load_stream(model, i, "txt", cfg.swiglu)?)),
+                    Arc::new(load_stream(model, i, "vid", cfg.dim, cfg.swiglu)?),
+                    Some(Arc::new(load_stream(model, i, "txt", cfg.dim, cfg.swiglu)?)),
                     false,
                 )
             } else {
-                let s = Arc::new(load_stream(model, i, "all", cfg.swiglu)?);
+                let s = Arc::new(load_stream(model, i, "all", cfg.dim, cfg.swiglu)?);
                 (s, None, i + 1 == cfg.layers)
             };
             blocks.push(Block { vid, txt, txt_skip_mlp });
@@ -2177,11 +2354,8 @@ impl Dit {
             let (vm, tm) = &mods_all[bi];
             let vmods = [sv_mod(&vm[0]), sv_mod(&vm[1])];
             let tmods = [sv_mod(&tm[0]), sv_mod(&tm[1])];
-            let vid = sv_stream(&b.vid, vmods)?;
-            let txt = match b.txt.as_deref() {
-                Some(tw) => Some(sv_stream(tw, tmods)?),
-                None => None,
-            };
+            let vid = sv_stream(&b.vid, vmods);
+            let txt = b.txt.as_deref().map(|tw| sv_stream(tw, tmods));
             blocks.push(SvBlock { vid, txt, txt_skip_mlp: b.txt_skip_mlp });
         }
         let owned: Vec<SvPlanOwned> = plans.iter().map(|p| sv_plan_owned(p, n_t)).collect();
@@ -2804,6 +2978,82 @@ fn gaussian_noise(seed: u64, n: usize) -> Vec<f32> {
     out
 }
 
+/// One half of the autoencoder over `x` `[c][h * from][w * from]`, `h` x `w`
+/// latent pixels, in tiles of `tile` latent pixels a side: neighbours share
+/// `lap` of them, blended with cosine ramps (the node's `tiled_encode` and
+/// `tiled_decode`). `run` takes a tile and its size in latent pixels; its
+/// result is `to` pixels a latent pixel. A frame of one tile runs whole.
+fn tiled(
+    x: &[f32],
+    (h, w): (usize, usize),
+    (tile, lap): (usize, usize),
+    (from, to): (usize, usize),
+    threads: usize,
+    run: &mut dyn FnMut(&[f32], usize, usize) -> Vec<f32>,
+) -> Vec<f32> {
+    if h <= tile && w <= tile {
+        return run(x, h, w);
+    }
+    let lap = lap.min(tile - 1);
+    let spans = |n: usize| -> Vec<(usize, usize)> {
+        let all = (0..n).step_by(tile - lap).map(|a| (a, (a + tile).min(n)));
+        all.filter(|(a, b)| *a == 0 || b - a > lap).collect()
+    };
+    // a tile's weight along one side, `n` latent pixels in all
+    let fade = |(a, b): (usize, usize), n: usize| -> Vec<f32> {
+        let mut v = vec![1f32; (b - a) * to];
+        let ov = (lap * to).min(v.len() - 1);
+        let ramp = |i: usize| 0.5 - 0.5 * (std::f32::consts::PI * i as f32 / (lap * to - 1).max(1) as f32).cos();
+        let last = v.len() - ov;
+        for i in 0..ov {
+            if a > 0 {
+                v[i] = ramp(i);
+            }
+            if b < n {
+                v[last + i] = 1.0 - ramp(i);
+            }
+        }
+        v
+    };
+    let ic = x.len() / (h * w * from * from);
+    let (oh, ow) = (h * to, w * to);
+    let mut out = Vec::new();
+    let mut sum = vec![0f32; oh * ow];
+    for &(y0, y1) in &spans(h) {
+        for &(x0, x1) in &spans(w) {
+            let (th, tw) = (y1 - y0, x1 - x0);
+            let mut part = Vec::with_capacity(ic * th * tw * from * from);
+            for row in (0..ic).flat_map(|c| (y0 * from..y1 * from).map(move |y| (c * h * from + y) * w * from)) {
+                part.extend_from_slice(&x[row + x0 * from..row + x1 * from]);
+            }
+            let got = run(&part, th, tw);
+            let oc = got.len() / (th * tw * to * to);
+            out.resize(oc * oh * ow, 0f32);
+            let (fy, fx) = (fade((y0, y1), h), fade((x0, x1), w));
+            let cols = tw * to;
+            let put = |row: &mut [f32], y: usize, src: Option<&[f32]>| {
+                if (y0 * to..y1 * to).contains(&y) {
+                    let g = fy[y - y0 * to];
+                    for (i, o) in row[x0 * to..x1 * to].iter_mut().enumerate() {
+                        *o += g * fx[i] * src.map_or(1.0, |s| s[i]);
+                    }
+                }
+            };
+            par_rows(&mut sum, ow, threads, &|y, row| put(row, y, None));
+            for c in 0..oc {
+                par_rows(&mut out[c * oh * ow..(c + 1) * oh * ow], ow, threads, &|y, row| {
+                    let at = (c * th * to + y.saturating_sub(y0 * to).min(th * to - 1)) * cols;
+                    put(row, y, Some(&got[at..at + cols]));
+                });
+            }
+        }
+    }
+    for plane in out.chunks_mut(oh * ow) {
+        plane.iter_mut().zip(&sum).for_each(|(o, s)| *o /= s.max(1e-6));
+    }
+    out
+}
+
 /// The settings of one picture.
 #[derive(Clone, Debug)]
 pub struct UpscaleParams {
@@ -2818,6 +3068,46 @@ pub struct UpscaleParams {
     /// Latent noise `[t·h·w][16]` (row-major f32); `None`: generated.
     pub noise: Option<Vec<f32>>,
     pub seed: u64,
+    /// The autoencoder in tiles of this many pixels a side (0: the frame
+    /// whole): less memory, and a slightly different picture.
+    pub tile: usize,
+}
+
+/// The most pixels a picture may come out at.
+const MOST_PIXELS: usize = 1 << 28;
+
+impl UpscaleParams {
+    /// What a `w` x `h` picture is scaled to, as (width, height): to the short
+    /// side asked for, then under the cap on the long one. The model works on
+    /// pairs of pixels, so a side that comes out below two is refused, and so
+    /// is a frame no machine holds.
+    pub fn sizes(&self, w: usize, h: usize) -> Result<((usize, usize), (usize, usize)), String> {
+        let res = match self.resolution {
+            Some(r) => r,
+            None if self.scale > 0.0 => ((w.min(h) as f64) * self.scale as f64).round_ties_even() as usize,
+            None => return Err("the scale is above zero".into()),
+        };
+        if res < 2 {
+            return Err(format!("a short side of {res} pixels: the model needs two"));
+        }
+        if res > MOST_PIXELS {
+            return Err(format!("a short side of {res} pixels is over what is supported"));
+        }
+        let first = tv_size(w, h, res);
+        let mut last = first;
+        if self.max_resolution > 0 && first.0.max(first.1) > self.max_resolution {
+            last = limit_size(first.0, first.1, self.max_resolution);
+        }
+        for (w, h) in [first, last] {
+            if w < 2 || h < 2 {
+                return Err(format!("the picture would come out at {w}x{h}: the model needs two pixels a side"));
+            }
+            if w.saturating_mul(h) > MOST_PIXELS {
+                return Err(format!("the picture would come out at {w}x{h}, over {MOST_PIXELS} pixels: ask for less with --resolution or --scale"));
+            }
+        }
+        Ok((first, last))
+    }
 }
 
 impl Default for UpscaleParams {
@@ -2830,7 +3120,18 @@ impl Default for UpscaleParams {
             alpha: AlphaMode::Original,
             noise: None,
             seed: 42,
+            tile: 0,
         }
+    }
+}
+
+/// The tile's side and the strip two of them share, in latent pixels, for a
+/// `--tile` of `px` pixels: an eighth of the side, as the node's 1024 and 128.
+fn tile_of(px: usize) -> Result<(usize, usize), String> {
+    match px / VAE_DOWN {
+        0 if px == 0 => Ok((usize::MAX, 0)),
+        t if t >= 32 => Ok((t, t / 8)),
+        _ => Err(format!("a tile of {px} pixels: {} is the least", 32 * VAE_DOWN)),
     }
 }
 
@@ -2865,6 +3166,13 @@ pub struct Upscaler {
     dit: Dit,
     enc: VaeEncoder,
     dec: VaeDecoder,
+}
+
+impl Drop for Upscaler {
+    fn drop(&mut self) {
+        // the card's copies are keyed by addresses of the weights that go now
+        crate::gpu::sv_release();
+    }
 }
 
 impl Upscaler {
@@ -2913,19 +3221,14 @@ impl Upscaler {
         // 1. the input transform: bicubic antialias resize to the short side,
         //    the long-side cap, clamp, zero pad to 16, normalize to −1..1
         let t0 = Instant::now();
-        let short = pic.w.min(pic.h);
-        let res = p.resolution.unwrap_or_else(|| {
-            ((short as f64) * p.scale as f64).round_ties_even().max(1.0) as usize
-        });
-        let (mut cw, mut ch) = tv_size(pic.w, pic.h, res);
+        let (first, last) = p.sizes(pic.w, pic.h)?;
+        let tile = tile_of(p.tile)?;
         let src = pic.planes();
-        let mut x = resize_aa(&src, 3, pic.h, pic.w, ch, cw, threads);
-        if p.max_resolution > 0 && cw.max(ch) > p.max_resolution {
-            let (nw, nh) = limit_size(cw, ch, p.max_resolution);
-            x = resize_aa(&x, 3, ch, cw, nh, nw, threads);
-            cw = nw;
-            ch = nh;
+        let mut x = resize_aa(&src, 3, pic.h, pic.w, first.1, first.0, threads);
+        if last != first {
+            x = resize_aa(&x, 3, first.1, first.0, last.1, last.0, threads);
         }
+        let (cw, ch) = last;
         let true_w = (cw / 2) * 2;
         let true_h = (ch / 2) * 2;
         let hp = ch + (16 - ch % 16) % 16;
@@ -2953,7 +3256,8 @@ impl Upscaler {
         let t0 = Instant::now();
         let (lh, lw) = (hp / 8, wp / 8);
         let lsz = lh * lw;
-        let enc = self.enc.encode(&tf, hp, wp, pool, threads);
+        let mut half = |x: &[f32], h: usize, w: usize| self.enc.encode(x, h * VAE_DOWN, w * VAE_DOWN, pool, threads);
+        let enc = tiled(&tf, (lh, lw), tile, (VAE_DOWN, 1), threads, &mut half);
         if enc.len() != 16 * lsz {
             return Err(format!("encode: {} values for {lsz}×16", enc.len()));
         }
@@ -3010,7 +3314,8 @@ impl Upscaler {
                 zpl[c * lsz + px] = x0[px * 16 + c] / VAE_SCALE;
             }
         }
-        let dec = self.dec.decode(&zpl, lh, lw, pool, threads);
+        let mut half = |z: &[f32], h: usize, w: usize| self.dec.decode(z, h, w, pool, threads);
+        let dec = tiled(&zpl, (lh, lw), tile, (1, VAE_DOWN), threads, &mut half);
         if dec.len() != 3 * hp * wp {
             return Err(format!("decode: {} values for 3×{hp}×{wp}", dec.len()));
         }
@@ -3042,8 +3347,8 @@ impl Upscaler {
         };
         let final_ = match p.color {
             ColorFix::None => content,
-            ColorFix::Lab => lab_color_transfer(&content, &style, 3, true_h, true_w, threads),
-            ColorFix::Wavelet => wavelet_reconstruction(&content, &style, 3, true_h, true_w, threads),
+            ColorFix::Lab => lab_color_transfer(&content, &style, true_h, true_w, threads),
+            ColorFix::Wavelet => wavelet_reconstruction(&content, &style, true_h, true_w, threads),
         };
         dump_f32(dump, "final.f32", &final_);
         if let Some(s) = st.as_deref_mut() {
@@ -3175,6 +3480,57 @@ mod tests {
     }
 
     #[test]
+    fn tiles_of_a_linear_map_blend_back_to_the_frame() {
+        let (h, w, up) = (37, 90, 2);
+        let x: Vec<f32> = (0..2 * h * w).map(|i| (i % 101) as f32 - 50.0).collect();
+        let grow = |x: &[f32], h: usize, w: usize| -> Vec<f32> {
+            let at = |i: usize| (i / (h * w * up * up), i / (w * up) % (h * up), i % (w * up));
+            (0..x.len() * up * up).map(|i| at(i)).map(|(c, y, z)| x[(c * h + y / up) * w + z / up]).collect()
+        };
+        let mut sizes = Vec::new();
+        let got = tiled(&x, (h, w), (32, 4), (1, up), 3, &mut |x, h, w| {
+            sizes.push((h, w));
+            grow(x, h, w)
+        });
+        assert_eq!(sizes, [(32, 32), (32, 32), (32, 32), (32, 6), (9, 32), (9, 32), (9, 32), (9, 6)]);
+        let want = grow(&x, h, w);
+        assert_eq!(got.len(), want.len());
+        assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-4));
+        assert!(tile_of(0).unwrap().0 > 1 << 40 && tile_of(1024).unwrap() == (128, 16) && tile_of(100).is_err());
+    }
+
+    #[test]
+    fn a_size_the_model_cannot_take_is_refused() {
+        let p = |scale: f32, resolution: Option<usize>, max_resolution: usize| UpscaleParams { scale, resolution, max_resolution, ..Default::default() };
+        assert_eq!(p(4.0, None, 0).sizes(176, 120), Ok(((704, 480), (704, 480))));
+        assert_eq!(p(4.0, Some(960), 1000).sizes(1000, 800), Ok(((1200, 960), (1000, 800))));
+        for bad in [p(0.0, None, 0), p(4.0, Some(0), 0), p(4.0, Some(1), 0), p(4.0, None, 1), p(1e9, None, 0), p(4.0, Some(usize::MAX), 0)] {
+            assert!(bad.sizes(64, 48).is_err());
+        }
+        // a line of pixels, and a strip whose short side the cap takes away
+        assert!(p(1.0, None, 0).sizes(1, 50).is_err());
+        assert!(p(4.0, None, 100).sizes(4000, 8).is_err());
+    }
+
+    #[test]
+    fn a_picture_is_written_in_the_format_of_its_name() {
+        let dir = std::env::temp_dir().join(format!("sv2_save_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rgb: Vec<u8> = (0..8 * 4 * 3).map(|i| (i * 2) as u8).collect();
+        let pic = Picture { w: 8, h: 4, rgb, alpha: Some((0..32).map(|i| i * 7).collect()) };
+        for (name, exact) in [("a.png", true), ("a.webp", true), ("a.JPG", false)] {
+            let path = dir.join(name);
+            pic.save(&path).unwrap();
+            assert_eq!(image::guess_format(&std::fs::read(&path).unwrap()).unwrap(), Picture::format_of(&path).unwrap());
+            let back = Picture::read(&path).unwrap();
+            assert_eq!((back.w, back.h, back.alpha.is_some()), (8, 4, exact));
+            assert!(!exact || (back.rgb == pic.rgb && back.alpha == pic.alpha));
+        }
+        assert!(pic.save(&dir.join("a.tiff")).is_err() && !dir.join("a.tiff").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_bicubic_taps_keep_a_constant() {
         let (xmins, ws) = resize_weights_aa(120, 480);
         for (xmin, w) in xmins.iter().zip(&ws) {
@@ -3227,5 +3583,223 @@ mod tests {
         assert!(mean.abs() < 0.02, "mean {mean}");
         assert!((var - 1.0).abs() < 0.02, "var {var}");
     }
-}
 
+    /// A whole SeedVR2 with narrow random weights: two transformer blocks with
+    /// streams of their own and two that share one (`swiglu`: the 3B's parts,
+    /// otherwise the 7B's), an autoencoder of 128 channels around its 512-wide
+    /// middle. `q8`: the transformer's matrices quantized.
+    fn tiny(swiglu: bool, q8: bool) -> (std::path::PathBuf, Arc<CmfModel>) {
+        use cortiq_core::format::{CMF_VERSION, CmfHeader, TensorSpec};
+        use cortiq_core::{TensorDtype as T, quant::f32_to_f16, types::QuantType};
+        const DIM: usize = 256;
+        let mut seed = 7u64;
+        // a tensor of values within `amp` of `mid`
+        let mut specs: Vec<TensorSpec> = Vec::new();
+        let mut add = |name: String, shape: &[usize], mid: f32, amp: f32, q8: bool| {
+            let v: Vec<f32> = (0..shape.iter().product())
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    mid + amp * ((seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0)
+                })
+                .collect();
+            let halves = |v: &[f32]| v.iter().flat_map(|x| f32_to_f16(*x).to_le_bytes()).collect::<Vec<u8>>();
+            let (dtype, data) = if q8 {
+                let mut b: Vec<u8> = v.iter().map(|x| (x / amp * 127.0).round() as i8 as u8).collect();
+                b.extend(halves(&vec![amp / 127.0; shape[0]]));
+                b.extend(halves(&vec![1.0; shape[1]]));
+                (T::Q8_2f, b)
+            } else {
+                (T::F16, halves(&v))
+            };
+            specs.push(TensorSpec { name, dtype, shape: shape.to_vec(), data });
+        };
+        // a matrix that keeps the scale of what goes through it, and its bias
+        let gain = |n: usize| (3.0 / n as f32).sqrt();
+        for (n, r, c) in [("emb_in.proj_in", 64, 256), ("emb_in.proj_hid", 64, 64), ("emb_in.proj_out", 6 * DIM, 64), ("txt_in", DIM, 96), ("vid_in.proj", DIM, 132), ("vid_out.proj", 64, DIM)] {
+            add(format!("dit.{n}.weight"), &[r, c], 0.0, gain(c), false);
+            add(format!("dit.{n}.bias"), &[r], 0.0, 0.1, false);
+        }
+        add("dit.positive_conditioning".into(), &[TXT_LEN, 96], 0.0, 1.0, false);
+        add("dit.blocks.0.attn.rope.rope.freqs".into(), &[21], 0.5, 0.5, false);
+        if swiglu {
+            add("dit.vid_out_norm.weight".into(), &[DIM], 1.0, 0.2, false);
+            add("dit.vid_out_ada.out_shift".into(), &[DIM], 0.0, 0.2, false);
+            add("dit.vid_out_ada.out_scale".into(), &[DIM], 1.0, 0.2, false);
+        }
+        for b in 0..4 {
+            let p = format!("dit.blocks.{b}");
+            for s in if b < 2 { &["vid", "txt"][..] } else { &["all"][..] } {
+                for part in ["attn", "mlp"] {
+                    add(format!("{p}.ada.{s}.{part}_shift"), &[DIM], 0.0, 0.2, false);
+                    add(format!("{p}.ada.{s}.{part}_scale"), &[DIM], 1.0, 0.2, false);
+                    add(format!("{p}.ada.{s}.{part}_gate"), &[DIM], 0.5, 0.2, false);
+                }
+                add(format!("{p}.attn.norm_q.{s}.weight"), &[HEAD_DIM], 1.0, 0.2, false);
+                add(format!("{p}.attn.norm_k.{s}.weight"), &[HEAD_DIM], 1.0, 0.2, false);
+                let gate = if swiglu { &["mlp.proj_in_gate"][..] } else { &[][..] };
+                for part in ["attn.proj_qkv", "attn.proj_out", "mlp.proj_in", "mlp.proj_out"].iter().chain(gate) {
+                    let (r, c) = match *part {
+                        "attn.proj_qkv" => (3 * DIM, DIM),
+                        "attn.proj_out" => (DIM, DIM),
+                        "mlp.proj_out" => (DIM, 2 * DIM),
+                        _ => (2 * DIM, DIM),
+                    };
+                    let (half, name) = part.split_once('.').unwrap();
+                    let name = if half == "attn" { format!("{p}.attn.{name}.{s}") } else { format!("{p}.mlp.{s}.{name}") };
+                    add(format!("{name}.weight"), &[r, c], 0.0, gain(c), q8);
+                    // the 3B's feed-forward and qkv have none
+                    if !swiglu || *part == "attn.proj_out" {
+                        add(format!("{name}.bias"), &[r], 0.0, 0.1, false);
+                    }
+                }
+            }
+        }
+        let mut conv = |name: String, oc: usize, ic: usize, k: usize| {
+            let taps = k * k * k;
+            add(format!("{name}.weight"), &[oc, ic, k, k, k], 0.0, gain(ic * taps), false);
+            add(format!("{name}.bias"), &[oc], 0.0, 0.1, false);
+        };
+        let mut norms = Vec::new();
+        let mut res = |conv: &mut dyn FnMut(String, usize, usize, usize), p: String, ic: usize, oc: usize| {
+            conv(format!("{p}.conv1"), oc, ic, 3);
+            conv(format!("{p}.conv2"), oc, oc, 3);
+            if ic != oc {
+                conv(format!("{p}.conv_shortcut"), oc, ic, 1);
+            }
+            norms.extend([(format!("{p}.norm1"), ic), (format!("{p}.norm2"), oc)]);
+        };
+        for (half, first, last) in [("encoder", 3, 32), ("decoder", 16, 3)] {
+            let p = format!("vae.{half}");
+            let enc = half == "encoder";
+            conv(format!("{p}.conv_in"), if enc { 128 } else { 512 }, first, 3);
+            for i in 0..4 {
+                let block = format!("{p}.{}.{i}", if enc { "down_blocks" } else { "up_blocks" });
+                let (ic, oc) = match (enc, i) {
+                    (true, 3) => (128, 512),
+                    (false, 0) => (512, 128),
+                    _ => (128, 128),
+                };
+                res(&mut conv, format!("{block}.resnets.0"), ic, oc);
+                if i < 3 && enc {
+                    conv(format!("{block}.downsamplers.0.conv"), oc, oc, 3);
+                } else if i < 3 {
+                    conv(format!("{block}.upsamplers.0.upscale_conv"), 4 * oc, oc, 1);
+                    conv(format!("{block}.upsamplers.0.conv"), oc, oc, 3);
+                }
+            }
+            res(&mut conv, format!("{p}.mid_block.resnets.0"), 512, 512);
+            conv(format!("{p}.conv_out"), last, if enc { 512 } else { 128 }, 3);
+        }
+        norms.extend([("vae.encoder.conv_norm_out".into(), 512), ("vae.decoder.conv_norm_out".into(), 128)]);
+        for half in ["encoder", "decoder"] {
+            let p = format!("vae.{half}.mid_block.attentions.0");
+            norms.push((format!("{p}.group_norm"), VAE_ATTN));
+            for n in ["to_q", "to_k", "to_v", "to_out.0"] {
+                add(format!("{p}.{n}.weight"), &[VAE_ATTN, VAE_ATTN], 0.0, gain(VAE_ATTN), false);
+                add(format!("{p}.{n}.bias"), &[VAE_ATTN], 0.0, 0.1, false);
+            }
+        }
+        for (n, c) in norms {
+            add(format!("{n}.weight"), &[c], 1.0, 0.2, false);
+            add(format!("{n}.bias"), &[c], 0.0, 0.1, false);
+        }
+        let cfg = serde_json::json!({
+            "vid_dim": DIM, "heads": DIM / HEAD_DIM, "emb_dim": 6 * DIM, "num_layers": 4, "mm_layers": 2,
+            "txt_in_dim": 96, "vid_in_channels": 33, "vid_out_channels": 16, "patch_size": [1, 2, 2],
+            "mlp_type": if swiglu { "swiglu" } else { "normal" }, "rope_type": if swiglu { "mmrope3d" } else { "rope3d" },
+            "vid_out_ada": swiglu, "window": [[4, 3, 3], [4, 3, 3], [4, 3, 3], [4, 3, 3]],
+            "window_method": ["720pwin_by_size_bysize", "720pswin_by_size_bysize", "720pwin_by_size_bysize", "720pswin_by_size_bysize"],
+        });
+        let data = serde_json::to_vec(&cfg).unwrap();
+        specs.push(TensorSpec { name: "dit.config_json".into(), dtype: T::U8, shape: vec![data.len()], data });
+        let arch = serde_json::from_value(serde_json::json!({
+            "arch_name": ARCH_NAME, "hidden_size": DIM, "intermediate_size": 2 * DIM, "num_layers": 4, "num_attention_heads": 2,
+            "num_kv_heads": 2, "head_dim": HEAD_DIM, "vocab_size": 0, "hidden_act": "silu", "layer_types": vec!["FullAttention"; 4],
+            "rms_norm_eps": 1e-5f64, "max_position_embeddings": 0,
+            "linear_conv_kernel_dim": 0, "linear_num_key_heads": 0, "linear_num_value_heads": 0,
+        }));
+        let header = CmfHeader {
+            format: "cmf".into(),
+            version: CMF_VERSION,
+            arch: arch.unwrap(),
+            quant_type: QuantType::F16,
+            provenance: None,
+            tokenizer_config: None,
+            section_hashes: None,
+            skills: Vec::new(),
+            shard: None,
+            calibration: None,
+            routing: None,
+            genome: None,
+            lineage: Vec::new(),
+            router: None,
+            segments: Vec::new(),
+        };
+        let path = std::env::temp_dir().join(format!("sv2_tiny_{}_{swiglu}_{q8}.cmf", std::process::id()));
+        CmfModel::write(&path, &header, &specs, None, None).unwrap();
+        let m = Arc::new(CmfModel::open(&path).unwrap());
+        (path, m)
+    }
+
+    /// The card's programs against the host's arithmetic, over every kind of
+    /// block, both feed-forwards and a quantized file; without a card the host
+    /// alone, which at least walks the whole path.
+    #[test]
+    fn the_card_agrees_with_the_host() {
+        #[cfg(feature = "gpu")]
+        let _env = crate::gpu::test_gpu_env_hold();
+        let pic = Picture { w: 60, h: 44, rgb: (0..60 * 44 * 3).map(|i| (i * 37 % 251) as u8).collect(), alpha: None };
+        let p = UpscaleParams { scale: 2.0, ..Default::default() };
+        let run = |up: &Upscaler, host: bool| -> Stages {
+            for v in ["CMF_SEEDVR2_CUDA", "CMF_SEEDVR2_WGPU"] {
+                unsafe { if host { std::env::set_var(v, "0") } else { std::env::remove_var(v) } }
+            }
+            let mut st = Stages::default();
+            up.pipeline(&pic, &p, None, Some(&mut st), &mut |_| {}).unwrap();
+            st
+        };
+        for (swiglu, q8) in [(true, false), (false, false), (true, true)] {
+            let (path, m) = tiny(swiglu, q8);
+            let up = Upscaler::from_cmf(&m, None).unwrap();
+            let host = run(&up, true);
+            assert_eq!(host.final_.len(), 3 * 120 * 88);
+            assert!(host.final_.iter().all(|v| v.is_finite()));
+            let card = run(&up, false);
+            for (what, a, b) in [("latent", &host.latent, &card.latent), ("velocity", &host.vel, &card.vel), ("picture", &host.decoded, &card.decoded)] {
+                let (d, n) = a.iter().zip(b).fold((0f64, 0f64), |(d, n), (x, y)| (d + ((x - y) as f64).powi(2), n + (*x as f64).powi(2)));
+                let rel = (d / n).sqrt();
+                eprintln!("swiglu {swiglu} q8 {q8} {what}: card {}, rel {rel:.2e}", crate::gpu::sv_available());
+                assert!(rel < 2e-2, "{what} (swiglu {swiglu}, q8 {q8}): {rel:.2e} off the host");
+                assert!(rel > 0.0 || !crate::gpu::sv_available(), "{what} (swiglu {swiglu}, q8 {q8}): the card stood aside");
+            }
+            drop(up);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// A weight of another width stops the file at load, not the arithmetic.
+    #[test]
+    fn a_damaged_file_does_not_load() {
+        let (path, m) = tiny(true, false);
+        for name in ["dit.blocks.1.mlp.txt.proj_in_gate.weight", "dit.blocks.2.ada.all.mlp_gate", "vae.encoder.mid_block.attentions.0.to_k.weight", "vae.decoder.up_blocks.1.resnets.0.conv2.weight"] {
+            let specs: Vec<cortiq_core::format::TensorSpec> = m
+                .tensors
+                .iter()
+                .map(|e| {
+                    let (mut shape, mut data) = (e.shape.clone(), m.entry_bytes(e).to_vec());
+                    if e.name == name {
+                        shape[0] /= 2;
+                        data.truncate(data.len() / 2);
+                    }
+                    cortiq_core::format::TensorSpec { name: e.name.clone(), dtype: e.dtype, shape, data }
+                })
+                .collect();
+            let bad = path.with_extension("bad.cmf");
+            CmfModel::write(&bad, &m.header, &specs, None, None).unwrap();
+            let got = Upscaler::from_cmf(&Arc::new(CmfModel::open(&bad).unwrap()), None);
+            assert!(got.is_err(), "{name} halved and still loaded");
+            let _ = std::fs::remove_file(bad);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}

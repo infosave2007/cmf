@@ -4199,6 +4199,12 @@ enum Commands {
         /// SeedVR2: the cap on the long side after the first resize
         #[arg(long)]
         max_resolution: Option<usize>,
+        /// SeedVR2: run the autoencoder in tiles of this many pixels a side
+        /// (1024 is the ComfyUI node's), for a card too small for the whole
+        /// picture; fine detail comes out different from an untiled run. 0: no
+        /// tiles
+        #[arg(long, default_value_t = 0)]
+        tile: usize,
         /// SeedVR2: colour correction none|lab|wavelet
         #[arg(long, default_value = "lab")]
         color: String,
@@ -7514,6 +7520,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
             overlap,
             resolution,
             max_resolution,
+            tile,
             color,
             alpha,
             noise,
@@ -7535,6 +7542,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
                     scale: scale.unwrap_or(4),
                     resolution,
                     max_resolution,
+                    tile,
                     color: &color,
                     alpha: &alpha,
                     noise: noise.as_deref(),

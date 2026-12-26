@@ -157,6 +157,8 @@ pub mod router;
 pub mod runtime;
 pub mod ksr;
 pub mod seedvr2;
+#[cfg_attr(not(any(feature = "gpu", feature = "cuda")), allow(dead_code))]
+pub(crate) mod seedvr2_plan;
 pub mod s2v;
 pub mod s2v_enc;
 pub mod s2v_vae;
