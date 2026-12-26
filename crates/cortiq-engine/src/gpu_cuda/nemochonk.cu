@@ -1750,6 +1750,16 @@ extern "C" __global__ void nc_span_ladder(const u16* __restrict__ from, float2* 
     if (r < rows) lad[r] = make_float2(h2f(from[2 * r]), h2f(from[2 * r + 1]));
 }
 
+// Each lane owns a contiguous range, in increasing expert order. Only the score
+// needs a reduction: the first matching lane also owns the lowest id on ties.
+// NaN scores have already been replaced. Empty ranges follow every real one.
+__device__ __forceinline__ int nc_best_lane(float v) {
+    float best = v;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) best = fmaxf(best, __shfl_xor_sync(FULL, best, o));
+    return __ffs(__ballot_sync(FULL, v == best)) - 1;
+}
+
 // Sigmoid router + bias (logit or score space) + top-k + normalize * routed_scale.
 // Optionally populates decode `w1_act` and `w2_act` HyJob tables (when `w1_act != 0`).
 // Grid: (n, 1), Block: 256.
@@ -1785,43 +1795,28 @@ extern "C" __global__ void nc_router_topk_jobs(const float* __restrict__ logits,
     }
     __syncthreads();
 
+    const int width = (E + 255) >> 8;
+    const int begin = tid * width, end = min(begin + width, E);
+    const float empty = -__int_as_float(0x7f800000u);
     for (int p = 0; p < top_k; p++) {
-        int best_e = 0x7fffffff;
-        float best_sel = -1e38f;
-        for (int e = tid; e < E; e += blockDim.x) {
-            const float sv = sel_v[e];
-            if (best_e == 0x7fffffff || sv > best_sel || (sv == best_sel && e < best_e)) {
-                best_sel = sv;
+        int best_e = begin;
+        float best_sel = begin < E ? sel_v[begin] : empty;
+        for (int e = begin + 1; e < end; e++) {
+            if (sel_v[e] > best_sel) {
+                best_sel = sel_v[e];
                 best_e = e;
             }
         }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(FULL, best_sel, o);
-            const int oe = __shfl_xor_sync(FULL, best_e, o);
-            if (best_e == 0x7fffffff || (oe != 0x7fffffff && (ov > best_sel || (ov == best_sel && oe < best_e)))) {
-                best_sel = ov;
-                best_e = oe;
-            }
-        }
-        if (lane == 0) {
+        const int winner = nc_best_lane(best_sel);
+        if (lane == winner) {
             w_best[warp] = best_sel;
             e_best[warp] = best_e;
         }
         __syncthreads();
         if (warp == 0) {
-            float bv = (lane < nw) ? w_best[lane] : -1e38f;
-            int be = (lane < nw) ? e_best[lane] : 0x7fffffff;
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                const float ov = __shfl_xor_sync(FULL, bv, o);
-                const int oe = __shfl_xor_sync(FULL, be, o);
-                if (be == 0x7fffffff || (oe != 0x7fffffff && (ov > bv || (ov == bv && oe < be)))) {
-                    bv = ov;
-                    be = oe;
-                }
-            }
+            const int w = nc_best_lane(lane < nw ? w_best[lane] : empty);
             if (lane == 0) {
+                int be = e_best[w];
                 if (be < 0 || be >= E) be = p % E;
                 chosen_e[p] = be;
                 chosen_w[p] = sig_v[be];
@@ -2039,13 +2034,15 @@ extern "C" __global__ void __launch_bounds__(1024) nc_moe_group_relu2(
     }
 }
 
-// The softmax share of value ids[0] in one row of logits. Grid: (1, 1), Block: 1024.
+// Softmax share of each row's pick. Grid: (n, 1), Block: 1024.
 extern "C" __global__ void __launch_bounds__(1024) nc_pick_chance(
     const float* __restrict__ row, const unsigned int* __restrict__ ids, float* __restrict__ out, int vocab)
 {
     PDL_PRO();
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nw = blockDim.x >> 5;
-    const float best = row[ids[0]];
+    const int r = blockIdx.x;
+    row += (size_t)r * vocab;
+    const float best = row[ids[r]];
     float sum = 0.0f;
     for (int i = tid; i < vocab; i += blockDim.x) sum += expf(row[i] - best);
     sum = warp_sum(sum);
@@ -2054,7 +2051,7 @@ extern "C" __global__ void __launch_bounds__(1024) nc_pick_chance(
     __syncthreads();
     if (warp == 0) {
         const float all = warp_sum(lane < nw ? red[lane] : 0.0f);
-        if (lane == 0) out[0] = 1.0f / fmaxf(all, 1.0f);
+        if (lane == 0) out[r] = 1.0f / fmaxf(all, 1.0f);
     }
 }
 
