@@ -1219,6 +1219,36 @@ fails on ends with an error: the processor does not start such a conversation ag
 The first picture after a start waits another 40–50 s (measured on this stand), while the vision part is loaded; after that the first word
 of an answer about a 448×448 picture comes in 2.2 s on CUDA and 5.0 s on Vulkan.
 
+### Ling-3.3-flash on one 96 GB card, CUDA and Vulkan
+
+Ling-3.3-flash (`bailing_moe_v3_vl`: 560 B parameters, 25 B active, 72 layers) runs on the same stack as GLM-5.4: the same places for
+experts on the card, the same common passes for several conversations, the same settings (`CMF_GLM_*`). Its own parts:
+
+- 63 layers of delta attention. Their state is a matrix a head, some 283 MB a conversation, and does not grow with the text. A prompt
+  goes through them in runs of rows with a carry between the runs, so it is read in passes like any other.
+- 9 layers of latent attention with an index over blocks of four positions. Only these keep every position of the window.
+- 512 routed experts a layer, chosen by groups: the best four groups of eight, then the best eight experts in them.
+
+Ready files: [infosave/Ling-3.3-flash-cmf](https://huggingface.co/infosave/Ling-3.3-flash-cmf). The release is packed a layer at a time by the
+same commands; it has no draft layer, so the join takes `--no-mtp`:
+
+```bash
+# Ling-3.3-flash/: config.json, model.safetensors.index.json, the tokenizer, the chat template; shards/: the shards of layer 4
+cortiq glmloop-part --config Ling-3.3-flash --src shards --what 4 --kinds gu4 -o parts   # 0 ... 71, globals, vision
+cortiq glmloop-join --config Ling-3.3-flash --parts parts --kinds common,gu4 --quant q4tp --no-mtp --write -o ling-3.3-flash-q4tp.cmf
+```
+
+`ling-3.3-flash-q2tp.cmf` (all 512 experts a layer, 205 GB), RTX PRO 6000 Blackwell 96 GB, 176 GB RAM, 48 threads, window 32,768, the model's own
+sampling:
+
+| backend | new coding questions, tok/s | first word, s | prompts of 1,488 / 5,746 / 19,474 tokens, tok/s | 2 / 4 requests at once, tok/s together | experts on the card, of 34816 |
+|---|---:|---:|---:|---:|---:|
+| CUDA | 59.3 | 0.32 | 819 / 1,826 / 1,915 | 87.1 / 115.1 | 15515 |
+| Vulkan | 32.8 | 0.58 | 177 / 211 / 208 | 48.9 / 59.4 | 15318 |
+
+The first picture after a start takes 3.3 s on CUDA and 6.1 s on Vulkan, later ones 0.6 and 1.5 s. HumanEval, greedy and without reasoning: 158 of 164. A prompt
+of 20,000 tokens is read some nine times faster on CUDA; for agents take CUDA.
+
 ### GLM-5.4 over several cards, and a file larger than cards and memory
 
 With `CMF_CUDA_SPREAD=all` each card gets a run of the layers, cut so that the experts the profile calls the busiest find a
@@ -1316,8 +1346,8 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_GLM_MOVES=N` | GLM-5.4's experts on their way to the card at once: after a step those it missed take the places of colder ones. 12 by default on CUDA, 0 keeps the first placement |
 | `CMF_GLM_TALKS=N` | how many conversations GLM-5.4 answers at once (8 at most), each with its own caches on the card; the next token of every one of them comes out of one common pass. 1 by default, `cortiq serve` sets it to its slots |
 | `CMF_GLM_POOL=N` | positions of all those conversations together: one window by default, so a prompt that does not fit beside those being answered waits for them. On Vulkan the caches are one buffer of 4 GB, 16,640 positions with the draft layer, which is also the longest window there. A larger pool takes room from the experts |
-| `CMF_GLM_ROWS=N` | rows of a GLM-5.4 prompt that go through a layer at once: 8192 on CUDA (the most there), 256 on Vulkan (the most there). The experts without a place are brought in anew for every pass, so fewer rows read a prompt slower; 2048 give the experts some 100 places more |
-| `CMF_GLM_GUESTS=N` | CUDA: places for GLM-5.4's experts in passing, 64 by default. Of the experts without a place a pass asks for, some come over the bus into these and are computed on the card, the others are computed by the processor meanwhile; the split follows the measured pace of both |
+| `CMF_GLM_ROWS=N` | rows of a GLM-5.4 or Ling-3.3-flash prompt that go through a layer at once: on CUDA 16384 (the most there) where the card has 40 GB and more, else 8192; 256 on Vulkan (the most there). The experts without a place are brought in anew for every pass, so fewer rows read a prompt slower; 2048 give the experts some 100 places more |
+| `CMF_GLM_GUESTS=N` | CUDA: places for the experts of GLM-5.4 and Ling-3.3-flash in passing, 64 to 256 by the card's size. Of the experts without a place a pass asks for, some come over the bus into these and are computed on the card, the others are computed by the processor meanwhile; the split follows the measured pace of both |
 | `CMF_GLM_SHELF=0\|1` | CUDA, Linux: GLM-5.4's experts that are on no card lie on a shelf in memory and the others come from the disk (1: also when the memory could hold them all; 0: the page cache serves). By default when the memory cannot hold them. `CMF_NC_HOST_GB` sets its size, less when that would leave the machine under a seventh of its memory (26 GB at most), `CMF_SHELF_THREADS` (16) and `CMF_SHELF_BLOCK_KB` (1024) how the disk is read |
 | `CMF_GLM_KEEP=card\|fit\|N` | CUDA: GLM-5.4's routers choose only among as many experts as have a place on the cards (`card`), among those with a place on the cards or on the shelf (`fit`), or among the N most used ones (`N`). With `fit` hardly anything comes from the disk, with `card` the processor has little left to compute. The file stays as it is. One of the others is still asked for when a router wants it by `CMF_GLM_KEEP_COST` hundredths of a score more than the next (30 by default, 10 with `card`; less: closer to the whole model and slower; 100: never). Who stays is decided by `CMF_GLM_PROFILE`: make the profile from texts of the work the machine is for, other subjects lose more. `glm54-code-q2tp.cmf` on the 96 GB card above with `card`: 38 tok/s for 30 on new coding questions, 62 for 36 with four at once, 158 of 164 HumanEval tasks for 153; the perplexity is 0.5 % higher on code, 6 % on raw source files and 20–40 % on agent transcripts and chat, so it is for coding. By default all experts take part |
 | `CMF_GLM_SURE=N` | CUDA: while the processor computes a visit's experts, the bus brings those the next visit will most likely ask for: its router runs on this visit's rows, and a guess counts when such guesses were right in N percent of the cases, 60 by default, 70 when experts come from the disk, whose reads begin the same way. Above 100 nothing is brought ahead |

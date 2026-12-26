@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Ling-3.3-flash (`bailing_moe_v3_vl`, 560B, 25B active): 63 layers of delta attention, whose state does not grow with the text, 9 of
+  latent attention with an index over blocks of four positions, 512 experts a layer chosen by groups, pictures. On the processor, CUDA
+  and Vulkan, up to four conversations at a time, with its chat template, reasoning and tool calls in `cortiq serve`.
+- `cortiq glmloop-part` and `cortiq glmloop-join` pack Ling-3.3-flash too, a layer at a time; `--no-mtp`: a file without a draft layer.
+
+### Changed
+- CUDA, GLM-5.4 and Ling-3.3-flash: an expert without a place on the card is computed from the bytes of the file as they come over the
+  bus, in a prompt as well as in a step, and is no longer laid out anew first; the router and the look ahead at the next one share a
+  launch. Ling-3.3-flash's 2-bit file on a 96 GB card: a step 22 -> 16.5 ms.
+- CUDA, the same models: a prompt goes 16,384 rows at a time on cards of 40 GB and more (`CMF_GLM_ROWS`, 8,192 before), with up to 256
+  places for experts in passing (`CMF_GLM_GUESTS`, 64 before). Ling-3.3-flash reads 19,474 tokens at 1,924 tok/s for 1,458.
+
 ## [0.9.70] — 2026-12-25
 
 ### Added
