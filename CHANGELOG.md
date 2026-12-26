@@ -18,7 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bus, in a prompt as well as in a step, and is no longer laid out anew first; the router and the look ahead at the next one share a
   launch. Ling-3.3-flash's 2-bit file on a 96 GB card: a step 22 -> 16.5 ms.
 - CUDA, the same models: a prompt goes 16,384 rows at a time on cards of 40 GB and more (`CMF_GLM_ROWS`, 8,192 before), with up to 256
-  places for experts in passing (`CMF_GLM_GUESTS`, 64 before). Ling-3.3-flash reads 19,474 tokens at 1,924 tok/s for 1,458.
+  places for experts in passing (`CMF_GLM_GUESTS`, 64 before). Ling-3.3-flash reads 19,474 tokens at 1,924 tok/s for 1,458,
+  GLM-5.4's coding file 17,923 at 649 for 577.
+- CUDA: from how many rows of a prompt an expert goes to cuBLAS (`CMF_GLM_MANY`) follows the size of its matrices: 8 for GLM-5.4, 64
+  for Ling-3.3-flash.
 
 ## [0.9.70] — 2026-12-25
 

@@ -1212,8 +1212,8 @@ fails on ends with an error: the processor does not start such a conversation ag
 
 | backend | new coding questions, tok/s | first word, s | prompts of 1,324 / 5,177 / 17,926 tokens, tok/s | 2 / 4 requests at once, tok/s together | experts on the card, of 14592 |
 |---|---:|---:|---:|---:|---:|
-| CUDA | 29.7 | 0.52 | 403 / 772 / 566 | 33.5 / 36.3 | 6524 |
-| CUDA, `CMF_GLM_KEEP=card` | 38.2 | 0.37 | 468 / 789 / 575 | 52.3 / 62.0 | 6524 |
+| CUDA | 28.8 | 0.50 | 432 / 846 / 636 | 33.0 / 36.5 | 6485 |
+| CUDA, `CMF_GLM_KEEP=card` | 41.5 | 0.35 | 485 / 875 / 642 | 52.8 / 61.0 | 6485 |
 | Vulkan | 17.6 | 0.84 | 55 / 56 / — | 21.4 / 24.5 | 6302 |
 
 The first picture after a start waits another 40–50 s (measured on this stand), while the vision part is loaded; after that the first word
