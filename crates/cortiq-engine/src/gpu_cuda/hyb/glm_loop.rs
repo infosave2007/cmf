@@ -1478,6 +1478,11 @@ fn on_shelf(model: &Arc<CmfModel>, devs: &mut [Dev], budget: u64, need: u64) -> 
         kept.shelf.places(),
         kept.shelf.bytes() as f64 / 1e9
     );
+    if Keep::asked()?.is_none() {
+        tracing::info!(
+            "glm_loop on CUDA: new subjects wait for the disk; with CMF_GLM_KEEP=fit the routers choose among the experts on the cards and in memory"
+        );
+    }
     Ok(())
 }
 

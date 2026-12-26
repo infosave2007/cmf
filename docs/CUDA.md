@@ -1251,8 +1251,22 @@ sampling:
 The first picture after a start takes 3.3 s on CUDA and 6.1 s on Vulkan, later ones 0.6 and 1.5 s. HumanEval, greedy and without reasoning: 158 of 164. A prompt
 of 20,000 tokens is read some nine times faster on CUDA; for agents take CUDA.
 
-Leave `CMF_GLM_KEEP` alone with this model. Cut to the 10,569 most used of its 34,816 experts (61 % of the profile's picks), the same file got 6
-of 13 simple questions wrong; with all of them it gets none wrong.
+`ling-3.3-flash-q4tp.cmf` (296 GB) is larger than the card and this memory together: 22 % of its experts would stay on the disk, and every new subject would
+wait for them (1.3 tok/s on a network disk of 0.3 GB/s). With less than about 256 GB of RAM beside the card, start it with `CMF_GLM_KEEP=fit`: the routers choose
+among the experts that are on the card and in memory, here 26,504 of them with 94 % of the profile's picks, and ask the disk only for one they want much more.
+
+| `q4tp`, CUDA, `CMF_GLM_KEEP=fit`, the same machine | |
+|---|---:|
+| new coding questions / other subjects, tok/s | 46.2 / 34.9 |
+| first word, s | 0.49 / 0.67 |
+| prompts of 1,488 / 5,746 / 19,474 tokens, tok/s, their experts in memory | 718 / 1,902 / 1,949 |
+| the same, read for the first time | 307 / 881 / 1,235 |
+| 2 / 4 requests at once, tok/s together | 66.0 / 83.4 |
+
+HumanEval so: 157 of 164. The memory is full some 13 minutes after the start on that disk.
+
+Do not use `CMF_GLM_KEEP=card` with this model. Cut to the 10,569 most used experts (61 % of the profile's picks), `q2tp` got 6 and `q4tp` 7 of 13
+simple questions wrong; `q4tp` with `fit` and `q2tp` with all of them got none wrong.
 
 ### GLM-5.4 over several cards, and a file larger than cards and memory
 

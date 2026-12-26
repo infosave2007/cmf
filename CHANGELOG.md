@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CUDA, the same models: a prompt of up to 512 tokens no longer waits for the end of a long one's pass, it is read between two of its
   layers. The first word of a short question asked while 12,000 to 17,000 tokens are being read: up to 12.6 s -> about 0.5 s
   (GLM-5.4's coding file).
+- CUDA, the same models: when a file's experts fit neither the cards nor the memory, the log names `CMF_GLM_KEEP=fit`. Ling-3.3-flash's
+  4-bit file (296 GB) on a 96 GB card and 176 GB of memory: 1.3 tok/s with all its experts, 46 with `fit` on new coding questions.
 
 ## [0.9.70] — 2026-12-25
 
