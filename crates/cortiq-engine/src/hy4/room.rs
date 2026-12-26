@@ -21,6 +21,8 @@ struct Seat {
     id: u64,
     /// Bytes its caches come to between calls.
     base: usize,
+    /// What `base` goes back to when it goes on after its answer.
+    need: usize,
     /// Rows of its calls while its prompt is read, 0 after that.
     rows: usize,
     /// Since when its answer has been over, and the tokens its next turn would have to read again (0: it cannot go on).
@@ -123,10 +125,11 @@ impl Room {
         // (a statement of its own: the list is free again before the card is asked, which may be in a long call)
         let ended = std::mem::take(&mut *self.ended());
         for (id, since, tokens) in ended {
+            let need = seats.iter().find(|s| s.id == id).map_or(0, |s| s.need);
             seats.retain(|s| s.id != id);
             let base = card.held(id);
             if base > 0 {
-                seats.push(Seat { id, base, rows: 0, over: Some((since, tokens)) });
+                seats.push(Seat { id, base, need: need.max(base), rows: 0, over: Some((since, tokens)) });
             }
         }
     }
@@ -144,9 +147,9 @@ impl Room {
         let mut seats = self.seats();
         self.ended().retain(|e| e.0 != id);
         if !seats.iter().any(|s| s.id == id) {
-            seats.push(Seat { id, base, rows: 0, over: None });
+            seats.push(Seat { id, base, need: base, rows: 0, over: None });
         }
-        let me = |rows: usize| Seat { id, base, rows, over: None };
+        let me = |rows: usize| Seat { id, base, need: base, rows, over: None };
         loop {
             self.settle(&mut seats, card);
             let others = seats.iter().any(|s| s.id != id && s.rows > SMALL);
@@ -212,12 +215,13 @@ impl Room {
         self.changed.notify_all();
     }
 
-    /// `id` goes on: from here on nobody takes its caches.
+    /// `id` goes on: from here on nobody takes its caches, and they count with the room to grow again (a turn of one row
+    /// does not come to `rows`).
     pub fn back(&self, id: u64) {
         let mut seats = self.seats();
         self.ended().retain(|e| e.0 != id);
         if let Some(s) = seats.iter_mut().find(|s| s.id == id) {
-            s.over = None;
+            (s.base, s.over) = (s.need, None);
         }
     }
 
@@ -238,7 +242,7 @@ mod tests {
     const TALK: usize = 2_666_000_000;
 
     fn seat(id: u64, rows: usize) -> Seat {
-        Seat { id, base: TALK, rows, over: None }
+        Seat { id, base: TALK, need: TALK, rows, over: None }
     }
 
     #[test]
@@ -264,6 +268,8 @@ mod tests {
     struct Fake<'a> {
         total: usize,
         empty: Vec<u64>,
+        /// Bytes the caches are short of `TALK`.
+        short: usize,
         gone: Mutex<Vec<u64>>,
         shrunk: std::sync::atomic::AtomicUsize,
         stop: bool,
@@ -291,7 +297,7 @@ mod tests {
         fn held(&self, id: u64) -> usize {
             // whoever ends an answer meanwhile does not wait for the card
             assert!(self.room.is_none_or(|r| r.ended.try_lock().is_ok()));
-            if self.empty.contains(&id) { 0 } else { TALK }
+            if self.empty.contains(&id) { 0 } else { TALK - self.short }
         }
         fn free(&self, id: u64) {
             self.gone.lock().unwrap().push(id);
@@ -396,5 +402,22 @@ mod tests {
         room.over(6, 0);
         assert!(room.clear(&card) && room.seats().is_empty());
         assert_eq!(card.gone(), vec![1, 2, 6]);
+    }
+
+    /// While it is over a conversation counts with what it holds, and with what it may grow to as soon as it goes on, though a
+    /// turn of one row asks for no room.
+    #[test]
+    fn one_that_goes_on_counts_in_full() {
+        let (room, card) = (Room::new(), Fake { short: 600_000_000, ..Fake::of(11_490_000_000) });
+        let base = |id: u64| room.seats().iter().find(|s| s.id == id).map(|s| s.base);
+        card.ask(&room, 1, true);
+        room.read(1);
+        for _ in 0..2 {
+            room.over(1, 9000);
+            card.ask(&room, 2, true);
+            assert!(card.gone().is_empty() && base(1) == Some(TALK - 600_000_000));
+            room.back(1);
+            assert_eq!(base(1), Some(TALK));
+        }
     }
 }
