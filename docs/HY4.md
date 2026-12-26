@@ -126,7 +126,7 @@ Vulkan:
 
 The same prompt and answer length, greedy, no drafts. The memory column is the whole card's use.
 
-On 96 GB through CUDA one, two, three and four conversations get 114, 140, 161, 159 tok/s together with `q4tp` and 133, 151, 170, 166 with `q2tp`, sampled at 0.9. On Vulkan `q2tp` gives 45, 46, 45, 43. A long prompt goes on in shorter pieces while another conversation waits for room on the card.
+On 96 GB through CUDA one, two, three and four conversations get 114, 140, 161, 159 tok/s together with `q4tp` and 133, 151, 170, 166 with `q2tp`, sampled at 0.9. On Vulkan `q2tp` gives 45, 46, 45, 43. A long prompt goes on in shorter pieces while another conversation waits for room on the card. A finished conversation keeps its caches there for its next turn until a long prompt has more use for the room; then its next turn is read from the start.
 
 | | the original weights | `q4tp` | `q2tp` |
 |---|---:|---:|---:|

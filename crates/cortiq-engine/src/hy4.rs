@@ -2290,10 +2290,61 @@ fn cuda_chunk(g: &Globals, cfg: &Cfg, state: &State, most: usize, left: usize) -
     // (an answer behind it, what one of 4,096 tokens needs)
     let to = state.pos + left;
     let base = caches.cuda((to + 4096).min(crate::gpu::context_cap(&g.model)).max(to)) as usize;
-    let total = || crate::gpu_cuda::talks_room(id).unwrap_or(usize::MAX);
-    let shrink = || crate::gpu_cuda::kv_trim(id, cfg.candidate);
-    let work = |bytes: usize| crate::gpu_cuda::work_room(id, bytes);
-    room::ROOM.rows(id, base, new, most.min(left.max(room::SMALL)), 2 * caches.sliding, total, shrink, work, crate::glm_loop_talks::stopped)
+    let card = Talk { id, dense: cfg.candidate };
+    room::ROOM.rows(id, base, new, most.min(left.max(room::SMALL)), left, 2 * caches.sliding, &card)
+}
+
+/// The card of conversation `id`, whose sparse layers read K/V rows below position `dense`.
+#[cfg(feature = "cuda")]
+struct Talk {
+    id: u64,
+    dense: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl room::Card for Talk {
+    fn total(&self) -> usize {
+        crate::gpu_cuda::talks_room(self.id).unwrap_or(usize::MAX)
+    }
+    fn held(&self, id: u64) -> usize {
+        crate::gpu_cuda::kv_held(id)
+    }
+    fn free(&self, id: u64) {
+        tracing::debug!("{ARCH_NAME}: the caches of conversation {id}, which is over, go: a prompt has more use for their {} MB", self.held(id) >> 20);
+        crate::gpu::graph_kv_reset(id);
+    }
+    fn shrink(&self) {
+        crate::gpu_cuda::kv_trim(self.id, self.dense);
+    }
+    fn work(&self, bytes: usize) {
+        crate::gpu_cuda::work_room(self.id, bytes);
+    }
+    fn stopped(&self) -> bool {
+        crate::glm_loop_talks::stopped()
+    }
+}
+
+/// The answer is over, however it has ended: what the conversation holds of a CUDA card waits for its next turn, or for a prompt
+/// with more use for the room (`room::given`). Without `kept` nothing can go on from here.
+pub fn over(state: &State, kept: bool) {
+    #[cfg(feature = "cuda")]
+    if crate::gpu::cuda_active() {
+        room::ROOM.over(state.kv_id(), if kept { state.pos } else { 0 });
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = (state, kept);
+}
+
+/// A request goes on with the conversation. False: the card has given its caches away meanwhile, and it is read anew.
+pub fn goes_on(state: &State) -> bool {
+    #[cfg(feature = "cuda")]
+    if state.graph == Some(true) && crate::gpu::cuda_active() {
+        room::ROOM.back(state.kv_id());
+        return crate::gpu_cuda::kv_held(state.kv_id()) > 0;
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = state;
+    true
 }
 
 /// While it lives a prompt is being read (`room::Room`).
@@ -2726,8 +2777,17 @@ fn prompt_rows(
             BatchGraphOutcome::Declined => {
                 // nothing has run yet: a card that had less room than the others said goes on in shorter calls
                 #[cfg(feature = "cuda")]
-                if cuda && k > room::SMALL && (state.graph == Some(true) || SERVED.load(std::sync::atomic::Ordering::Relaxed)) {
+                if cuda && (state.graph == Some(true) || SERVED.load(std::sync::atomic::Ordering::Relaxed)) {
                     let id = state.kv_id();
+                    if k <= room::SMALL {
+                        // no shorter ones: whoever is over makes room, and then the request ends
+                        state.no_caches();
+                        if room::ROOM.clear(&Talk { id, dense: cfg.candidate }) {
+                            continue;
+                        }
+                        turned_down(state, layers.len());
+                        return done;
+                    }
                     tracing::info!("{ARCH_NAME}: no room for a call of {k} rows at {}, on in shorter ones: {}", start + done, crate::gpu_cuda::room_told(id));
                     state.no_caches();
                     crate::gpu_cuda::work_room(id, 0);

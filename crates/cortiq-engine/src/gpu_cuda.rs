@@ -4948,6 +4948,16 @@ pub(crate) fn talks_room(kv_id: u64) -> Option<usize> {
     }))
 }
 
+/// The bytes the caches of a sequence hold.
+pub(crate) fn kv_held(kv_id: u64) -> usize {
+    let held = |c: &Ctx| {
+        let st = c.st.lock().unwrap();
+        let rows: usize = st.kv.iter().filter(|(k, _)| k.0 == kv_id).map(|(_, m)| m.cap * m.row * 8).sum();
+        rows + hyb::index_bytes(&st).iter().filter(|(id, _)| *id == kv_id).map(|i| i.1).sum::<usize>()
+    };
+    cards_of(kv_id).iter().map(|c| held(c)).sum()
+}
+
 /// Where the card's bytes are, for the log of a call it had no room for.
 pub(crate) fn room_told(kv_id: u64) -> String {
     let mb = |b: usize| b >> 20;

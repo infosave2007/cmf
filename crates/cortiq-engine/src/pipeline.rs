@@ -7327,6 +7327,23 @@ impl Pipeline {
         prompt_rows: Option<&[f32]>,
         max_tokens: usize,
         task_mask: Option<&TaskMask>,
+        on_token: Option<TokenCallback>,
+    ) -> Result<GenerateResult, String> {
+        let out = self.generate_rows(input_ids, prompt_rows, max_tokens, task_mask, on_token);
+        if let Some(b) = &self.hy4 {
+            // (a turn goes on from the ids recorded, unless reuse is off or it was one look at the logits)
+            let kept = !self.kv_history.is_empty() && !self.want_first_logits && std::env::var("CMF_KV_REUSE").as_deref() != Ok("0");
+            crate::hy4::over(&b.3, kept);
+        }
+        out
+    }
+
+    fn generate_rows(
+        &mut self,
+        input_ids: &[u32],
+        prompt_rows: Option<&[f32]>,
+        max_tokens: usize,
+        task_mask: Option<&TaskMask>,
         mut on_token: Option<TokenCallback>,
     ) -> Result<GenerateResult, String> {
         #[cfg(target_os = "macos")]
@@ -7425,7 +7442,10 @@ impl Pipeline {
             {
                 marks = true;
                 self.return_to_mark(input_ids);
-                self.cached_prefix_len(input_ids)
+                match self.cached_prefix_len(input_ids) {
+                    n if n > 0 && self.hy4.as_ref().is_some_and(|b| !crate::hy4::goes_on(&b.3)) => 0,
+                    n => n,
+                }
             } else {
                 0
             }
