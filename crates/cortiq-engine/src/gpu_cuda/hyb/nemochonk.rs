@@ -6183,7 +6183,7 @@ fn update_cache_decode(
     let tick = cache.tick;
     cache.fade(1.0);
     if let Some(t) = &d.topics {
-        t.step(li, picks, n);
+        t.collect(li, picks);
         let cache = &mut *cache;
         t.tell(li, &mut cache.told, &mut cache.ahead);
     }
@@ -6457,6 +6457,8 @@ fn update_cache_prefill(
     }
     if let Some(t) = &d.topics {
         t.prompt(li, freq.iter().map(|&(e, n)| (e, n as u32)), tokens);
+        let cache = &mut *cache;
+        t.tell(li, &mut cache.told, &mut cache.ahead);
     }
     freq.sort_unstable_by(|a, b| b.1.cmp(&a.1));
     if let Some(promoter) = &d.promoter {
@@ -8686,22 +8688,30 @@ unsafe fn run_step(
     if let Some(e) = d.keeper.as_ref().and_then(|k| k.failed.lock().unwrap().take()) {
         return Err(e);
     }
-    let _kept = KeeperIdle(d.keeper.as_ref());
     let n = rows_of(segs);
-    let is_big = d.big.is_some() && n > NMAX;
-    let mut tp = std::time::Instant::now();
-    if let Some(cut) = lanes::cut(d, segs).filter(|_| grid.is_none() && want_logits && all_logits) {
-        return unsafe { lanes::take_turns(c, d, layers_cpu, cfg, segs, cut, record_tape) };
+    let result = (|| {
+        let _kept = KeeperIdle(d.keeper.as_ref());
+        let is_big = d.big.is_some() && n > NMAX;
+        let mut tp = std::time::Instant::now();
+        if let Some(cut) = lanes::cut(d, segs).filter(|_| grid.is_none() && want_logits && all_logits) {
+            return unsafe { lanes::take_turns(c, d, layers_cpu, cfg, segs, cut, record_tape) };
+        }
+        let ln = &if n <= NMAX { d.check_lane(cfg) } else { d.lane() };
+        let _idle = d.host.as_ref().map(lanes::Idle);
+        unsafe { go(c, d, ln, layers_cpu, cfg, segs, grid, record_tape, 0, &mut tp)? };
+        if want_logits {
+            let (out_n, row0) = if all_logits { (n, 0) } else { (1, n - 1) };
+            unsafe { read_out(c, d, cfg, d.streams.ptr, row0, out_n)? };
+            st(c, 9, is_big, &mut tp)?;
+        }
+        Ok(())
+    })();
+    // KeeperIdle has drained both lanes, including out-of-order updates.
+    // Big prompt blocks report their own frequencies and collect no picks.
+    if let Some(t) = &d.topics {
+        t.finish(n, !want_logits, result.is_ok());
     }
-    let ln = &if n <= NMAX { d.check_lane(cfg) } else { d.lane() };
-    let _idle = d.host.as_ref().map(lanes::Idle);
-    unsafe { go(c, d, ln, layers_cpu, cfg, segs, grid, record_tape, 0, &mut tp)? };
-    if want_logits {
-        let (out_n, row0) = if all_logits { (n, 0) } else { (1, n - 1) };
-        unsafe { read_out(c, d, cfg, d.streams.ptr, row0, out_n)? };
-        st(c, 9, is_big, &mut tp)?;
-    }
-    Ok(())
+    result
 }
 
 /// Rows `row0..row0 + out_n` of `streams` through the final norm, into the rows of `d.fin` from `to` on.
@@ -9949,6 +9959,21 @@ impl Stack for Dev {
     fn read(&mut self, m: &Model<'_>, parts: &[(usize, usize, &Part)], between: &mut dyn FnMut(&mut Self) -> Res<()>) -> Res<Vec<Vec<f32>>> {
         let c = card()?;
         self.aside(c)?;
+        if let Some(t) = &mut self.topics {
+            t.begin_prompt();
+            self.places.lock().unwrap().forget_predictions();
+            // Growing a prompt can evict experts before the first layer
+            // reports its new picks. Keep heat and residency, not forecasts.
+            for layer in &self.layers {
+                if let FfnD::Moe(m) = &layer.ffn
+                    && let Some(cache) = &m.cache
+                {
+                    let mut cache = cache.lock().unwrap();
+                    cache.ahead.clear();
+                    cache.told = 0;
+                }
+            }
+        }
         let said = self.read_parts(c, m, parts, between)?;
         for (seat, _, p) in parts {
             self.stood[*seat] = p.pos + p.ids.len();
