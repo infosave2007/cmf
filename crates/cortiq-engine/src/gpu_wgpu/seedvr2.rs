@@ -120,7 +120,7 @@ fn mat_buf(c: &Ctx, model: usize, m: &SvMat<'_>) -> Res<Arc<wgpu::Buffer>> {
     let rows_p = m.rows.next_multiple_of(128);
     let cols_p = m.cols.next_multiple_of(32);
     let bytes_p = rows_p * cols_p * 2;
-    let key = (m.key, n.min(usize::MAX));
+    let key = (m.key, n);
     {
         let mut g = SV.lock().map_err(|_| "the weight cache lock")?;
         if let Some(st) = g.as_mut() {
@@ -562,6 +562,7 @@ impl Rec<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gemm(&mut self, m: usize, n: usize, k: usize, ldo: usize, epi: Epi, plane: &wgpu::Buffer, act: &wgpu::Buffer, out: &wgpu::Buffer) -> Res<()> {
         let g = zi::default_cfg(epi);
         let a = MmArgs { m: m as u32, n: n as u32, k: k as u32, ldo: ldo as u32, ocol: 0, arow: 0, oscale: 1.0, conv: [0; 3] };
@@ -570,10 +571,11 @@ impl Rec<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn conv(&mut self, mode: u32, m: usize, n: usize, k: usize, ldo: usize, conv: [u32; 3], plane: &wgpu::Buffer, act: &wgpu::Buffer, out: &wgpu::Buffer) -> Res<()> {
         let g = MmCfg { conv: mode, ..zi::default_cfg(Epi::F32) };
         let a = MmArgs { m: m as u32, n: n as u32, k: k as u32, ldo: ldo as u32, ocol: 0, arow: 0, oscale: 1.0, conv };
-        if a.n % g.bn != 0 || a.k % g.bk != 0 {
+        if !a.n.is_multiple_of(g.bn) || !a.k.is_multiple_of(g.bk) {
             return err("a convolution of this shape");
         }
         let mc = zi::mm_call(self.c, g, &a, plane, act, out).ok_or("a convolution of this shape")?;
@@ -861,7 +863,7 @@ fn run_dit(c: &Ctx, job: &mut SvDitJob<'_>) -> Res<()> {
         ));
     }
     let lim = c.device.limits();
-    let maxb = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size) as u64;
+    let maxb = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size);
     if cat_max as u64 * 3 * w2 > maxb || nv_p as u64 * dim as u64 * 4 > maxb {
         return err("an activation over the binding limit");
     }
@@ -1098,10 +1100,10 @@ fn vconv_buf(c: &Ctx, model: usize, w: &[f32], b: &[f32], ic: usize, oc: usize, 
         if let Some(st) = g.as_mut() {
             if st.model != model {
                 *g = None;
-            } else if let Some(e) = st.convs.get(&key) {
-                if e.ic == ic && e.oc == oc && e.k == k && e.cin_p == cin_p && e.cout_p == cout_p {
-                    return Ok(e.clone());
-                }
+            } else if let Some(e) = st.convs.get(&key).filter(|e| {
+                e.ic == ic && e.oc == oc && e.k == k && e.cin_p == cin_p && e.cout_p == cout_p
+            }) {
+                return Ok(e.clone());
             }
         }
     }
@@ -1253,7 +1255,7 @@ fn gn_k(
     out: &wgpu::Buffer,
 ) -> Res<()> {
     let g = GROUPS;
-    if ch % g != 0 || ch % 4 != 0 || ch > 512 || g > 256 {
+    if !ch.is_multiple_of(g) || !ch.is_multiple_of(4) || ch > 512 || g > 256 {
         return err("a norm width the kernel cannot take");
     }
     let cpg = ch / g;
@@ -1274,12 +1276,14 @@ fn gn_k(
 
 /// One element-wise combine (the Z-Image decoder's kernel): mode 0
 /// x += h + hb, mode 2 x = h + hb.
+#[allow(clippy::too_many_arguments)]
 fn comb_k(rec: &mut Rec, x: &wgpu::Buffer, h: &wgpu::Buffer, hb: &wgpu::Buffer, dummy: &wgpu::Buffer, mode: u32, n: usize, ch: usize) -> Res<()> {
     let u = zi::ubuf(rec.c, &[n as u32, ch as u32, mode, 0]);
     rec.k("zv_combine", zi::VAE_COMBINE_SRC, "vae_combine", &[x, h, hb, dummy, dummy, &u], grid1(n))
 }
 
 /// The f16 panel of x [mp][ch] f32 (hasb adds the bias on the way).
+#[allow(clippy::too_many_arguments)]
 fn cast_k(rec: &mut Rec, x: &wgpu::Buffer, b: Option<&wgpu::Buffer>, dummy: &wgpu::Buffer, m: usize, mp: usize, ch: usize, out: &wgpu::Buffer) -> Res<()> {
     let (bb, hasb) = match b {
         Some(b) => (b, 1u32),
@@ -1358,7 +1362,7 @@ fn vae_dims(ops: &[SvVaeOp<'_>], c0: usize, h0: usize, w0: usize) -> Res<VaeDims
                 if i == 0 || *cc != ch || w.len() != ch || b.len() != ch {
                     return err("a norm of the wrong shape");
                 }
-                if ch % GROUPS != 0 || ch % 4 != 0 || ch > 512 {
+                if !ch.is_multiple_of(GROUPS) || !ch.is_multiple_of(4) || ch > 512 {
                     return err("a norm width the kernel cannot take");
                 }
                 xn = xn.max(mp * ch);
@@ -1421,6 +1425,7 @@ fn vae_dims(ops: &[SvVaeOp<'_>], c0: usize, h0: usize, w0: usize) -> Res<VaeDims
 
 /// One VAE half on the card: the result [c][h][w] planar f32 and its
 /// (c, h, w). Nothing is kept between calls but the weight planes.
+#[allow(clippy::too_many_arguments)]
 fn run_vae(
     c: &Ctx,
     ops: &[SvVaeOp<'_>],
@@ -1442,7 +1447,7 @@ fn run_vae(
     }
     let d = vae_dims(ops, c0, h0, w0)?;
     let lim = c.device.limits();
-    let maxb = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size) as u64;
+    let maxb = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size);
     let mut act_bytes: u64 = 0;
     for b in [d.elems as u64 * 4 * 3, d.xn as u64 * 2, d.up as u64 * 2] {
         if b > maxb {
@@ -1639,7 +1644,7 @@ fn run_vae(
                     let u = zi::ubuf(c, &[mp as u32, m as u32, 0, 0]);
                     rec.k("zv_softmax", zi::VAE_SOFTMAX_SRC, "vae_softmax", &[&sc, &pr, &u], ((rq as u32).min(65535), (rq as u32).div_ceil(65535), 1))?;
                     let a = MmArgs { m: rq as u32, n: cc as u32, k: mp as u32, ldo: cc as u32, ocol: 0, arow: 0, oscale: 1.0, conv: [0; 3] };
-                    if a.n % gk.bn != 0 || a.k % gk.bk != 0 {
+                    if !a.n.is_multiple_of(gk.bn) || !a.k.is_multiple_of(gk.bk) {
                         return err("an attention output of this shape");
                     }
                     let pipe = zi::mm_pipe(c, gk).ok_or("an attention output pipeline")?;
