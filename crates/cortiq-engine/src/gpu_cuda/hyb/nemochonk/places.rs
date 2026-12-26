@@ -148,7 +148,8 @@ pub(super) fn turn(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, li: usize, mis
             .take(CHOICE)
             .min_by(|a, b| {
                 let then = |card: usize| p.load[w.li][card] + w.score * weight(card);
-                then(a.1.2).total_cmp(&then(b.1.2))
+                // Given equal load, keep a larger slot for a wider expert.
+                then(a.1.2).total_cmp(&then(b.1.2)).then(a.1.3.cmp(&b.1.3))
             })
             .map(|(k, _)| k);
         let Some(k) = place else {

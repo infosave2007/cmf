@@ -8568,6 +8568,32 @@ fn q4tp_host_level(cols: usize) -> u8 {
     }))
 }
 
+/// Add the eight groups of four independent cells in their original order.
+/// In each register the even groups are in the low half and the odd ones
+/// in the high half. Transpose the cells, not the order of accumulation.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn q4tp_add_groups4(
+    mut acc: core::arch::x86_64::__m128,
+    scaled: &[core::arch::x86_64::__m256],
+) -> core::arch::x86_64::__m128 {
+    use core::arch::x86_64::*;
+    let (ab0, ab1) = (_mm256_unpacklo_ps(scaled[0], scaled[1]), _mm256_unpackhi_ps(scaled[0], scaled[1]));
+    let (cd0, cd1) = (_mm256_unpacklo_ps(scaled[2], scaled[3]), _mm256_unpackhi_ps(scaled[2], scaled[3]));
+    let two = [
+        _mm256_shuffle_ps::<0x44>(ab0, cd0),
+        _mm256_shuffle_ps::<0xEE>(ab0, cd0),
+        _mm256_shuffle_ps::<0x44>(ab1, cd1),
+        _mm256_shuffle_ps::<0xEE>(ab1, cd1),
+    ];
+    for t in two {
+        acc = _mm_add_ps(acc, _mm256_castps256_ps128(t));
+        acc = _mm_add_ps(acc, _mm256_extractf128_ps::<1>(t));
+    }
+    acc
+}
+
 /// `q4tp_rows_float_multi_avx2::<R, B, true>` on 512-bit registers, to the bit: a register holds a group's two sums,
 /// of its even and of its odd weights, for eight groups. A nibble becomes its weight by one look-up in a table of
 /// sixteen, so the inputs are packed plain, and eight groups' scales come out of a row's ladder by another.
@@ -8651,19 +8677,7 @@ unsafe fn q4tp_rows_float_multi_avx512<const R: usize, const B: usize>(
                     scaled[q] = _mm256_mul_ps(_mm256_add_ps(_mm512_castps512_ps256(sum[q][b]), odd), scales[q]);
                 }
                 if R == 4 {
-                    // the groups' sums one by one, in their order, for four rows at once
-                    let (ab0, ab1) = (_mm256_unpacklo_ps(scaled[0], scaled[1]), _mm256_unpackhi_ps(scaled[0], scaled[1]));
-                    let (cd0, cd1) = (_mm256_unpacklo_ps(scaled[2], scaled[3]), _mm256_unpackhi_ps(scaled[2], scaled[3]));
-                    let two = [
-                        _mm256_shuffle_ps::<0x44>(ab0, cd0),
-                        _mm256_shuffle_ps::<0xEE>(ab0, cd0),
-                        _mm256_shuffle_ps::<0x44>(ab1, cd1),
-                        _mm256_shuffle_ps::<0xEE>(ab1, cd1),
-                    ];
-                    for t in two {
-                        acc4[b] = _mm_add_ps(acc4[b], _mm256_castps256_ps128(t));
-                        acc4[b] = _mm_add_ps(acc4[b], _mm256_extractf128_ps::<1>(t));
-                    }
+                    acc4[b] = q4tp_add_groups4(acc4[b], &scaled);
                 } else {
                     for q in 0..R {
                         let mut terms = [0.0f32; 8];
@@ -8785,6 +8799,7 @@ unsafe fn q4tp_rows_float_multi_avx2<const R: usize, const B: usize, const FMA: 
     debug_assert!(nib.len() >= (r + R) * gpr * Q4TP_NIB);
     debug_assert!(scales.len() >= R * gpr);
     let mut acc = [[0.0f32; B]; R];
+    let mut acc4 = _mm_setzero_ps();
     unsafe {
         let base_w = nib.as_ptr().add(r * gpr * Q4TP_NIB);
         for gi in (0..gpr).step_by(8) {
@@ -8860,6 +8875,21 @@ unsafe fn q4tp_rows_float_multi_avx2<const R: usize, const B: usize, const FMA: 
                 pair_b!(2);
                 pair_b!(3);
             }
+            if FMA && R * B == 4 {
+                // Four rows of one input, two of two, or one of four.
+                let mut scaled = [_mm256_setzero_ps(); 4];
+                let perm = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+                for q in 0..R {
+                    let scv = _mm256_permutevar8x32_ps(_mm256_loadu_ps(scales.as_ptr().add(q * gpr + gi)), perm);
+                    for bi in 0..B {
+                        let sum = _mm256_add_ps(ga[q][bi], gb[q][bi]);
+                        let plain = _mm256_mul_ps(sum, _mm256_set1_ps(1.0 / (1u32 << 28) as f32));
+                        scaled[q * B + bi] = _mm256_mul_ps(plain, scv);
+                    }
+                }
+                acc4 = q4tp_add_groups4(acc4, &scaled);
+                continue;
+            }
             let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
             for q in 0..R {
                 let scv = _mm256_loadu_ps(scales.as_ptr().add(q * gpr + gi));
@@ -8878,6 +8908,10 @@ unsafe fn q4tp_rows_float_multi_avx2<const R: usize, const B: usize, const FMA: 
                     }
                 }
             }
+        }
+        if FMA && R * B == 4 {
+            // Four contiguous f32 cells, in row-major order.
+            _mm_storeu_ps(acc.as_flattened_mut().as_mut_ptr(), acc4);
         }
     }
     *out = acc;
