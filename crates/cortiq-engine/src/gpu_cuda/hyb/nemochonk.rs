@@ -6603,15 +6603,16 @@ unsafe fn launch_moe_route_decode(
             kargs!(m.gate.ptr, e_i, dim_i, d.sc_x.ptr, d.lg.ptr, one_f, n_i),
         )?;
         run_mmaset_nc(c, hfx, f, ln.down(li, m), sc_planes, dim, n)?;
-        let tot = (n * lat_dim) as u64;
-        c.launch(
-            f.to_planes,
-            (tot.div_ceil(256) as u32, 1),
-            256,
-            0,
-            kargs!(ln.lat_f, ln.lat_p[0], ln.lat_p[1], nul, tot),
-        )?;
+        // Grouped experts on every card consume lat_f directly.
         let (w1_act_ptr, w2_act_ptr, qp0_ptr, qp1_ptr, y2_ptr) = if n == 1 {
+            let tot = (n * lat_dim) as u64;
+            c.launch(
+                f.to_planes,
+                (tot.div_ceil(256) as u32, 1),
+                256,
+                0,
+                kargs!(ln.lat_f, ln.lat_p[0], ln.lat_p[1], nul, tot),
+            )?;
             (d.w1_act.ptr, d.w2_act.ptr, d.qp[0].ptr, d.qp[1].ptr, ln.y2.ptr)
         } else {
             (nul, nul, nul, nul, nul)
@@ -6915,6 +6916,7 @@ unsafe fn launch_grouped_experts(
     };
     let volta = wmma_on() && c.is_volta() && kd == (Some(0), Some(0));
     if volta && exp_dim % 32 == 0 {
+        debug_assert!(n <= 16); // four source token ids packed in each W1 job
         // Volta's tensor cores over FP16 planes; an expert picked by more than four rows is two jobs.
         // V100, 4 experts of 7168 x 1536 and back, us: 48 + 55, the FP32 sums 65 + 65
         let (xsc, qsc) = (b.xg[1].ptr + (nk * lat_dim * 2) as u64, b.qp[1].ptr + (nk * exp_dim * 2) as u64);
@@ -6924,21 +6926,21 @@ unsafe fn launch_grouped_experts(
             group(4, qsc, bpj1, bpj2)?;
             c.launch(
                 fx.moe_gather_h2,
-                ((nk * lat_dim / 32).div_ceil(8) as u32, 1),
+                ((n * lat_dim / 32).div_ceil(8) as u32, 1),
                 256,
                 0,
-                kargs!(lat_f, b.src.ptr, b.xg[0].ptr, b.xg[1].ptr, xsc, nk_i, lat_i),
+                kargs!(lat_f, b.xg[0].ptr, b.xg[1].ptr, xsc, n as i32, lat_i),
             )?;
             c.launch(
                 fx.q4_wmma[0],
-                ((nk * bpj1) as u32, 1),
+                (bpj1 as u32, nk as u32),
                 128,
                 0,
                 kargs!(b.act[0].ptr, nk_i, b.xg[0].ptr, b.xg[1].ptr, xsc, lat_i, rmax, lat_i),
             )?;
             return c.launch(
                 fx.q4_wmma[1],
-                ((nk * bpj2) as u32, 1),
+                (bpj2 as u32, nk as u32),
                 128,
                 0,
                 kargs!(b.act[1].ptr, nk_i, b.qp[0].ptr, b.qp[1].ptr, qsc, exp_i, rmax, exp_i),
@@ -8987,15 +8989,16 @@ unsafe fn run_mtp_step(
             kargs!(m.gate.ptr, e_i, dim_i, d.sc_x.ptr, d.lg.ptr, one_f, n_i),
         )?;
         run_mmaset_nc(c, hfx, f, &m.down, &sc_pl, dim, n)?;
-        let ltot = (n * lat_dim) as u64;
-        c.launch(
-            f.to_planes,
-            (ltot.div_ceil(256) as u32, 1),
-            256,
-            0,
-            kargs!(d.lat_f.ptr, d.lat_p[0].ptr, d.lat_p[1].ptr, nul, ltot),
-        )?;
+        // Grouped experts on every card consume lat_f directly.
         let (w1_act_ptr, w2_act_ptr, qp0_ptr, qp1_ptr, y2_ptr) = if n == 1 {
+            let ltot = (n * lat_dim) as u64;
+            c.launch(
+                f.to_planes,
+                (ltot.div_ceil(256) as u32, 1),
+                256,
+                0,
+                kargs!(d.lat_f.ptr, d.lat_p[0].ptr, d.lat_p[1].ptr, nul, ltot),
+            )?;
             (d.w1_act.ptr, d.w2_act.ptr, d.qp[0].ptr, d.qp[1].ptr, d.y2.ptr)
         } else {
             (nul, nul, nul, nul, nul)

@@ -1967,6 +1967,7 @@ extern "C" __global__ void __launch_bounds__(1024) nc_moe_group_relu2(
 {
     PDL_PRO();
     __shared__ int key[1024], head[1024];
+    __shared__ u8 token[1024];
     const int i = threadIdx.x;
     if (i < nk) {
         const int e = pidx[i];
@@ -1985,7 +1986,10 @@ extern "C" __global__ void __launch_bounds__(1024) nc_moe_group_relu2(
         }
         const int at = less + before;
         pos[i] = at;
-        src[at] = i / k;
+        // All cards retain the same sorted output positions. Only the Volta
+        // first projection indexes the original token rows instead of copies.
+        if (qsc_base) token[at] = (u8)(i / k);
+        else src[at] = i / k;
         head[at] = (before % rmax) == 0;
     }
     __syncthreads();
@@ -2006,7 +2010,16 @@ extern "C" __global__ void __launch_bounds__(1024) nc_moe_group_relu2(
             j1.res = qp1_base + (u64)r0 * exp_dim * 2;
             j1.ocf = qsc_base ? qsc_base + (u64)r0 * (exp_dim >> 5) * 4 : 0;
             j1.ystride = exp_dim;
-            j1.xoff = r0 * lat_dim;
+            if (qsc_base) {
+                // At most 4 rows per WMMA job, at most 16 source tokens.
+                unsigned ids = 0;
+#pragma unroll
+                for (int t = 0; t < 4; ++t)
+                    if (t < nr) ids |= (unsigned)token[r0 + t] << (8 * t);
+                j1.xoff = (int)ids;
+            } else {
+                j1.xoff = r0 * lat_dim;
+            }
             j1.nr = nr;
         }
         HyJob j2 = w2_tab[e];
@@ -2635,19 +2648,19 @@ __device__ __forceinline__ int nc_h2_group(float v, int lane, u16& hi, u16& lo, 
     return ((kp & 3) << 2 | (kp >> 2)) << 1 | (lane & 1);
 }
 
-// `nc_moe_gather_planes` into FP16 planes: rows src[q] of lat [n][lat_dim], a warp a group.
-extern "C" __global__ void nc_moe_gather_h2(const float* __restrict__ lat, const int* __restrict__ src,
-                                            u16* __restrict__ o0, u16* __restrict__ o1, float* __restrict__ sc,
-                                            int nk, int lat_dim)
+// One pair of FP16 planes per token, shared by all its selected experts.
+// Grid: (ceil(n * lat_dim / 256), 1), one warp per 32 values.
+extern "C" __global__ void nc_moe_gather_h2(const float* __restrict__ lat, u16* __restrict__ o0,
+                                            u16* __restrict__ o1, float* __restrict__ sc, int n, int lat_dim)
 {
     PDL_PRO();
     const int w = (int)(blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5));
     const int lane = threadIdx.x & 31, gpr = lat_dim >> 5;
     const int q = w / gpr, g = w % gpr;
-    if (q >= nk) return;
+    if (q >= n) return;
     u16 hi, lo;
     float down;
-    const int to = nc_h2_group(lat[(size_t)src[q] * lat_dim + g * 32 + lane], lane, hi, lo, down);
+    const int to = nc_h2_group(lat[(size_t)q * lat_dim + g * 32 + lane], lane, hi, lo, down);
     o0[(size_t)q * lat_dim + g * 32 + to] = hi;
     o1[(size_t)q * lat_dim + g * 32 + to] = lo;
     if (lane == 0) sc[q * gpr + g] = down;
@@ -2819,27 +2832,15 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int n
                                            const u16* __restrict__ x1, const float* __restrict__ sc, int xstride,
                                            int nrows_in, int cols)
 {
-    const int bid = (int)blockIdx.x;
+    // Uniform maximum tiles per job: the y axis is the job index, even
+    // for a padded/remote entry. No per-warp ballot or binary search.
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    int jx = 0;
-    if (njobs <= 32) {
-        const int b0 = lane < njobs ? jobs[lane].blk0 : 0x7fffffff;
-        const unsigned m = __ballot_sync(FULL, b0 <= bid);
-        jx = m ? 31 - __clz(m) : 0;
-    } else {
-        int jhi = njobs - 1;
-        while (jx < jhi) {
-            const int mid = (jx + jhi + 1) >> 1;
-            if (bid >= jobs[mid].blk0) jx = mid;
-            else jhi = mid - 1;
-        }
-    }
+    const int jx = (int)blockIdx.y, tile0 = (int)blockIdx.x * TB;
+    if (jx >= njobs || jobs[jx].rows <= tile0 * 16) return;
     const HyJob jb = jobs[jx];
-    if (jb.rows <= 0) return;
     const int nrows = jb.nr > 0 ? min(nrows_in, jb.nr) : nrows_in;
     if (nrows <= 0) return;
-    const int rows = jb.rows, ntile = (rows + 15) >> 4, tile0 = (bid - jb.blk0) * TB;
-    if (tile0 >= ntile) return;
+    const int rows = jb.rows, ntile = (rows + 15) >> 4;
     const int gpr = JOB_COLS(jb, cols) >> 5;
     const int per = (gpr + KS - 1) / KS;
     const int g0 = min(gpr, warp * per), g1 = min(gpr, g0 + per);
@@ -2860,9 +2861,14 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int n
                 const int r = (tile0 + b) * 16 + 8 * h + ra + 2 * i;
                 L[b][h][i] = r < rows ? lad[r] : make_float2(0.0f, 0.0f);
             }
-    const uint4* X = (const uint4*)((qm < 4 ? x0 : x1) + jb.xoff + (size_t)j * xstride) + qp;
-    const float* S = sc + (jb.xoff >> 5) + (size_t)cb * (xstride >> 5);
-    const int S1 = xstride >> 5;
+    // W1: xoff holds four source token ids. W2: contiguous grouped rows
+    // from W1, with xoff in elements as before. Keep group scales aligned.
+    const unsigned ids = (unsigned)jb.xoff;
+    const int stride_sc = xstride >> 5;
+    const int xoff = TB == 2 ? (int)((ids >> (8 * j)) & 255u) * xstride : jb.xoff + j * xstride;
+    const int s0off = TB == 2 ? (int)((ids >> (8 * cb)) & 255u) * stride_sc : (jb.xoff >> 5) + cb * stride_sc;
+    const int s1off = TB == 2 ? (int)((ids >> (8 * (cb + 1))) & 255u) * stride_sc : s0off + stride_sc;
+    const uint4* X = (const uint4*)((qm < 4 ? x0 : x1) + xoff) + qp;
     __shared__ float part[KS][TB][16][4];
     float acc[TB][2][4];
 #pragma unroll
@@ -2890,8 +2896,8 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int n
                 K[u][b][1] = on ? Cc[tg * 4 + 2] : 0u;
             }
             B[u] = (in && j < nrows) ? X[g * 4] : make_uint4(0u, 0u, 0u, 0u);
-            s0[u] = (in && cb < nrows) ? S[g] : 0.0f;
-            s1[u] = (in && cb + 1 < nrows) ? S[S1 + g] : 0.0f;
+            s0[u] = (in && cb < nrows) ? sc[s0off + g] : 0.0f;
+            s1[u] = (in && cb + 1 < nrows) ? sc[s1off + g] : 0.0f;
         }
 #pragma unroll
         for (int u = 0; u < UG; u++) {

@@ -9694,10 +9694,15 @@ pub(crate) fn tiledp_matmat_host_own_then(
         }
         // whether the kernels take whole blocks of eight groups is the same for every such width
         let level = q4tp_host_level(widths[0]);
-        let packed: Vec<Vec<f32>> = xs
-            .iter()
-            .map(|x| if q4tp_host_groups_enabled(x.len()) { q4tp_float_groups_input(x, level == 1) } else { Vec::new() })
-            .collect();
+        // Most prompt and draft rows hit on the cards. Pack only the inputs
+        // referenced by a host job, once even when several experts share one.
+        // The width checks above cover every referenced input.
+        let mut packed = vec![Vec::new(); xs.len()];
+        for &xi in sets.iter().flat_map(|s| s.x_offs) {
+            if packed[xi].is_empty() {
+                q4tp_float_groups_input_into(xs[xi], &mut packed[xi], level == 1);
+            }
+        }
         let mut first = vec![0usize; sets.len() + 1];
         for (i, s) in sets.iter().enumerate() {
             first[i + 1] = first[i] + s.rows;
