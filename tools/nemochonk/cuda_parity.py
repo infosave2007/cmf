@@ -10,6 +10,7 @@ import ctypes as c
 import itertools
 import random
 import statistics
+import struct
 from array import array
 from pathlib import Path
 
@@ -37,7 +38,9 @@ def compile_kernels(old, new):
     preamble = old[:old.index(marker)]
     if preamble != new[:new.index(marker)]:
         raise ValueError("kernel preambles differ; check shared helpers")
-    code = "\n".join([preamble, kernels(old, "old"), kernels(new, "new")])
+    start = new.index('extern "C" __global__ void nc_span_ladder(')
+    ladder = new[start:new.index("\n}", start) + 2]
+    code = "\n".join([preamble, ladder, kernels(old, "old"), kernels(new, "new")])
     rtc = c.CDLL("libnvrtc.so.12")
     prog = c.c_void_p()
     check(rtc.nvrtcCreateProgram(c.byref(prog), code.encode(), b"parity.cu", 0, None, None))
@@ -135,6 +138,20 @@ def test(cu, ptx, old_batched):
     rng = random.Random(42)
     vocab = 262144
     x, bias = alloc(8 * (vocab + 1) * 4), alloc(1024 * 4)
+    # Background transfers expand the two half-precision row parameters
+    # in the slot. Check all finite bit patterns, including subnormals
+    # and both zeros, plus a partially occupied final thread block.
+    halves = array("H", (h for h in range(65536) if h & 0x7c00 != 0x7c00))
+    expected = array("f", (v for v, in struct.iter_unpack("<e", halves.tobytes()))).tobytes()
+    upload(x, halves)
+    dst = alloc(len(expected) + 8)
+    expand = function("nc_span_ladder", 256)
+    for rows in (1, 257, len(halves) // 2):
+        check(cu.cuMemsetD8_v2(dst, 0xa5, c.c_size_t(rows * 8 + 8)))
+        expand((rows + 255) // 256, x, dst, rows)()
+        if read(dst, rows * 8 + 8) != expected[:rows * 8] + b"\xa5" * 8:
+            raise ValueError(f"expert ladder mismatch or overwrite {rows=}")
+    print(f"ladder: {len(halves)} finite f16 values bitwise equal")
     # HyJob in nemochonk.cu: 5 u64 + 8 four-byte fields + u64.
     job = 80
     tab = alloc(1024 * job)
