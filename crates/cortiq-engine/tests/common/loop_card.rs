@@ -241,3 +241,69 @@ pub fn greedy(s: &Side, prompt: &[u32], n: usize, drafts: bool) -> (Vec<u32>, us
     ids.truncate(prompt.len() + n);
     (ids[prompt.len()..].to_vec(), held)
 }
+
+/// Short prompts, and tokens after them, while a long one is read, until some have gone between its layers: the host's answers for all.
+/// `ids`, `long`: the texts and the host's rows; `small`: as [`check`] has it.
+pub fn beside(tag: &dyn Fn(&str) -> String, card: &Side, (ids, want): (&[u32], &[Vec<f32>]), (long, told): (&[u32], &[Vec<f32>]), small: bool) {
+    let start = glm_loop::read_aside();
+    // on Vulkan a pass takes 256 rows at most: nobody waits long for its end
+    let long_passes = std::env::var("CMF_GPU").as_deref() == Ok("cuda");
+    let read = |st: &mut State, ids: &[u32]| {
+        let mut lg = Vec::new();
+        glm_loop::forward_prompt(&card.g, &card.layers, &card.cfg, st, ids, 0, None, &mut lg, None);
+        lg
+    };
+    let (mut longs, mut shorts, mut rounds) = (Vec::new(), vec![Vec::new(); 3], 0);
+    const TEXTS: [usize; 3] = [21, 60, 163];
+    while rounds < 3 || (long_passes && rounds < 60 && glm_loop::read_aside() < start + 40) {
+        rounds += 1;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (a, b) = std::thread::scope(|s| {
+            let one = s.spawn(|| {
+                let lg = read(&mut State::new(&card.cfg, card.layers.len()), long);
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                lg
+            });
+            let two: Vec<_> = (0..2)
+                .map(|i| {
+                    let done = &done;
+                    s.spawn(move || {
+                        let mut got = Vec::new();
+                        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                            let which = (got.len() + i) % 3;
+                            let n = TEXTS[which];
+                            let mut st = State::new(&card.cfg, card.layers.len());
+                            let mut rows = read(&mut st, &ids[..n]);
+                            for p in n..n + 3 {
+                                let mut lg = Vec::new();
+                                glm_loop::forward_token(&card.g, &card.layers, &card.cfg, &mut st, ids[p], p, None, &mut lg, true, None);
+                                rows.extend(lg);
+                            }
+                            got.push((which, rows));
+                        }
+                        got
+                    })
+                })
+                .collect();
+            (one.join().unwrap(), two.into_iter().flat_map(|t| t.join().unwrap()).collect::<Vec<_>>())
+        });
+        longs.push(a);
+        b.into_iter().for_each(|(which, rows)| shorts[which].push(rows));
+    }
+    let parts = glm_loop::read_aside() - start;
+    println!("{}: {parts} parts of {} short prompts between the layers of {rounds} long ones", tag("beside a long one"), shorts.iter().map(Vec::len).sum::<usize>());
+    assert!(parts > 0 || !long_passes, "no short prompt went between the layers of a long one");
+    // the same rows many times: the worst of them counts as one text's
+    let worst = |all: &[Vec<f32>], want: &[f32]| {
+        let far = |g: &[f32]| g.iter().zip(want).map(|(g, w)| (g - w) * (g - w)).sum::<f32>();
+        all.iter().max_by(|a, b| far(a).total_cmp(&far(b))).cloned()
+    };
+    for (which, n) in TEXTS.into_iter().enumerate() {
+        let rows = part(want, n - 1, n + 3);
+        if let Some(got) = worst(&shorts[which], rows.0) {
+            check(&tag(&format!("a prompt of {n} beside a long one, the worst of {}", shorts[which].len())), &got, rows, n + 3 > 64, small);
+        }
+    }
+    let rows = part(told, long.len() - 1, long.len());
+    check(&tag(&format!("the long one, the worst of {rounds}")), &worst(&longs, rows.0).unwrap(), rows, true, small);
+}

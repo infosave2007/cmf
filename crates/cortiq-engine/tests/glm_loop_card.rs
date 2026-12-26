@@ -20,7 +20,7 @@ use cortiq_core::types::{ModelArch, QuantType, TensorDtype};
 use cortiq_engine::glm_loop::{self, State};
 use cortiq_engine::gpu;
 use cortiq_engine::pool::Pool;
-use loop_card::{BAD, Card, DIM, Files, SMALL, Side, VOCAB, check, greedy, part};
+use loop_card::{BAD, Card, DIM, Files, SMALL, Side, VOCAB, beside, check, greedy, part};
 use serde_json::json;
 
 const EXPERTS: usize = 12;
@@ -153,6 +153,8 @@ fn the_card_answers_as_the_host() {
         // another text, for conversations beside each other
         let other: Vec<u32> = ids.iter().map(|&i| (i * 7 + 3) % VOCAB as u32).collect();
         let told: Vec<Vec<f32>> = sides.iter().map(|s| all(s, &other)).collect();
+        let long: Vec<u32> = ids.iter().chain(&other).chain(&ids[..90]).copied().collect();
+        let long_told: Vec<Vec<f32>> = sides.iter().map(|s| all(s, &long)).collect();
         let (small, mut plain) = (spread == SMALL, Vec::new());
         // the last one with a host so slow that all experts without a place go over the bus (CUDA; elsewhere there is no such choice)
         let cuda = std::env::var("CMF_GPU").as_deref() == Ok("cuda");
@@ -204,6 +206,9 @@ fn the_card_answers_as_the_host() {
                 for (i, (got, &(_, want, prompt, end, _))) in all.iter().zip(plan).enumerate() {
                     check(&tag(&format!("conversation {i} {what}")), got, part(want, prompt, end), end > 64, small);
                 }
+            }
+            if span == "2048" {
+                beside(&tag, &card, (&ids, &want), (&long, &long_told), small);
             }
             // the draft layer after the stack has read up to `p`
             let c = fresh();

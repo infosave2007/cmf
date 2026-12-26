@@ -21,7 +21,7 @@ use super::super::qwen4::VmMem;
 use super::*;
 use crate::glm_loop::{Attn, Cfg, Ffn, Globals, Glu, Layer, Maps, Media, Mix, Moe, No};
 use crate::expert_shelf::{FREE, Keep, stay};
-use crate::glm_loop_talks::{Card, HELD, LEFT, Model, Move, SPARE, STEPS, Said, Seats, Stack, Step as Asked, all_left, holds as held, pass};
+use crate::glm_loop_talks::{Card, HELD, LEFT, Model, Move, SPARE, STEPS, Said, Seats, Stack, Step as Asked, all_left, between, holds as held};
 use crate::nemochonk_host::ExpertBytes;
 use crate::qtensor::QTensor;
 
@@ -2912,7 +2912,7 @@ fn lap(t: &mut std::time::Instant, into: &mut f32) {
 /// one's `x`. `b`, `at`: by card.
 unsafe fn large(k: &mut Cards, b: &mut [Big], m: &Model, batch: &[(u64, Asked)], at: &[Pass], parts: &[Part], on: &mut On) -> Res<()> {
     let (cfg, none) = (m.cfg, [0u64; 2]);
-    let (mut kept, mut spent) = (0usize, Spent::default());
+    let (mut kept, mut spent, mut since) = (0usize, Spent::default(), std::time::Instant::now());
     k.devs.iter().for_each(|d| d.places.due(None, true));
     unsafe {
         for (vi, &(li, cy)) in cfg.visits.iter().enumerate() {
@@ -2933,7 +2933,7 @@ unsafe fn large(k: &mut Cards, b: &mut [Big], m: &Model, batch: &[(u64, Asked)],
             }
             // whoever is being answered does not wait for the end of a prompt
             if STEPS.due(n) {
-                pass(k, m);
+                between(k, m, &mut since);
                 // the steps went over all the cards
                 on.go(c);
             }

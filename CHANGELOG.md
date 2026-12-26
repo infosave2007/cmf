@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   GLM-5.4's coding file 17,923 at 649 for 577.
 - CUDA: from how many rows of a prompt an expert goes to cuBLAS (`CMF_GLM_MANY`) follows the size of its matrices: 8 for GLM-5.4, 64
   for Ling-3.3-flash.
+- CUDA, the same models: a prompt of up to 512 tokens no longer waits for the end of a long one's pass, it is read between two of its
+  layers. The first word of a short question asked while 12,000 to 17,000 tokens are being read: up to 12.6 s -> about 0.5 s
+  (GLM-5.4's coding file).
 
 ## [0.9.70] — 2026-12-25
 

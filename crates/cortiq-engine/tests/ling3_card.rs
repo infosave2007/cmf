@@ -16,7 +16,7 @@ use cortiq_core::types::{ModelArch, QuantType, TensorDtype};
 use cortiq_engine::glm_loop::{self, No, State};
 use cortiq_engine::gpu;
 use cortiq_engine::pool::Pool;
-use loop_card::{BAD, Card, DIM, Files, SMALL, Side, VOCAB, check, greedy, part};
+use loop_card::{BAD, Card, DIM, Files, SMALL, Side, VOCAB, beside, check, greedy, part};
 use serde_json::json;
 
 const EXPERTS: usize = 128;
@@ -180,7 +180,8 @@ fn the_card_answers_as_the_host() {
             let _off = gpu::pause_gpu();
             sides.iter().map(|s| glm_loop::all_logits(&s.g, &s.layers, &s.cfg, &mut State::new(&s.cfg, KINDS.len()), ids, Some(&pool), None)).collect()
         };
-        let (want, told) = (all(&ids), all(&other));
+        let long: Vec<u32> = ids.iter().chain(&other).chain(&ids[..90]).copied().collect();
+        let (want, told, long_told) = (all(&ids), all(&other), all(&long));
         let rows = |a: usize, b: usize| part(&want, a, b);
         // the last one with a host so slow that all experts without a place go over the bus (CUDA; elsewhere there is no such choice)
         let turns = [("100000", "2048", ""), ("260", "2048", ""), ("260", "128", ""), ("260", "2048", "100000")];
@@ -244,6 +245,9 @@ fn the_card_answers_as_the_host() {
                 for (i, (got, &(_, want, prompt, end, _))) in all.iter().zip(plan).enumerate() {
                     check(&tag(&format!("conversation {i} {what}")), got, part(want, prompt, end), end > TOPK, settled || prompt == 0);
                 }
+            }
+            if span == "2048" {
+                beside(&tag, &card, (&ids, &want), (&long, &long_told), settled);
             }
             // through the host's side of it: more texts at once than the card has seats, and drafts that are never tried
             let (alone, held) = greedy(&card, &ids[..70], 40, true);

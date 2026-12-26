@@ -14,7 +14,7 @@ use super::super::host_mem;
 use super::tiles::{BLOCKS, SHAPE, UNIT_ROWS};
 use super::*;
 use crate::glm_loop::{Attn, Cfg, Ffn, Globals, Glu, Layer, Media, Maps, Mix, Moe, No};
-use crate::glm_loop_talks::{Card, HELD, Model, Move, SPARE, STEPS, Said, Seats, Stack, Step as Asked, holds as held, pass};
+use crate::glm_loop_talks::{Card, HELD, Model, Move, SPARE, STEPS, Said, Seats, Stack, Step as Asked, between, holds as held};
 
 const KERNELS: &str = include_str!("glm_loop.wgsl");
 /// The feed-forward's factors in one: silu(g) u; with a limit the one at most that, the other within it and its negative.
@@ -1477,7 +1477,7 @@ fn run(c: &Ctx, d: &mut Dev, m: &Model, at: &Pass, parts: &[Part], wants: &[(usi
     let mut jobs = std::mem::take(&mut d.jobs);
     jobs.push(copy(d.room.h, d.room.emb, n * dim));
     jobs.push(norm_go(cfg, at.h, dim4, d.room.x, dim4, dim, n, FULL, d.layers[0].in_norm));
-    let mut kept = 0;
+    let (mut kept, mut since) = (0, std::time::Instant::now());
     for (vi, &(li, cy)) in cfg.visits.iter().enumerate() {
         // whoever is being answered does not wait for the end of a prompt
         if n > STEP && STEPS.due(n) {
@@ -1485,7 +1485,7 @@ fn run(c: &Ctx, d: &mut Dev, m: &Model, at: &Pass, parts: &[Part], wants: &[(usi
             send(c, d, [None; 2])?;
             // the experts this layer has just decided to bring are on their way before another pass asks for them
             move_in(c, d, &m.g.model, dim)?;
-            pass(d, m);
+            between(d, m, &mut since);
             jobs = std::mem::take(&mut d.jobs);
         }
         if cfg.region > 0 && li == cfg.prelude && cy == 0 {

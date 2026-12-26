@@ -1157,6 +1157,11 @@ pub fn context() -> usize {
     })
 }
 
+/// Parts of short prompts the card has read between two layers of a longer one since the start.
+pub fn read_aside() -> u64 {
+    crate::glm_loop_talks::ASIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Why the card has not run something.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum No {
@@ -1168,6 +1173,8 @@ pub enum No {
     Failed,
     /// Nobody waits for the answer any more.
     Left,
+    /// Not now: a long prompt has the card, or nobody gives up a seat for this one. It does not leave `glm_loop_talks`.
+    Busy,
 }
 
 /// Run `ids` at `start` on the card, the logits of the last `want` rows. The card keeps the caches of some conversations: when

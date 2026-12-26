@@ -1197,8 +1197,10 @@ file names for each layer: `{"3": [0, 5, ...], "mtp": [...]}`.
 `cortiq serve` answers up to four conversations at a time (`--slots`). Each has its own caches on the card, taken from a pool
 of positions they share (`CMF_GLM_POOL`), and the caches of the last ones that ended stay there for the next turn. The next
 tokens of all of them go through the stack in one pass, and prompts that wait at the same moment are read in one pass, short
-ones first. While a long prompt is read, the others go on between its layers. What holds the sum back is the processor: each
-conversation asks for experts of its own, and those that are not on the card are computed from RAM.
+ones first. While a long prompt is read, the others go on between its layers, and on CUDA a new prompt of up to 512 tokens is
+read there too: the first word of a short question asked while 12,000 to 17,000 tokens are being read comes after about half a
+second. What holds the sum back is the processor: each conversation asks for experts of its own, and those that are not on the
+card are computed from RAM.
 
 On CUDA the bus does not wait for a layer to ask. While the processor computes the experts of one layer, the card runs the next
 layer's router on the rows it has, and the likely experts are on their way before the layer begins. Of 987 steps of the coding
