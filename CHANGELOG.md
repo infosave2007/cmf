@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - NemoChonk on CUDA shares a single token's off-card `q4tp` experts across CPU threads through the activation as well as
   both projections. On AVX2 the host packs inputs in registers and schedules rows in groups of four. The cards expand
   the row parameters of incoming experts, and the host selects cache victims without rescanning all their scores.
-  The order in which the experts' outputs are summed is unchanged.
+  On several cards under 40 GB the cache can keep compact experts at their natural slot sizes instead of rounding
+  them up twice. AVX2 accumulates four independent results together without changing the order of their sums.
 
 ### Fixed
 - Hy4.1-flash on CUDA reads long prompts in long calls again after several conversations at once. Those that were over kept their caches

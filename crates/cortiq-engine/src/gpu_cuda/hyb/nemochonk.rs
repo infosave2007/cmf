@@ -304,6 +304,23 @@ fn slots_by_use(rows: &[&[u64]], slots: usize) -> Vec<f64> {
     share
 }
 
+/// Compact files already round expert widths to tiles of 256 neurons.
+/// Keep their natural slot sizes instead of rounding them up a second
+/// time. For many distinct sizes keep the coarser classes, so that an
+/// incoming expert still has enough interchangeable slots to choose from.
+fn size_slots(need: &mut [Vec<usize>], largest: usize, compact: bool) {
+    if compact {
+        let sizes: std::collections::HashSet<_> = need.iter().flatten().copied().collect();
+        if sizes.len() <= 32 {
+            return;
+        }
+    }
+    let step = (largest / 16).next_multiple_of(4096).max(4096);
+    for b in need.iter_mut().flatten() {
+        *b = b.next_multiple_of(step).min(largest);
+    }
+}
+
 /// Slots for experts of different widths, by card and layer: the experts in the order of their use (`used`), each with
 /// a slot of its own size (`need`) on the card that holds the least of its layer, until nothing fits; `most` slots a
 /// layer.
@@ -2218,11 +2235,10 @@ fn plan_placement(
     }
 
     let cache_slot_bytes = max_exp_pair;
-    // experts without their dead neurons take slots of sixteen sizes, so that one can follow another
     let narrow = slot_need.iter().flatten().any(|&b| b < cache_slot_bytes);
-    let step = (cache_slot_bytes / 16).next_multiple_of(4096).max(4096);
-    for b in slot_need.iter_mut().flatten() {
-        *b = b.next_multiple_of(step).min(cache_slot_bytes);
+    if narrow {
+        // The movers and the prompt path use one byte per scale code.
+        size_slots(&mut slot_need, cache_slot_bytes, !super::cc5() && span::by_default());
     }
     let cache_stage_bytes = (cache_slot_bytes * 2).max(256 << 10);
     let force_slots = cache_slots_override();
@@ -10115,7 +10131,28 @@ pub(in crate::gpu_cuda) fn cache_stats() -> (u64, u64, u64, u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{prefill_active_mask, slots_by_use};
+    use super::{prefill_active_mask, size_slots, slots_by_size, slots_by_use};
+
+    #[test]
+    fn compact_slots_fit_more_experts_without_increasing_the_budget() {
+        let page = 4096;
+        let mut need = vec![vec![33 * page, 33 * page], vec![64 * page]];
+        let room = [64 * page, 66 * page];
+        let used = [vec![3, 2], vec![4]];
+        size_slots(&mut need, 64 * page, true);
+        let plan = slots_by_size(&need, Some(&used), &room, usize::MAX);
+        assert_eq!(plan.iter().flatten().flatten().count(), 3);
+        for (card, limit) in plan.iter().zip(room) {
+            assert!(card.iter().flatten().sum::<usize>() <= limit);
+        }
+        size_slots(&mut need, 64 * page, false);
+        assert_eq!(need, [vec![36 * page, 36 * page], vec![64 * page]]);
+        let coarse = slots_by_size(&need, Some(&used), &room, usize::MAX);
+        assert_eq!(coarse.iter().flatten().flatten().count(), 2);
+        let mut varied = vec![(1..=64).map(|i| i * page).collect()];
+        size_slots(&mut varied, 64 * page, true);
+        assert!(varied[0].iter().enumerate().all(|(i, &b)| b == (i + 1).next_multiple_of(4) * page));
+    }
 
     #[test]
     fn slots_go_where_the_experts_are_used() {
