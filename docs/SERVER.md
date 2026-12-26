@@ -68,7 +68,7 @@ A generator file of your own put into that folder shows up by itself too. The mo
 | Speech | a text; for some models a recording of the voice to speak with | WAV | Qwen3-TTS, OmniVoice, VoXtream3 (with espeak-ng installed), Phonon, LFM3-Audio |
 | Music | style and mood, lyrics if there are any: parts as `[verse]` and `[chorus]`, plain words are one verse | WAV | MiniMax-Music |
 | Video | words, for some models a picture to begin with or a recording | MP4 with `ffmpeg` in `PATH`, AVI without; the page plays both | LTX-2.5, MiniMax-H3, Kandinsky |
-| Upscale | a small or blurred picture | a larger PNG, before and after side by side | Kandinsky-ImageSR |
+| Upscale | a small or blurred picture | a larger PNG, before and after side by side | Kandinsky-ImageSR, SeedVR2 |
 | Speech to text | a recording, a video or the microphone | text, SRT with times | Whisper, GigaAM, Nemotron Transcribe, LFM3-Audio |
 
 - The options of a mode are the ones its file really has; the rest hide under *More options*. An empty field means the

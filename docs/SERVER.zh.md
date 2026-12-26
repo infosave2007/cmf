@@ -64,7 +64,7 @@ HARNESS / ZCODE SETTINGS:
 | 语音 | 文字；部分模型还需要要模仿的声音录音 | WAV | Qwen3-TTS、OmniVoice、VoXtream3（需安装 espeak-ng）、Phonon、LFM3-Audio |
 | 音乐 | 风格和情绪，可加歌词（用 `[verse]`、`[chorus]` 标出段落，未标注的歌词按主歌处理） | WAV | MiniMax-Music |
 | 视频 | 文字描述，部分模型可加起始图片或录音 | `PATH` 中有 `ffmpeg` 时为 MP4，否则为 AVI；页面都能播放 | LTX-2.5、MiniMax-H3、Kandinsky |
-| 放大 | 小图或模糊的图片 | 更大的 PNG，可对比前后 | Kandinsky-ImageSR |
+| 放大 | 小图或模糊的图片 | 更大的 PNG，可对比前后 | Kandinsky-ImageSR、SeedVR2 |
 | 语音转文字 | 录音、视频或麦克风 | 文字和带时间的 SRT | Whisper、GigaAM、Nemotron Transcribe、LFM3-Audio |
 
 - 每个模式只显示该文件真正支持的选项，不常用的收在 *更多选项* 中。留空表示使用模型的默认值。

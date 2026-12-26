@@ -634,6 +634,16 @@ fn out_paths(input: &[String], output: &str) -> anyhow::Result<Vec<PathBuf>> {
         .collect()
 }
 
+/// A stage of the engine in the page's words.
+fn page_stage(stage: &str) -> &'static str {
+    match stage {
+        "resize" | "encode" => "encoding",
+        "dit" => "generating",
+        "decode" => "decoding",
+        _ => "saving",
+    }
+}
+
 /// `cortiq upscale` on a SeedVR2 container: one step per picture.
 pub(crate) fn upscale_engine(a: EngineArgs) -> anyhow::Result<()> {
     let model = std::sync::Arc::new(
@@ -683,10 +693,17 @@ pub(crate) fn upscale_engine(a: EngineArgs) -> anyhow::Result<()> {
         let (_, (w, h)) = params.sizes(pic.w, pic.h).map_err(anyhow::Error::msg)?;
         cortiq_engine::seedvr2::Picture::fits(out_path, w, h).map_err(anyhow::Error::msg)?;
         let (out, tm) = up
-            .run(&pic, &params, dump.as_deref(), &mut |stage| eprint!("\rseedvr2: {stage:<8}"))
+            .run(&pic, &params, dump.as_deref(), &mut |stage| {
+                if crate::serve_settings::for_a_page() {
+                    crate::serve_settings::tell_the_stage(page_stage(stage));
+                } else {
+                    eprint!("\rseedvr2: {stage:<8}");
+                }
+            })
             .map_err(anyhow::Error::msg)?;
         eprintln!();
         let t1 = std::time::Instant::now();
+        crate::serve_settings::tell_the_stage("saving");
         out.save(out_path).map_err(anyhow::Error::msg)?;
         println!(
             "{}: {}x{} -> {}x{}, {:.2} s",

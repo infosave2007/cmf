@@ -7,11 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-- NemoChonk on CUDA: speed up expert selection, score MTP drafts in a batch, and estimate their cost from the
-  conversations actually being checked. On Volta, grouped Q4 experts reuse each token's input planes. Routing
-  profile checkpoints are written in the background.
-
 ## [0.9.71] — 2026-12-26
 
 ### Added
@@ -22,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SeedVR2 (3B and 7B), one-step super-resolution of pictures. `cortiq seedvr2-pack` packs the fp16 files of Comfy-Org/SeedVR2 into one
   `.cmf`, by default with the bytes of the source (`--quant`, `--vae-quant`: another codec for the matrices); `cortiq upscale` runs it on
   the processor, CUDA and Vulkan along the picture path of ComfyUI's `SeedVR2VideoUpscaler`: `--resolution`, `--max-resolution`,
-  `--color lab|wavelet|none`, `--alpha original|model|none`, `--noise`, `--seed`, `--check`. `--scale` is 4 by default for SeedVR2.
+  `--color lab|wavelet|none`, `--alpha original|model|none`, `--noise`, `--seed`, `--check`. `--scale` is 4 by default for SeedVR2. The web
+  panel's studio offers its file under Upscale.
 - On an RTX PRO 6000 a 2048x2048 picture of the 3B takes 2.8 s through CUDA and 2.7 s through Vulkan, 704x480 0.23 and 0.26 s; from the
   float32 PyTorch reference 66 to 78 dB PSNR through CUDA, 59 to 70 through Vulkan.
 - SeedVR2 on small cards: transformer blocks without a place on the card pass through it, the picture stays the same; `--tile 1024` runs
@@ -34,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CMF_SEEDVR2_VAE_PREC=tf32`: a faster, less exact autoencoder on CUDA.
 
 ### Changed
+- NemoChonk on CUDA: speed up expert selection, score MTP drafts in a batch, and estimate their cost from the
+  conversations actually being checked. On Volta, grouped Q4 experts reuse each token's input planes. Routing
+  profile checkpoints are written in the background.
 - CUDA, GLM-5.4 and Ling-3.3-flash: an expert without a place on the card is computed from the bytes of the file as they come over the
   bus, in a prompt as well as in a step, and is no longer laid out anew first; the router and the look ahead at the next one share a
   launch. Ling-3.3-flash's 2-bit file on a 96 GB card: a step 22 -> 16.5 ms.
@@ -59,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The web panel's studio: a finished job stayed at "Starting", because the check of the shelf had replaced the check of the jobs (since
   0.9.66).
 - Cancelling a studio job ends the programs it started as well, and what it had written in part is removed.
+- Cards are matched to `nvidia-smi` by their bus address: with `CUDA_VISIBLE_DEVICES` or cards of different speed the panel showed one
+  card's memory under another's name.
 
 ## [0.9.70] — 2026-12-25
 
