@@ -851,8 +851,9 @@ s through Vulkan (23.3 GB). The pictures are 66–78 dB PSNR from the float32 Py
 
 A card smaller than the model computes the same picture: the blocks that find no place on it pass through it (`CMF_GPU_VRAM_MB` sets a
 limit). When the autoencoder does not fit either, `--tile 1024` runs it in the node's tiles: 2048×2048 with the 3B under a limit of 8 GB
-takes 4.2 s through CUDA and 4.8 s through Vulkan, model loading included. Tiles change fine detail (27.5 dB between the reference's own
-tiled and whole pictures), so they are off by default. `--check DIR` compares every stage with dumps of `scripts/seedvr2/ref_run.py`.
+takes 4.2 s through CUDA and 4.8 s through Vulkan, model loading included. Tiles are also the faster way to very large pictures:
+7680×4320 with the 3B takes 23 s through CUDA and 22 s through Vulkan, whole 46 and 123 s. They change fine detail (27.5 dB between the
+reference's own tiled and whole pictures), so they are off by default. `--check DIR` compares every stage with dumps of `scripts/seedvr2/ref_run.py`.
 
 ### GigaAM-v4 (0.9.21)
 
