@@ -97,23 +97,23 @@ CUDA:
 
 | card, GB | `q4tp`, tok/s | `q4tp`, without drafts | `q4tp`, first word | `q4tp`, card memory used, GB | `q2tp`, tok/s | `q2tp`, without drafts | `q2tp`, first word | `q2tp`, card memory used, GB |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 96 | **119** | 67.1 | 0.71 s | 86.4 | **144** | 85.4 | 0.72 s | 60.1 |
+| 96 | **125** | 67.1 | 0.70 s | 86.5 | **155** | 85.4 | 0.70 s | 60.1 |
 | 48 | **54.6** | 38.4 | 1.8 s | 43.2 | **75.0** | 51.1 | 1.2 s | 47.2 |
 | 24 | **24.2** | 23.9 | 4.7 s | 23.2 | **39.8** | 34.5 | 3.7 s | 23.7 |
 | 16 | **17.5** | 17.5 | 4.9 s | 15.2 | **27.1** | 27.2 | 4.0 s | 15.6 |
 | 12 | – | – | – | – | **21.2** | 21.6 | 4.1 s | 11.6 |
 
-1,084 tokens in, up to 256 out, one conversation, greedy, the Engram tables in memory; the first word includes reading the prompt. Long prompts on 96 GB: 25,196 tokens in 17.0 s with `q4tp`. cortiq 0.9.71: on 96 GB `q4tp` without drafts and all of `q2tp`, and the table by kind of text; the other figures are from 0.9.69. By kind of text:
+1,084 tokens in, up to 256 out, one conversation, greedy, the Engram tables in memory; the first word includes reading the prompt. Long prompts on 96 GB: 25,196 tokens in 17.0 s with `q4tp`. The 96 GB row, the conversations below and the table by kind of text are from cortiq 0.9.72 (without drafts 0.9.71), the other figures from 0.9.69. By kind of text:
 
 | `q4tp`, 96 GB | sampled at 0.9, tok/s | without drafts |
 |---|---:|---:|
-| a story | **64.3** | 69.9 |
-| Russian prose | **68.7** | 69.8 |
-| Chinese prose | **55.1** | 70.3 |
-| a calculation | **139** | 70.5 |
-| new code | **107** | 70.1 |
-| code to print again with a change | **208** | 67.6 |
-| a summary of a long text | **102** | 56.4 |
+| a story | **72.0** | 69.9 |
+| Russian prose | **75.8** | 69.8 |
+| Chinese prose | **66.4** | 70.3 |
+| a calculation | **145** | 70.5 |
+| new code | **118** | 70.1 |
+| code to print again with a change | **214** | 67.6 |
+| a summary of a long text | **112** | 56.4 |
 
 Vulkan:
 
@@ -126,7 +126,7 @@ Vulkan:
 
 The same prompt and answer length, greedy, no drafts. The memory column is the whole card's use.
 
-On 96 GB through CUDA one, two, three and four conversations get 119, 134, 146, 124 tok/s together with `q4tp` and 143, 114, 132, 110 with `q2tp`, sampled at 0.9. On Vulkan `q2tp` gives 45, 46, 45, 43. A long prompt goes on in shorter pieces while another conversation waits for room on the card.
+On 96 GB through CUDA one, two, three and four conversations get 114, 140, 161, 159 tok/s together with `q4tp` and 133, 151, 170, 166 with `q2tp`, sampled at 0.9. On Vulkan `q2tp` gives 45, 46, 45, 43. A long prompt goes on in shorter pieces while another conversation waits for room on the card.
 
 | | the original weights | `q4tp` | `q2tp` |
 |---|---:|---:|---:|
