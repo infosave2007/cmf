@@ -84,9 +84,10 @@ pub struct Tower {
     pool: Option<Arc<Pool>>,
 }
 
-/// Whether `model` is a GLM-5.4 or a Hy4-flash file with its vision tower.
+/// Whether `model` is a GLM-5.4, a Hy4-flash or a Ling-3.3-flash file with its vision tower.
 pub fn has_vision(model: &CmfModel) -> bool {
     crate::hy4_vision::has_vision(model)
+        || crate::ling3_vision::has_vision(model)
         || model.header.arch.arch_name == "glm_loop" && model.tensor("vision.patch_embed.proj.weight").is_some()
 }
 
@@ -398,10 +399,11 @@ impl Tower {
     }
 }
 
-/// The tower of either family.
+/// The tower of a family.
 enum Eyes {
     Glm(Tower),
     Hy4(crate::hy4_vision::Tower),
+    Ling(crate::ling3_vision::Tower),
 }
 
 impl Eyes {
@@ -410,6 +412,7 @@ impl Eyes {
         match self {
             Eyes::Glm(t) => (t.out, t.ids, "GLM-5.4"),
             Eyes::Hy4(t) => (t.out, t.ids, "Hy4-flash"),
+            Eyes::Ling(t) => (t.out, t.ids, "Ling-3.3-flash"),
         }
     }
 
@@ -429,6 +432,11 @@ impl Eyes {
                 // a row of cells ends with the newline
                 Ok((t.forward(&patches, gh, gw), gh / t.cells, gw / t.cells + 1))
             }
+            Eyes::Ling(t) => {
+                let most = budget("CMF_LING_IMAGE_TOKENS", 2048).saturating_mul(t.cell());
+                let (patches, gh, gw) = t.patches(img, most.min(max_pixels.unwrap_or(usize::MAX)))?;
+                Ok(t.forward(&patches, gh, gw))
+            }
         }
     }
 }
@@ -441,9 +449,12 @@ fn tower_of(model: &Arc<CmfModel>) -> Result<Arc<Eyes>, String> {
         return Ok(t.clone());
     }
     let t0 = std::time::Instant::now();
-    let t = Arc::new(match crate::hy4_vision::has_vision(model) {
-        true => Eyes::Hy4(crate::hy4_vision::Tower::load(model)?),
-        false => Eyes::Glm(Tower::load(model)?),
+    let t = Arc::new(if crate::hy4_vision::has_vision(model) {
+        Eyes::Hy4(crate::hy4_vision::Tower::load(model)?)
+    } else if crate::ling3_vision::has_vision(model) {
+        Eyes::Ling(crate::ling3_vision::Tower::load(model)?)
+    } else {
+        Eyes::Glm(Tower::load(model)?)
     });
     tracing::info!("{} vision: tower loaded in {:.2} s", t.marks().2, t0.elapsed().as_secs_f64());
     *g = Some((model.uid(), t.clone()));
@@ -535,8 +546,10 @@ pub fn prepare(
         rows.extend(got);
         ids.extend(tok.encode(after));
     }
-    let places = places(ids.len(), &grids);
-    Ok(Prepared { token_ids: ids, media: Some(Arc::new(Media { spans, rows, places })) })
+    // Ling's pictures lie around their moment
+    let centred = matches!(*tower, Eyes::Ling(_));
+    let places = if centred { crate::ling3::places(ids.len(), &grids) } else { places(ids.len(), &grids) };
+    Ok(Prepared { token_ids: ids, media: Some(Arc::new(Media { spans, rows, places, centred })) })
 }
 
 #[cfg(test)]

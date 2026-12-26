@@ -1659,6 +1659,13 @@ mod tests {
             serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(args["q"], "rust");
         assert_eq!(args["n"], 5);
+        // Ling-3.3 puts each on a line of its own, and a call without arguments is a name; a value's own lines stay
+        let text = "I will.\n<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>a\n b\n</arg_value>\n<arg_key>days</arg_key>\n<arg_value>2</arg_value>\n</tool_call>\n<tool_call>get_weather\n</tool_call>";
+        let (plain, calls) = extract_tool_calls(text, Some(&tools));
+        assert_eq!((plain.trim(), calls.len()), ("I will.", 2));
+        let args = |i: usize| -> Value { serde_json::from_str(calls[i]["function"]["arguments"].as_str().unwrap()).unwrap() };
+        assert_eq!(args(0), serde_json::json!({"city": "a\n b\n", "days": 2}));
+        assert_eq!(args(1), serde_json::json!({}));
         // a broken block stays text
         let (plain, calls) = extract_tool_calls(
             "<tool_call>lookup<arg_key>q</arg_key>rust</tool_call>",

@@ -1664,8 +1664,9 @@ pub(crate) async fn prepare_chat(
         let think_tokens = state.tokenizer.encode("<think>");
         sampler_config.suppress_tokens.extend(think_tokens.first().filter(|_| think_tokens.len() == 1));
         sampler_config.suppress_tokens.extend(["<think:opensource>", "</think:opensource>"].iter().filter_map(|t| state.tokenizer.token_to_id(t)));
-        // GLM-5.4's template closes the block itself. A second closer after a sentence of thought reached the stream as text.
-        if state.runtime.model().arch().arch_name == "glm_loop" {
+        // The templates of GLM-5.4 and Ling-3.3-flash close the block themselves. A second closer after a sentence of thought reached
+        // the stream as text.
+        if cortiq_engine::glm_loop::runs(&state.runtime.model().arch().arch_name) {
             sampler_config.suppress_tokens.extend(state.tokenizer.token_to_id("</think>"));
         }
     }
@@ -1805,7 +1806,7 @@ pub(crate) async fn prepare_chat(
     } else {
         None
     };
-    // A GLM-5.4 or Hy4-flash file with image parts in the request.
+    // A GLM-5.4, Hy4-flash or Ling-3.3-flash file with image parts in the request.
     let glm_messages = if cortiq_engine::glm_loop_vision::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
         match cortiq_engine::glm_loop_vision::has_media(&messages) {
@@ -3156,13 +3157,13 @@ fn prompt_ends_in_think(tok: &cortiq_engine::tokenizer::Tokenizer, ids: &[u32]) 
     THINK_PAIRS.iter().any(|&(open, _)| trimmed.ends_with(open))
 }
 
-/// Where the reasoning of GLM-5.4, Hy4-flash and NemoChonk is closed if it is still open, and with which token: a quarter of the answer's
+/// Where the reasoning of GLM-5.4, Ling-3.3-flash, Hy4-flash and NemoChonk is closed if it is still open, and with which token: a quarter of the answer's
 /// budget (at most 4,096 tokens) is left for the answer itself, which would otherwise be empty. `.1`: the token with which the
 /// answer opens its reasoning, where the prompt has not.
 fn think_limit(state: &AppState, ids: &[u32], max_tokens: usize) -> Option<((u32, usize), Option<u32>)> {
     let opened = prompt_ends_in_think(&state.tokenizer, ids);
     let (open, close) = match state.runtime.model().arch().arch_name.as_str() {
-        "glm_loop" if opened => THINK_PAIRS[0],
+        name if opened && cortiq_engine::glm_loop::runs(name) => THINK_PAIRS[0],
         "hy_v4_flash" if opened => ("<think:opensource>", "</think:opensource>"),
         "mistral_large5" => THINK_PAIRS[1],
         _ => return None,

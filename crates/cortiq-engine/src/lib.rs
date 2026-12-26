@@ -43,6 +43,8 @@ pub(crate) mod glm_loop_talks;
 pub mod glm_loop_vision;
 pub mod host_gemm;
 pub mod hy4;
+pub mod ling3;
+pub mod ling3_vision;
 pub mod hy4_vision;
 pub mod maxwell;
 pub mod nemochonk;

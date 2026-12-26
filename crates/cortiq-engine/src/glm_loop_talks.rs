@@ -5,7 +5,7 @@ use crate::glm_loop::{Cfg, Globals, Layer, Media, No};
 use crate::pool::Pool;
 use std::collections::HashMap;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -209,8 +209,12 @@ pub(crate) struct Step {
     pub want: usize,
     pub rows: Vec<f32>,
     pub cs: Vec<f32>,
+    /// It ends a prompt, and the model has a state no position keeps: the conversation will want to come back here.
+    pub mark: bool,
     /// Set once nobody waits for it.
     pub stop: Option<Arc<AtomicBool>>,
+    /// Of a short prompt that does not wait for the end of another one's long pass: it goes with the steps, between two layers.
+    pub aside: bool,
 }
 
 /// Why a pass has ended before its last layer: nobody waits for any of its prompts any more.
@@ -285,6 +289,8 @@ struct Inner<A, R> {
     busy: bool,
     /// When the last pass was through.
     ended: Option<Instant>,
+    /// The rows of the pass that runs, or of the last one.
+    running: usize,
     tickets: u64,
     most: usize,
 }
@@ -408,7 +414,7 @@ impl<A: Asks, R> Queue<A, R> {
 
     fn with<T>(&self, f: impl FnOnce(&mut Inner<A, R>) -> T) -> T {
         let mut q = self.inner.lock().unwrap();
-        f(q.get_or_insert_with(|| Inner { waiting: Vec::new(), done: HashMap::new(), recent: Vec::new(), pass: Duration::from_millis(5), busy: false, ended: None, tickets: 0, most: usize::MAX }))
+        f(q.get_or_insert_with(|| Inner { waiting: Vec::new(), done: HashMap::new(), recent: Vec::new(), pass: Duration::from_millis(5), busy: false, ended: None, running: 0, tickets: 0, most: usize::MAX }))
     }
 
     /// `most`: the rows of a pass.
@@ -424,21 +430,46 @@ impl<A: Asks, R> Queue<A, R> {
     }
 
     pub fn turn(&self, ticket: u64) -> Turn<R> {
+        self.turn_beside(ticket, usize::MAX).unwrap_or(Turn::Lead)
+    }
+
+    /// [`Self::turn`]. None: a pass of more than `most` rows runs without it, and it is no longer among those that wait.
+    pub fn turn_beside(&self, ticket: u64, most: usize) -> Option<Turn<R>> {
         loop {
             let left = match self.with(|q| {
                 if let Some(d) = q.done.remove(&ticket) {
-                    return Err(d);
+                    return Err(Some(Turn::Done(d)));
+                }
+                if q.busy && q.running > most {
+                    if let Some(i) = q.waiting.iter().position(|w| w.0 == ticket) {
+                        q.waiting.remove(i);
+                        return Err(None);
+                    }
                 }
                 Ok(if q.busy { NAP * 5 } else { q.left(self.prompts, (self.talks)()) })
             }) {
-                Err(d) => return Turn::Done(d),
+                Err(d) => return d,
                 Ok(l) => l,
             };
             if left.is_zero() {
-                return Turn::Lead;
+                return Some(Turn::Lead);
             }
             self.nap(left.min(NAP * 5));
         }
+    }
+
+    /// A pass of more than `most` rows runs.
+    pub fn long(&self, most: usize) -> bool {
+        self.with(|q| q.busy && q.running > most)
+    }
+
+    /// Those of a pass that has not taken them: they are told so.
+    fn refuse(&self, tickets: impl Iterator<Item = u64>) {
+        self.with(|q| {
+            q.busy = false;
+            tickets.for_each(|t| drop(q.done.insert(t, Err(No::Busy))));
+        });
+        self.bell.notify_all();
     }
 
     pub fn nap(&self, t: Duration) {
@@ -494,7 +525,9 @@ impl<A: Asks, R> Queue<A, R> {
                 }
             }
             q.waiting = rest;
-            q.busy |= !out.is_empty();
+            if !out.is_empty() {
+                (q.busy, q.running) = (true, rows);
+            }
             out
         })
     }
@@ -584,24 +617,90 @@ fn failed<S: Stack>(d: &mut S, e: &str, seqs: impl Iterator<Item = u64>) {
 
 /// The steps that wait, those of several conversations in one pass.
 pub(crate) fn pass<S: Stack>(d: &mut S, m: &Model) {
-    go(d, m, &STEPS, STEPS.take(STEP, |_| true));
+    let batch = STEPS.take(STEP, |_| true);
+    let mut room = Room::new(d.seats());
+    // a prompt that comes in between takes nobody's seat
+    let (batch, late): (Vec<_>, Vec<_>) = batch.into_iter().partition(|(_, s)| !s.aside || room.for_one(s));
+    ASIDE.fetch_add(batch.iter().filter(|(_, s)| s.aside).count() as u64, Ordering::Relaxed);
+    go(d, m, &STEPS, batch);
+    if !late.is_empty() {
+        STEPS.refuse(late.iter().map(|l| l.0));
+    }
+}
+
+/// Parts of short prompts that were read between two layers of a longer one, since the start.
+pub(crate) static ASIDE: AtomicU64 = AtomicU64::new(0);
+
+/// Short prompts that are read beside a long one's pass now.
+static BESIDE: AtomicUsize = AtomicUsize::new(0);
+
+/// Those that `may` go in one pass of prompts: short ones that would not wait for a long one do not go with others either.
+fn apart(mut may: impl FnMut(&Step) -> bool) -> impl FnMut(&Step) -> bool {
+    let mut first = None;
+    move |s| first.is_none_or(|aside| aside == s.aside) && may(s) && *first.get_or_insert(s.aside) == s.aside
+}
+
+/// Until it is dropped one of [`BESIDE`].
+struct Beside;
+
+impl Beside {
+    fn begin() -> Self {
+        BESIDE.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        BESIDE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Between two layers of a prompt when steps are due: they run, and short prompts go on for as long as the prompt itself has
+/// since `since`, the end of the last such stop.
+pub(crate) fn between<S: Stack>(d: &mut S, m: &Model, since: &mut Instant) {
+    let (worked, t0) = (since.elapsed().min(Duration::from_secs(1)), Instant::now());
+    pass(d, m);
+    while BESIDE.load(Ordering::Relaxed) > 0 && t0.elapsed() < worked {
+        if STEPS.due(usize::MAX) {
+            pass(d, m);
+        } else {
+            STEPS.nap(NAP);
+        }
+    }
+    *since = Instant::now();
+}
+
+/// The seats for the prompts of a pass, one prompt after another.
+struct Room<'a> {
+    seats: &'a Seats,
+    /// The seats and positions of those before.
+    more: (usize, usize),
+}
+
+impl<'a> Room<'a> {
+    fn new(seats: &'a Seats) -> Self {
+        Self { seats, more: (0, 0) }
+    }
+
+    /// Nobody who is being answered makes room for a prompt, a new one or one that goes on with a talk: it waits.
+    fn for_one(&mut self, s: &Step) -> bool {
+        if s.pos0 > 0 && !self.seats.short(s.seq, s.end) {
+            return true;
+        }
+        let room = !self.seats.crowded(s.seq, s.end, self.more);
+        if room {
+            self.more = (self.more.0 + 1, self.more.1 + self.seats.wish(s.end));
+        }
+        room
+    }
 }
 
 /// The prompts that wait, as many together as a pass takes. False: whoever waits has to wait for a seat.
 fn read<S: Stack>(d: &mut S, m: &Model) -> bool {
-    let (rows, mut more) = (d.rows(), (0, 0));
-    let seats = d.seats();
-    let batch = READS.take(rows, |s| {
-        if s.pos0 > 0 && !seats.short(s.seq, s.end) {
-            return true;
-        }
-        // nobody who is being answered makes room for a prompt, a new one or one that goes on with a talk: it waits
-        let room = !seats.crowded(s.seq, s.end, more);
-        if room {
-            more = (more.0 + 1, more.1 + seats.wish(s.end));
-        }
-        room
-    });
+    let rows = d.rows();
+    let mut room = Room::new(d.seats());
+    let batch = READS.take(rows, apart(|s| room.for_one(s)));
     let some = !batch.is_empty();
     READING.lock().unwrap().extend(batch.iter().map(|b| b.1.seq));
     go(d, m, &READS, batch);
@@ -701,11 +800,14 @@ impl<S: Stack> Card<S> {
 
     /// `s` in one of the passes of `q`, with whoever waits as well.
     fn ask(&self, q: &Queue, m: &Model, s: Step, most: usize) -> Said {
+        let long = if q.prompts && s.aside { SHORT } else { usize::MAX };
         let ticket = q.put(s, most);
         let mut seated = true;
         loop {
-            if let Turn::Done(said) = q.turn(ticket) {
-                return said;
+            match q.turn_beside(ticket, long) {
+                Some(Turn::Done(said)) => return said,
+                Some(Turn::Lead) => {}
+                None => return Err(No::Busy),
             }
             if stopped() && q.withdraw(ticket) {
                 return Err(No::Left);
@@ -741,18 +843,22 @@ impl<S: Stack> Card<S> {
             return Err(No::Card);
         }
         let cfg = m.cfg;
-        let step = |ids: &[u32], pos0: usize, end: usize, want: usize| {
+        let all = ids.len();
+        let step = |ids: &[u32], pos0: usize, end: usize, want: usize, aside: bool| {
             let n = ids.len();
-            let mut s = Step { seq, pos0, n, first: ids[0], end, want, rows: vec![0.0; n * cfg.dim], cs: vec![0.0; n * cfg.rope], stop: stop_flag() };
+            let mark = cfg.kda.is_some() && want == 1 && all > 1;
+            let mut s = Step { seq, pos0, n, first: ids[0], end, want, mark, rows: vec![0.0; n * cfg.dim], cs: vec![0.0; n * cfg.rope], stop: stop_flag(), aside };
             crate::glm_loop::enter(m.g, cfg, ids, pos0, m.pics, &mut s.rows, &mut s.cs);
             s
         };
         let (mut at, end, mut lost) = (0, pos0 + ids.len(), 0);
         let _reads = Reads(seq);
+        // a short prompt does not wait for the end of another one's long pass
+        let (mut aside, mut beside) = (talks() > 1 && all <= SHORT, None);
         while at < ids.len() {
             let left = ids.len() - at;
             if left <= STEP {
-                match self.ask(&STEPS, m, step(&ids[at..], pos0 + at, end, want), STEP) {
+                match self.ask(&STEPS, m, step(&ids[at..], pos0 + at, end, want, false), STEP) {
                     Ok(l) => {
                         if want > 0 {
                             *logits = l;
@@ -775,16 +881,29 @@ impl<S: Stack> Card<S> {
                 tracing::error!("{}: {end} positions, and the card has room for {ctx}", S::NAME);
                 return Err(No::Failed);
             }
+            if aside && READS.long(SHORT) {
+                beside.get_or_insert_with(Beside::begin);
+                let n = STEP.min(left - STEP);
+                match self.ask(&STEPS, m, step(&ids[at..at + n], pos0 + at, end, 0, true), STEP) {
+                    Ok(_) => at += n,
+                    // all seats are somebody's: it waits like the others
+                    Err(No::Busy) => (aside, beside) = (false, None),
+                    Err(No::Seat) if pos0 == 0 && lost < 8 => (at, lost) = (0, lost + 1),
+                    Err(e) => return Err(e),
+                }
+                continue;
+            }
             // the rows with logits stay together
             let n = if left <= rows { left } else { rows.min(left - STEP) };
             let want = if n == left { want } else { 0 };
-            match self.ask(&READS, m, step(&ids[at..at + n], pos0 + at, end, want), rows) {
+            match self.ask(&READS, m, step(&ids[at..at + n], pos0 + at, end, want, aside), rows) {
                 Ok(l) => {
                     at += n;
                     if want > 0 {
                         *logits = l;
                     }
                 }
+                Err(No::Busy) => {}
                 // another one has taken its seat between two parts: from the start again
                 Err(No::Seat) if pos0 == 0 && lost < 8 => (at, lost) = (0, lost + 1),
                 Err(e) => return Err(e),
@@ -985,7 +1104,7 @@ mod tests {
     #[test]
     fn a_pass_goes_on_while_somebody_waits_for_it() {
         let [a, b] = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
-        let step = |seq, stop: Option<&Arc<AtomicBool>>| (seq, Step { seq, pos0: 0, n: 9, first: 0, end: 9, want: 1, rows: Vec::new(), cs: Vec::new(), stop: stop.cloned() });
+        let step = |seq, stop: Option<&Arc<AtomicBool>>| (seq, Step { seq, pos0: 0, n: 9, first: 0, end: 9, want: 1, rows: Vec::new(), cs: Vec::new(), mark: false, stop: stop.cloned(), aside: false });
         let two = [step(1, Some(&a)), step(2, Some(&b))];
         a.store(true, Ordering::Relaxed);
         assert!(!all_left(&two), "the second one still waits");
@@ -998,7 +1117,7 @@ mod tests {
     #[test]
     fn short_prompts_go_first_and_together() {
         let q: Queue = Queue::new(true, || 4);
-        let ask = |seq: u64, n: usize| q.put(Step { seq, pos0: 0, n, first: 0, end: n, want: 1, rows: Vec::new(), cs: Vec::new(), stop: None }, 2048);
+        let ask = |seq: u64, n: usize| q.put(Step { seq, pos0: 0, n, first: 0, end: n, want: 1, rows: Vec::new(), cs: Vec::new(), mark: false, stop: None, aside: false }, 2048);
         let long = ask(1, 2048);
         let short = [ask(2, 60), ask(3, 900), ask(4, 30)];
         let who = |b: &[(u64, Step)]| b.iter().map(|b| b.0).collect::<Vec<_>>();
@@ -1013,10 +1132,49 @@ mod tests {
         assert!(!q.withdraw(long));
     }
 
+    #[test]
+    fn a_short_prompt_leaves_the_queue_of_a_long_pass() {
+        let q: Queue = Queue::new(true, || 4);
+        let ask = |seq: u64, n: usize| q.put(Step { seq, pos0: 0, n, first: 0, end: n, want: 1, rows: Vec::new(), cs: Vec::new(), mark: false, stop: None, aside: true }, 2048);
+        let with = ask(1, 900);
+        assert!(!q.long(SHORT), "nothing runs yet");
+        let batch = q.take(2048, |_| true);
+        assert!(q.long(SHORT) && !q.long(900));
+        let late = ask(2, 60);
+        assert!(q.turn_beside(late, SHORT).is_none(), "it waits for the end of the long pass");
+        assert!(!q.withdraw(late), "it still waits there");
+        q.give(batch.iter().map(|(t, s)| (*t, s.seq, Ok(vec![1.0]))).collect(), NAP);
+        assert!(matches!(q.turn_beside(with, SHORT), Some(Turn::Done(Ok(_)))), "the one that was in the pass has its answer");
+        // beside a pass of short ones it stays
+        let one = ask(3, 60);
+        let batch = q.take(2048, |_| true);
+        let two = ask(4, 60);
+        assert!(!q.long(SHORT));
+        q.give(batch.iter().map(|(t, s)| (*t, s.seq, Ok(Vec::new()))).collect(), NAP);
+        assert!(matches!(q.turn(one), Turn::Done(Ok(_))) && q.withdraw(two));
+        // a long one goes in a pass of its own, after those that wait or, when it has waited too long, before them
+        let step = |seq, n, aside| Step { seq, pos0: 0, n, first: 0, end: n, want: 1, rows: Vec::new(), cs: Vec::new(), mark: false, stop: None, aside };
+        for (seq, n, aside) in [(6, 1500, false), (7, 50, true), (8, 70, true)] {
+            q.put(step(seq, n, aside), 2048);
+        }
+        let who = |b: &[(u64, Step)]| b.iter().map(|b| b.1.seq).collect::<Vec<_>>();
+        let batch = q.take(2048, apart(|_| true));
+        assert_eq!(who(&batch), [7, 8]);
+        q.give(batch.iter().map(|(t, s)| (*t, s.seq, Ok(Vec::new()))).collect(), NAP);
+        let batch = q.take(2048, apart(|_| true));
+        assert_eq!(who(&batch), [6]);
+        q.give(batch.iter().map(|(t, s)| (*t, s.seq, Ok(Vec::new()))).collect(), NAP);
+        // told that there is no seat for it
+        let three = ask(5, 8);
+        let batch = q.take(2048, |_| true);
+        q.refuse(batch.iter().map(|b| b.0));
+        assert!(!q.runs() && matches!(q.turn(three), Turn::Done(Err(No::Busy))));
+    }
+
     /// One conversation waits while the card runs the other's step: at the end of that pass it waits a little for the other one.
     #[test]
     fn a_step_waits_for_those_of_the_last_pass() {
-        let step = |seq| Step { seq, pos0: 0, n: 1, first: 0, end: 1, want: 1, rows: Vec::new(), cs: Vec::new(), stop: None };
+        let step = |seq| Step { seq, pos0: 0, n: 1, first: 0, end: 1, want: 1, rows: Vec::new(), cs: Vec::new(), mark: false, stop: None, aside: false };
         let ago = |ms| Instant::now().checked_sub(Duration::from_millis(ms)).unwrap();
         let q = |ended: u64| Inner::<Step, Vec<f32>> {
             waiting: vec![(1, ago(90), step(1))],
@@ -1025,6 +1183,7 @@ mod tests {
             pass: Duration::from_millis(100),
             busy: false,
             ended: Some(ago(ended)),
+            running: 1,
             tickets: 1,
             most: 8,
         };
@@ -1041,7 +1200,7 @@ mod tests {
         static CARD: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         let one = |seq: u64| {
             for p in 0..20usize {
-                let t = Q.put(Step { seq, pos0: p, n: 1, first: 0, end: p + 1, want: 1, rows: Vec::new(), cs: Vec::new(), stop: None }, 8);
+                let t = Q.put(Step { seq, pos0: p, n: 1, first: 0, end: p + 1, want: 1, rows: Vec::new(), cs: Vec::new(), mark: false, stop: None, aside: false }, 8);
                 loop {
                     if let Turn::Done(s) = Q.turn(t) {
                         assert_eq!(s, Ok(Vec::new()));
@@ -1075,7 +1234,7 @@ mod tests {
         static CARD: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         let one = |seq: u64| {
             for p in 0..60usize {
-                let t = Q.put(Step { seq, pos0: p, n: 1 + (seq as usize + p) % 2, first: 0, end: p + 2, want: 1, rows: vec![seq as f32], cs: Vec::new(), stop: None }, 8);
+                let t = Q.put(Step { seq, pos0: p, n: 1 + (seq as usize + p) % 2, first: 0, end: p + 2, want: 1, rows: vec![seq as f32], cs: Vec::new(), mark: false, stop: None, aside: false }, 8);
                 let said = loop {
                     match Q.turn(t) {
                         Turn::Done(s) => break s,

@@ -554,7 +554,7 @@ fn moe_topk(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_ind
         ws[e] = s;
         wvec[e] = select(l + b, s + b, bis);
     }
-    workgroupBarrier();
+    workgroupBarrier();//groups
 
     var chosen: array<u32, 16>;
     var cw: array<f32, 16>;

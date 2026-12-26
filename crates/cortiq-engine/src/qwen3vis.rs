@@ -31,8 +31,6 @@ use crate::pool::Pool;
 use cortiq_core::CmfModel;
 use std::sync::Arc;
 
-/// Side of the learned position grid (2304 entries).
-const GRID_SIDE: usize = 48;
 const EPS: f64 = 1e-6;
 
 struct Block {
@@ -66,7 +64,7 @@ struct Merger {
 pub struct VisionTower {
     patch: Proj, // [hidden, in·t·p·p] — the conv is a linear per patch
     patch_b: Vec<f32>,
-    pos: Vec<f32>, // [GRID_SIDE², hidden]
+    pos: Vec<f32>, // [a square grid, hidden]
     blocks: Vec<Block>,
     merger: Merger,
     deepstack: Vec<Merger>,
@@ -83,6 +81,8 @@ pub struct VisionTower {
     /// attention on `gpu::dit_attention` — SenseNova-Loop's tower
     /// ([`VisionTower::from_cmf_device`]); MiniMax-H3 keeps the host path.
     device: bool,
+    /// Layers on the device at a time: beside a model that fills the card a few go through the room it leaves.
+    pub(crate) run: usize,
 }
 
 fn layer_norm(x: &[f32], w: &[f32], b: &[f32], dst: &mut [f32]) {
@@ -157,15 +157,14 @@ fn softmax_inplace(row: &mut [f32]) {
 }
 
 impl Merger {
-    fn load(model: &Arc<CmfModel>, prefix: &str, post_shuffle: bool) -> Result<Self, String> {
-        let f = |n: &str| crate::dit::cmf_f32(model, n);
+    fn load(from: &Source, prefix: &str, post_shuffle: bool) -> Result<Self, String> {
         Ok(Self {
-            n_w: f(&format!("{prefix}.norm.weight"))?,
-            n_b: f(&format!("{prefix}.norm.bias"))?,
-            fc1: Proj::from_model(model, &format!("{prefix}.linear_fc1.weight"))?,
-            fc1_b: f(&format!("{prefix}.linear_fc1.bias"))?,
-            fc2: Proj::from_model(model, &format!("{prefix}.linear_fc2.weight"))?,
-            fc2_b: f(&format!("{prefix}.linear_fc2.bias"))?,
+            n_w: from.f(&format!("{prefix}.norm.weight"))?,
+            n_b: from.f(&format!("{prefix}.norm.bias"))?,
+            fc1: from.proj(&format!("{prefix}.linear_fc1.weight"))?,
+            fc1_b: from.f(&format!("{prefix}.linear_fc1.bias"))?,
+            fc2: from.proj(&format!("{prefix}.linear_fc2.weight"))?,
+            fc2_b: from.f(&format!("{prefix}.linear_fc2.bias"))?,
             post_shuffle,
         })
     }
@@ -202,9 +201,9 @@ impl Merger {
                 );
             }
         }
-        let mut h = vec![0f32; groups * merge_dim];
+        let mut h = vec![0f32; groups * self.fc1.rows()];
         self.fc1.matmat(&buf, groups, &mut h, pool);
-        for r in h.chunks_exact_mut(merge_dim) {
+        for r in h.chunks_exact_mut(self.fc1.rows()) {
             for (v, &b) in r.iter_mut().zip(&self.fc1_b) {
                 *v = gelu_exact(*v + b);
             }
@@ -221,57 +220,83 @@ impl Merger {
     }
 }
 
+/// Where a tower comes from: a file, the names its tensors have there, and whether its matrices are wanted as f32.
+struct Source<'a> {
+    model: &'a Arc<CmfModel>,
+    name: &'a dyn Fn(&str) -> String,
+    floats: bool,
+}
+
+impl Source<'_> {
+    fn f(&self, n: &str) -> Result<Vec<f32>, String> {
+        crate::dit::cmf_f32(self.model, &(self.name)(n))
+    }
+
+    fn proj(&self, n: &str) -> Result<Proj, String> {
+        let name = (self.name)(n);
+        if !self.floats {
+            return Proj::from_model(self.model, &name);
+        }
+        // a convolution's kernel may be stored as its source 5-D `[hidden, in, t, p, p]`: a linear over the flattened patch
+        let cols = self.model.tensor(&name).ok_or_else(|| format!("missing tensor {name}"))?.shape.iter().skip(1).product();
+        Ok(Proj::f32(crate::dit::cmf_f32(self.model, &name)?, cols))
+    }
+}
+
 impl VisionTower {
     pub fn from_cmf(model: &Arc<CmfModel>) -> Result<Self, String> {
-        let cfg: serde_json::Value = serde_json::from_slice(
-            model
-                .tensor_bytes("vis.config_json")
-                .map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| format!("vis.config_json: {e}"))?;
+        Self::load(&Self::config(model)?, &Source { model, name: &|n| format!("vis.{n}"), floats: false })
+    }
+
+    /// The tower with f32 matrices for the device GEMM and the device
+    /// attention (each falls back to the host when refused).
+    pub fn from_cmf_device(model: &Arc<CmfModel>) -> Result<Self, String> {
+        Self::named_device(model, &Self::config(model)?, &|n| format!("vis.{n}"))
+    }
+
+    /// [`Self::from_cmf_device`] of a file with another place for the tower's settings and other names for its tensors.
+    pub(crate) fn named_device(model: &Arc<CmfModel>, cfg: &serde_json::Value, name: &dyn Fn(&str) -> String) -> Result<Self, String> {
+        Ok(Self { device: true, ..Self::load(cfg, &Source { model, name, floats: true })? })
+    }
+
+    fn config(model: &Arc<CmfModel>) -> Result<serde_json::Value, String> {
+        serde_json::from_slice(model.tensor_bytes("vis.config_json").map_err(|e| e.to_string())?).map_err(|e| format!("vis.config_json: {e}"))
+    }
+
+    fn load(cfg: &serde_json::Value, from: &Source) -> Result<Self, String> {
         let u = |k: &str, d: usize| cfg[k].as_u64().map(|v| v as usize).unwrap_or(d);
         let n = u("depth", 27);
-        let f = |s: &str| crate::dit::cmf_f32(model, s);
         let mut blocks = Vec::with_capacity(n);
         for i in 0..n {
-            let p = format!("vis.blocks.{i}");
+            let f = |k: &str| from.f(&format!("blocks.{i}.{k}"));
+            let proj = |k: &str| from.proj(&format!("blocks.{i}.{k}"));
             blocks.push(Block {
-                n1_w: f(&format!("{p}.norm1.weight"))?,
-                n1_b: f(&format!("{p}.norm1.bias"))?,
-                n2_w: f(&format!("{p}.norm2.weight"))?,
-                n2_b: f(&format!("{p}.norm2.bias"))?,
-                qkv: Proj::from_model(model, &format!("{p}.attn.qkv.weight"))?,
-                qkv_b: f(&format!("{p}.attn.qkv.bias"))?,
-                proj: Proj::from_model(model, &format!("{p}.attn.proj.weight"))?,
-                proj_b: f(&format!("{p}.attn.proj.bias"))?,
-                fc1: Proj::from_model(model, &format!("{p}.mlp.linear_fc1.weight"))?,
-                fc1_b: f(&format!("{p}.mlp.linear_fc1.bias"))?,
-                fc2: Proj::from_model(model, &format!("{p}.mlp.linear_fc2.weight"))?,
-                fc2_b: f(&format!("{p}.mlp.linear_fc2.bias"))?,
+                n1_w: f("norm1.weight")?,
+                n1_b: f("norm1.bias")?,
+                n2_w: f("norm2.weight")?,
+                n2_b: f("norm2.bias")?,
+                qkv: proj("attn.qkv.weight")?,
+                qkv_b: f("attn.qkv.bias")?,
+                proj: proj("attn.proj.weight")?,
+                proj_b: f("attn.proj.bias")?,
+                fc1: proj("mlp.linear_fc1.weight")?,
+                fc1_b: f("mlp.linear_fc1.bias")?,
+                fc2: proj("mlp.linear_fc2.weight")?,
+                fc2_b: f("mlp.linear_fc2.bias")?,
             });
         }
         let deepstack_at: Vec<usize> = cfg["deepstack_visual_indexes"]
             .as_array()
             .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect())
             .unwrap_or_default();
-        let deepstack = (0..deepstack_at.len())
-            .map(|i| Merger::load(model, &format!("vis.deepstack.{i}"), true))
-            .collect::<Result<Vec<_>, _>>()?;
+        let deepstack = (0..deepstack_at.len()).map(|i| Merger::load(from, &format!("deepstack.{i}"), true)).collect::<Result<Vec<_>, _>>()?;
         let hidden = u("hidden_size", 1152);
         Ok(Self {
-            // The conv kernel may be stored as its source 5-D
-            // `[hidden, in, t, p, p]`: a linear over the flattened patch.
-            patch: match Proj::from_model(model, "vis.patch_embed.weight") {
-                Ok(p) => p,
-                Err(_) => Proj::f32(f("vis.patch_embed.weight")?, {
-                    let t = model.tensor("vis.patch_embed.weight").ok_or("vis.patch_embed.weight")?;
-                    t.shape.iter().skip(1).product()
-                }),
-            },
-            patch_b: f("vis.patch_embed.bias")?,
-            pos: f("vis.pos_embed.weight")?,
+            patch: from.proj("patch_embed.weight").or_else(|_| Source { floats: true, ..*from }.proj("patch_embed.weight"))?,
+            patch_b: from.f("patch_embed.bias")?,
+            pos: from.f("pos_embed.weight")?,
             blocks,
-            merger: Merger::load(model, "vis.merger", false)?,
+            merger: Merger::load(from, "merger", false)?,
             deepstack,
             deepstack_at,
             pool: Pool::from_env(),
@@ -283,31 +308,13 @@ impl VisionTower {
             temporal_patch: u("temporal_patch_size", 2),
             merge: u("spatial_merge_size", 2),
             device: false,
+            run: usize::MAX,
         })
     }
 
-    /// The tower with f32 matrices for the device GEMM and the device
-    /// attention (each falls back to the host when refused).
-    pub fn from_cmf_device(model: &Arc<CmfModel>) -> Result<Self, String> {
-        let mut t = Self::from_cmf(model)?;
-        let f32p = |name: &str, p: &Proj| -> Result<Proj, String> {
-            Ok(match p {
-                Proj::F32 { .. } => Proj::f32(crate::dit::cmf_f32(model, name)?, p.cols()),
-                Proj::Q(_) => Proj::f32(crate::dit::cmf_f32(model, name)?, p.cols()),
-            })
-        };
-        t.patch = f32p("vis.patch_embed.weight", &t.patch)?;
-        for (i, b) in t.blocks.iter_mut().enumerate() {
-            let p = format!("vis.blocks.{i}");
-            b.qkv = f32p(&format!("{p}.attn.qkv.weight"), &b.qkv)?;
-            b.proj = f32p(&format!("{p}.attn.proj.weight"), &b.proj)?;
-            b.fc1 = f32p(&format!("{p}.mlp.linear_fc1.weight"), &b.fc1)?;
-            b.fc2 = f32p(&format!("{p}.mlp.linear_fc2.weight"), &b.fc2)?;
-        }
-        t.merger.fc1 = f32p("vis.merger.linear_fc1.weight", &t.merger.fc1)?;
-        t.merger.fc2 = f32p("vis.merger.linear_fc2.weight", &t.merger.fc2)?;
-        t.device = true;
-        Ok(t)
+    /// The width of the merged rows.
+    pub(crate) fn out_rows(&self) -> usize {
+        self.merger.fc2.rows()
     }
 
     /// What the device takes for `n` patches: the encoder's resident f32 weights, the matrices the device GEMM
@@ -340,31 +347,33 @@ impl VisionTower {
     /// 2×2 merge blocks: `[h·w, hidden]` in the order the blocks see.
     fn positions(&self, h: usize, w: usize) -> Vec<f32> {
         let hd = self.hidden;
+        // the learned grid is square
+        let side = (self.pos.len() / hd).isqrt();
         let m = self.merge;
         let lin = |n: usize, i: usize| -> f64 {
             if n == 1 {
                 0.0
             } else {
-                i as f64 * (GRID_SIDE - 1) as f64 / (n - 1) as f64
+                i as f64 * (side - 1) as f64 / (n - 1) as f64
             }
         };
         let mut flat = vec![0f32; h * w * hd];
         for y in 0..h {
             let fy = lin(h, y);
             let y0 = fy as usize;
-            let y1 = (y0 + 1).min(GRID_SIDE - 1);
+            let y1 = (y0 + 1).min(side - 1);
             let dy = (fy - y0 as f64) as f32;
             for x in 0..w {
                 let fx = lin(w, x);
                 let x0 = fx as usize;
-                let x1 = (x0 + 1).min(GRID_SIDE - 1);
+                let x1 = (x0 + 1).min(side - 1);
                 let dx = (fx - x0 as f64) as f32;
                 let dst = &mut flat[(y * w + x) * hd..(y * w + x + 1) * hd];
                 for (idx, wt) in [
-                    (y0 * GRID_SIDE + x0, (1.0 - dy) * (1.0 - dx)),
-                    (y0 * GRID_SIDE + x1, (1.0 - dy) * dx),
-                    (y1 * GRID_SIDE + x0, dy * (1.0 - dx)),
-                    (y1 * GRID_SIDE + x1, dy * dx),
+                    (y0 * side + x0, (1.0 - dy) * (1.0 - dx)),
+                    (y0 * side + x1, (1.0 - dy) * dx),
+                    (y1 * side + x0, dy * (1.0 - dx)),
+                    (y1 * side + x1, dy * dx),
                 ] {
                     let src = &self.pos[idx * hd..(idx + 1) * hd];
                     for (d, &s) in dst.iter_mut().zip(src) {
@@ -568,6 +577,7 @@ impl VisionTower {
             }
             let mut ends: Vec<usize> = self.deepstack_at.iter().map(|&d| d + 1).collect();
             ends.push(self.blocks.len());
+            ends.extend((1..).map(|i| self.run.saturating_mul(i)).take_while(|&e| e < self.blocks.len()));
             ends.sort_unstable();
             ends.dedup();
             for (si, &end) in ends.iter().enumerate() {
@@ -620,6 +630,9 @@ impl VisionTower {
                 }
                 if let Some(k) = self.deepstack_at.iter().position(|&d| d + 1 == end) {
                     deep.push(self.deepstack[k].apply(&x, n, hd, merge_dim, pool));
+                }
+                if self.run < self.blocks.len() {
+                    crate::gpu::vision_release();
                 }
                 done = end;
             }

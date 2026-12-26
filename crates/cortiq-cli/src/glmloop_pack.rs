@@ -17,8 +17,11 @@
 //! weights, the loop gates, the vision tower) is stored bit for bit; the
 //! vocabulary edges are q8_2f, everything else is q4tp, and in the q2tp-v2
 //! file the routed experts' gate and up projections are 2-bit.
+//!
+//! Ling-3.3-flash (`ling3_pack`) goes the same way: a `Release` says what its
+//! tensors are called, what is kept as it is and what its header holds.
 
-use crate::convert::{Quant, SafeTensors, TensorMeta, open_safetensors, quantize_2d, to_f32, unpack_mxfp8_rowwise};
+use crate::convert::{Quant, SafeTensors, TensorMeta, open_safetensors, quantize_2d, to_f32, unpack_fp8_scale_inv, unpack_mxfp8_rowwise};
 use anyhow::{Context, anyhow, bail, ensure};
 use cortiq_core::format::{CmfHeader, CmfStreamWriter, TokenizerBundle};
 use cortiq_core::hash64;
@@ -34,7 +37,41 @@ pub fn detect(config: &Value) -> bool {
     config.get("model_type").and_then(|v| v.as_str()) == Some(ARCH_NAME)
 }
 
-fn read_json(p: &Path) -> anyhow::Result<Value> {
+/// What one of the checkpoints this packer reads differs in from another.
+pub(crate) struct Release {
+    pub arch: &'static str,
+    pub detect: fn(&Value) -> bool,
+    /// Whether `quantization_config` is the FP8 this release came in.
+    pub fp8: fn(&Value) -> bool,
+    /// A tensor's name in the release, how many layers there are → its part, its name in the file.
+    pub place: fn(&str, usize) -> Option<(What, String)>,
+    /// The part file a tensor's payload goes to, per codec asked for; `common` holds what every profile shares.
+    pub kinds_of: fn(&str) -> &'static [(&'static str, Quant)],
+    /// A tensor (by its name in the file) that is kept bit for bit.
+    pub verbatim: fn(&str, &TensorMeta) -> bool,
+    /// `text_config`'s name for the number of experts, and whether a layer has them.
+    pub experts: &'static str,
+    pub sparse: fn(&Value, usize) -> bool,
+    pub header: fn(&JoinOpts, &Value, usize, serde_json::Map<String, Value>) -> anyhow::Result<CmfHeader>,
+}
+
+const GLM: Release = Release {
+    arch: ARCH_NAME,
+    detect,
+    fp8: |q| q["quant_method"] == "mxfp8" && q["scale_fmt"] == "ue8m0" && q["weight_block_size"] == json!([1, 32]),
+    place,
+    kinds_of,
+    verbatim,
+    experts: "n_routed_experts",
+    sparse: |tc, l| tc["mlp_layer_types"][l] == "sparse",
+    header,
+};
+
+fn release_of(config: &Value, at: &Path) -> anyhow::Result<&'static Release> {
+    [&GLM, &crate::ling3_pack::LING].into_iter().find(|r| (r.detect)(config)).ok_or_else(|| anyhow!("{}: neither GLM-5.4 nor Ling-3.3-flash", at.display()))
+}
+
+pub(crate) fn read_json(p: &Path) -> anyhow::Result<Value> {
     serde_json::from_slice(&std::fs::read(p).with_context(|| p.display().to_string())?).with_context(|| p.display().to_string())
 }
 
@@ -198,6 +235,10 @@ fn values(f: &SafeTensors, m: &TensorMeta, scale: Option<(&SafeTensors, &TensorM
     match m.dtype.as_str() {
         "F8_E4M3" => {
             let (sf, sm) = scale.ok_or_else(|| anyhow!("{}: FP8 without its scales", m.name))?;
+            if sm.dtype == "F32" {
+                ensure!(m.shape.len() == 2, "{}: FP8 {:?}", m.name, m.shape);
+                return unpack_fp8_scale_inv(f.bytes(m), &to_f32("F32", sf.bytes(sm))?, m.shape[0], m.shape[1], 128);
+            }
             ensure!(m.shape.len() == 2 && sm.dtype == "U8", "{}: FP8 {:?} with {} scales", m.name, m.shape, sm.dtype);
             ensure!(sm.shape == [m.shape[0], m.shape[1] / 32], "{}: scales {:?} for {:?}", m.name, sm.shape, m.shape);
             unpack_mxfp8_rowwise(f.bytes(m), sf.bytes(sm), m.shape[0], m.shape[1])
@@ -219,14 +260,14 @@ type Packed = Vec<(&'static str, TensorDtype, Vec<u8>)>;
 pub fn part(src: &Path, config_dir: &Path, what: What, kinds: &[String], out: &Path) -> anyhow::Result<()> {
     let t0 = std::time::Instant::now();
     let config = read_json(&config_dir.join("config.json"))?;
-    ensure!(detect(&config), "{}: not a GLM-5.4 checkpoint", config_dir.display());
-    let q = &config["quantization_config"];
+    let rel = release_of(&config, config_dir)?;
+    let (arch, q) = (rel.arch, &config["quantization_config"]);
     ensure!(
-        q["quant_method"] == "mxfp8" && q["scale_fmt"] == "ue8m0" && q["weight_block_size"] == json!([1, 32]),
-        "glm_loop: this packer reads MXFP8 with 1x32 UE8M0 blocks, the config says {}",
-        json!({ "quant_method": q["quant_method"], "scale_fmt": q["scale_fmt"], "weight_block_size": q["weight_block_size"] })
+        (rel.fp8)(q),
+        "{arch}: not the FP8 this packer reads: {}",
+        json!({ "quant_method": q["quant_method"], "fmt": q["fmt"], "scale_fmt": q["scale_fmt"], "weight_block_size": q["weight_block_size"] })
     );
-    let n_layers = config["text_config"]["num_hidden_layers"].as_u64().ok_or_else(|| anyhow!("glm_loop: no num_hidden_layers"))? as usize;
+    let n_layers = config["text_config"]["num_hidden_layers"].as_u64().ok_or_else(|| anyhow!("{arch}: no num_hidden_layers"))? as usize;
 
     let mut paths: Vec<PathBuf> = std::fs::read_dir(src)?.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "safetensors")).collect();
     paths.sort();
@@ -242,7 +283,7 @@ pub fn part(src: &Path, config_dir: &Path, what: What, kinds: &[String], out: &P
         if n.ends_with(".weight_scale_inv") {
             continue;
         }
-        let Some((w, name)) = place(n, n_layers) else { bail!("glm_loop: unknown tensor {n}") };
+        let Some((w, name)) = (rel.place)(n, n_layers) else { bail!("{arch}: unknown tensor {n}") };
         if w == what {
             jobs.push(Job { name, at, scale: by_name.get(format!("{n}_scale_inv").as_str()).copied() });
         }
@@ -253,14 +294,14 @@ pub fn part(src: &Path, config_dir: &Path, what: What, kinds: &[String], out: &P
     let have: HashSet<&str> = jobs.iter().map(|j| j.name.as_str()).collect();
     let mut want = 0usize;
     for n in index["weight_map"].as_object().ok_or_else(|| anyhow!("no weight_map"))?.keys().filter(|n| !n.ends_with(".weight_scale_inv")) {
-        if let Some((w, name)) = place(n, n_layers)
+        if let Some((w, name)) = (rel.place)(n, n_layers)
             && w == what
         {
-            ensure!(have.contains(name.as_str()), "glm_loop: {n} is not in the shards of {}", src.display());
+            ensure!(have.contains(name.as_str()), "{arch}: {n} is not in the shards of {}", src.display());
             want += 1;
         }
     }
-    ensure!(want == jobs.len() && want > 0, "glm_loop: {} tensors found for {what:?}, the index lists {want}", jobs.len());
+    ensure!(want == jobs.len() && want > 0, "{arch}: {} tensors found for {what:?}, the index lists {want}", jobs.len());
 
     std::fs::create_dir_all(out)?;
     let stem = what.stem();
@@ -275,7 +316,7 @@ pub fn part(src: &Path, config_dir: &Path, what: What, kinds: &[String], out: &P
     let pack = |j: &Job| -> anyhow::Result<Packed> {
         let f = &files[j.at.0];
         let m = &f.tensors[j.at.1];
-        if verbatim(&j.name, m) {
+        if (rel.verbatim)(&j.name, m) {
             // the router's choice bias comes in f32, everything else of these in bf16
             let dt = if m.dtype == "F32" { TensorDtype::F32 } else { TensorDtype::Bf16 };
             return Ok(vec![("common", dt, f.bytes(m).to_vec())]);
@@ -283,7 +324,7 @@ pub fn part(src: &Path, config_dir: &Path, what: What, kinds: &[String], out: &P
         ensure!(m.shape.len() == 2, "{}: {} of shape {:?}", m.name, m.dtype, m.shape);
         let v = values(f, m, j.scale.map(|(a, b)| (&files[a], &files[a].tensors[b])))?;
         ensure!(v.iter().all(|x| x.is_finite()), "{}: a value that is not finite", m.name);
-        Ok(kinds_of(&j.name)
+        Ok((rel.kinds_of)(&j.name)
             .iter()
             .filter(|(k, _)| wanted(k))
             .map(|&(k, q)| {
@@ -350,7 +391,7 @@ pub fn part(src: &Path, config_dir: &Path, what: What, kinds: &[String], out: &P
         match first_err {
             Some(e) => Err(e),
             None => {
-                ensure!(at == jobs.len(), "glm_loop: {at} of {} tensors packed", jobs.len());
+                ensure!(at == jobs.len(), "{arch}: {at} of {} tensors packed", jobs.len());
                 Ok(())
             }
         }
@@ -363,7 +404,7 @@ pub fn part(src: &Path, config_dir: &Path, what: What, kinds: &[String], out: &P
     Ok(())
 }
 
-pub struct JoinOpts<'a> {
+pub(crate) struct JoinOpts<'a> {
     pub config_dir: &'a Path,
     /// Where the manifests are (and, with `write`, the payloads).
     pub parts: &'a Path,
@@ -394,11 +435,11 @@ fn slice_rows(b: &[u8], n: usize, ids: &[usize]) -> Vec<u8> {
 
 pub fn join(o: &JoinOpts) -> anyhow::Result<()> {
     let config = read_json(&o.config_dir.join("config.json"))?;
-    ensure!(detect(&config), "{}: not a GLM-5.4 checkpoint", o.config_dir.display());
+    let rel = release_of(&config, o.config_dir)?;
     let tc = &config["text_config"];
-    let g = |k: &str| tc[k].as_u64().map(|v| v as usize).ok_or_else(|| anyhow!("glm_loop: text_config has no {k}"));
+    let g = |k: &str| tc[k].as_u64().map(|v| v as usize).ok_or_else(|| anyhow!("{}: text_config has no {k}", rel.arch));
     let n_layers = g("num_hidden_layers")?;
-    let n_exp = g("n_routed_experts")?;
+    let n_exp = g(rel.experts)?;
     let keep: BTreeMap<String, Vec<usize>> = match o.keep {
         None => BTreeMap::new(),
         Some(p) => serde_json::from_value(read_json(p)?).with_context(|| format!("{}: {{\"layer\": [ids]}}", p.display()))?,
@@ -473,9 +514,9 @@ pub fn join(o: &JoinOpts) -> anyhow::Result<()> {
     }
 
     let kept: std::collections::BTreeSet<usize> = (0..n_layers).filter_map(|l| keep.get(&l.to_string()).map(Vec::len)).collect();
-    let cut_all = (0..n_layers).filter(|&l| tc["mlp_layer_types"][l] == "sparse").all(|l| keep.contains_key(&l.to_string()));
+    let cut_all = (0..n_layers).filter(|&l| (rel.sparse)(tc, l)).all(|l| keep.contains_key(&l.to_string()));
     let n_now = if kept.len() == 1 && cut_all { *kept.iter().next().unwrap() } else { n_exp };
-    let header = header(o, &config, n_now, kept_ids)?;
+    let header = (rel.header)(o, &config, n_now, kept_ids)?;
     let vocab = std::fs::read(o.config_dir.join("tokenizer.json")).context("tokenizer.json")?;
 
     // ---- the file, or its head, tail and the ranges between
@@ -581,19 +622,7 @@ fn header(o: &JoinOpts, config: &Value, n_exp: usize, kept_ids: serde_json::Map<
         },
     }))?;
     let side = |f: &str| read_json(&o.config_dir.join(f)).unwrap_or(Value::Null);
-    let generation = side("generation_config.json");
-    let ids = |v: &Value| -> Vec<u32> {
-        match v {
-            Value::Array(a) => a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect(),
-            v => v.as_u64().map(|x| x as u32).into_iter().collect(),
-        }
-    };
-    let mut eos = ids(&generation["eos_token_id"]);
-    if eos.is_empty() {
-        eos = ids(&config["eos_token_id"]);
-    }
-    ensure!(!eos.is_empty(), "glm_loop: no eos_token_id");
-    let mut provenance = json!({
+    let provenance = json!({
         "source": "zai-org/GLM-5.4",
         "base_model": "zai-org/GLM-5.4",
         "quant": o.quant,
@@ -610,6 +639,23 @@ fn header(o: &JoinOpts, config: &Value, n_exp: usize, kept_ids: serde_json::Map<
             "processor": side("processor_config.json"),
         },
     });
+    finish_header(o, config, arch, provenance, n_exp, g("n_routed_experts")?, kept_ids)
+}
+
+/// What every release's header has beside its architecture and its own provenance: the tokenizer's side, the sampling, the cut.
+pub(crate) fn finish_header(o: &JoinOpts, config: &Value, arch: ModelArch, mut provenance: Value, n_exp: usize, n_src: usize, kept_ids: serde_json::Map<String, Value>) -> anyhow::Result<CmfHeader> {
+    let generation = read_json(&o.config_dir.join("generation_config.json")).unwrap_or(Value::Null);
+    let ids = |v: &Value| -> Vec<u32> {
+        match v {
+            Value::Array(a) => a.iter().filter_map(|x| x.as_u64()).map(|x| x as u32).collect(),
+            v => v.as_u64().map(|x| x as u32).into_iter().collect(),
+        }
+    };
+    let mut eos = ids(&generation["eos_token_id"]);
+    if eos.is_empty() {
+        eos = ids(&config["eos_token_id"]);
+    }
+    ensure!(!eos.is_empty(), "{}: no eos_token_id", arch.arch_name);
     let mut sampling = serde_json::Map::new();
     for (k, to) in [("temperature", "temperature"), ("top_p", "top_p"), ("top_k", "top_k")] {
         if let Some(v) = generation.get(k).filter(|v| v.is_number()) {
@@ -622,14 +668,14 @@ fn header(o: &JoinOpts, config: &Value, n_exp: usize, kept_ids: serde_json::Map<
     if !kept_ids.is_empty() {
         provenance["moe_defrag"] = json!({
             "tool": format!("cortiq glmloop-join {}", env!("CARGO_PKG_VERSION")),
-            "num_experts_pre": g("n_routed_experts")?,
+            "num_experts_pre": n_src,
             "keep": n_exp,
             "chosen_by": o.keep_note,
             "kept_ids": Value::Object(kept_ids),
         });
     }
     let template = std::fs::read_to_string(o.config_dir.join("chat_template.jinja")).ok().filter(|s| !s.trim().is_empty());
-    ensure!(template.is_some(), "glm_loop: no chat_template.jinja in {}", o.config_dir.display());
+    ensure!(template.is_some(), "{}: no chat_template.jinja in {}", arch.arch_name, o.config_dir.display());
     Ok(CmfHeader {
         format: "cmf".into(),
         version: cortiq_core::CMF_VERSION,
@@ -640,7 +686,7 @@ fn header(o: &JoinOpts, config: &Value, n_exp: usize, kept_ids: serde_json::Map<
             chat_template: template,
             eos_token_ids: eos,
             bos_token_id: None,
-            pad_token_id: tc["pad_token_id"].as_u64().map(|x| x as u32),
+            pad_token_id: config["text_config"]["pad_token_id"].as_u64().map(|x| x as u32),
         }),
         section_hashes: None,
         skills: Vec::new(),
@@ -734,35 +780,51 @@ pub(crate) fn run_join(a: JoinCli) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cortiq_core::CmfModel;
 
-    const D: usize = 64;
-    const EXPERTS: usize = 6;
+    pub(crate) const D: usize = 64;
+    pub(crate) const EXPERTS: usize = 6;
 
     /// A deterministic byte stream; E4M3 codes stay clear of the two NaNs.
-    struct Rng(u64);
+    pub(crate) struct Rng(pub u64);
     impl Rng {
-        fn next(&mut self) -> u64 {
+        pub(crate) fn next(&mut self) -> u64 {
             self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             self.0 >> 24
         }
-        fn fp8(&mut self) -> u8 {
+        pub(crate) fn fp8(&mut self) -> u8 {
             let b = (self.next() & 0xff) as u8;
             if b & 0x7f == 0x7f { b & 0x80 } else { b }
         }
     }
 
-    struct Src {
+    pub(crate) struct Src {
         head: serde_json::Map<String, Value>,
         data: Vec<u8>,
         map: serde_json::Map<String, Value>,
-        rng: Rng,
+        pub rng: Rng,
     }
 
     impl Src {
-        fn put(&mut self, name: &str, dtype: &str, shape: &[usize], b: Vec<u8>) {
+        pub(crate) fn new() -> Self {
+            Self { head: Default::default(), data: Vec::new(), map: Default::default(), rng: Rng(7) }
+        }
+        /// One shard with its index, beside a tokenizer and `config`.
+        pub(crate) fn finish(self, dir: &Path, config: &Value) {
+            let h = serde_json::to_vec(&Value::Object(self.head)).unwrap();
+            let mut f = (h.len() as u64).to_le_bytes().to_vec();
+            f.extend(h);
+            f.extend(self.data);
+            std::fs::write(dir.join("model-00001-of-00001.safetensors"), f).unwrap();
+            std::fs::write(dir.join("model.safetensors.index.json"), json!({ "weight_map": self.map }).to_string()).unwrap();
+            std::fs::write(dir.join("tokenizer.json"), "{}").unwrap();
+            std::fs::write(dir.join("chat_template.jinja"), "{{ messages }}").unwrap();
+            std::fs::write(dir.join("generation_config.json"), r#"{"eos_token_id":[5,6],"temperature":1.0,"top_p":0.95}"#).unwrap();
+            std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        }
+        pub(crate) fn put(&mut self, name: &str, dtype: &str, shape: &[usize], b: Vec<u8>) {
             let at = self.data.len();
             self.data.extend(b);
             self.head.insert(name.into(), json!({ "dtype": dtype, "shape": shape, "data_offsets": [at, self.data.len()] }));
@@ -774,7 +836,7 @@ mod tests {
             self.put(&format!("{name}.weight"), "F8_E4M3", &[r, c], w);
             self.put(&format!("{name}.weight_scale_inv"), "U8", &[r, c / 32], s);
         }
-        fn bf16(&mut self, name: &str, shape: &[usize]) {
+        pub(crate) fn bf16(&mut self, name: &str, shape: &[usize]) {
             let n: usize = shape.iter().product();
             let b = (0..n).flat_map(|_| ((((self.rng.next() % 2001) as f32 / 1000.0 - 1.0).to_bits() >> 16) as u16).to_le_bytes()).collect();
             self.put(name, "BF16", shape, b);
@@ -804,7 +866,7 @@ mod tests {
     }
 
     fn release(dir: &Path) {
-        let mut s = Src { head: Default::default(), data: Vec::new(), map: Default::default(), rng: Rng(7) };
+        let mut s = Src::new();
         s.bf16("model.language_model.embed_tokens.weight", &[96, D]);
         s.bf16("lm_head.weight", &[96, D]);
         s.bf16("model.language_model.norm.weight", &[D]);
@@ -817,15 +879,6 @@ mod tests {
         s.layer(2, true);
         s.bf16("model.language_model.layers.2.eh_proj.weight", &[D, 2 * D]);
         s.bf16("model.visual.patch_embed.proj.weight", &[8, 3, 2, 2, 2]);
-        let h = serde_json::to_vec(&Value::Object(s.head)).unwrap();
-        let mut f = (h.len() as u64).to_le_bytes().to_vec();
-        f.extend(h);
-        f.extend(s.data);
-        std::fs::write(dir.join("model-00001-of-00001.safetensors"), f).unwrap();
-        std::fs::write(dir.join("model.safetensors.index.json"), json!({ "weight_map": s.map }).to_string()).unwrap();
-        std::fs::write(dir.join("tokenizer.json"), "{}").unwrap();
-        std::fs::write(dir.join("chat_template.jinja"), "{{ messages }}").unwrap();
-        std::fs::write(dir.join("generation_config.json"), r#"{"eos_token_id":[5,6],"temperature":1.0,"top_p":0.95}"#).unwrap();
         let config = json!({
             "model_type": "glm_loop",
             "quantization_config": { "quant_method": "mxfp8", "scale_fmt": "ue8m0", "weight_block_size": [1, 32] },
@@ -838,10 +891,10 @@ mod tests {
                 "mlp_layer_types": ["dense", "sparse"],
             },
         });
-        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        s.finish(dir, &config);
     }
 
-    fn opts<'a>(dir: &'a Path, parts: &'a Path, kinds: &'a [String], out: &'a Path) -> JoinOpts<'a> {
+    pub(crate) fn opts<'a>(dir: &'a Path, parts: &'a Path, kinds: &'a [String], out: &'a Path) -> JoinOpts<'a> {
         JoinOpts { config_dir: dir, parts, kinds, quant: "q2tp-v2", keep: None, keep_note: None, mtp: true, vision: true, output: out, write: true }
     }
 

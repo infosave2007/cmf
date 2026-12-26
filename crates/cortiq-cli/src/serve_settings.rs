@@ -29,7 +29,8 @@ fn var(name: &str) -> Option<String> {
 }
 
 /// Models with a name of their own for the window, which goes before `CMF_MAX_SEQ`.
-const WINDOWS: [(&str, &str); 3] = [("mistral_large5", "CMF_NC_CTX"), ("glm_loop", "CMF_GLM_CTX"), ("deepseek_v41", "CMF_DSV41_CTX")];
+const WINDOWS: [(&str, &str); 4] =
+    [("mistral_large5", "CMF_NC_CTX"), ("glm_loop", "CMF_GLM_CTX"), ("bailing_hybrid", "CMF_GLM_CTX"), ("deepseek_v41", "CMF_DSV41_CTX")];
 
 /// The window the environment gives a model of this kind.
 fn window(kind: Option<&str>, var: impl Fn(&str) -> Option<String>) -> Option<usize> {

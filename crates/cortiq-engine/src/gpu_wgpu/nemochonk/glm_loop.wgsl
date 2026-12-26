@@ -2,7 +2,8 @@
 // stack; the CUDA twin is `gpu_cuda/glm_loop.cu`. Everything a later token reads lies in `S` by position, as f16.
 //
 // Constants from `glm_loop.rs`: H (hidden), NH (heads), NP and RD (a head's plain and rotated channels), VD (a value's),
-// LR (the keys' rank), QL (the queries'), NI x ID (the index heads), ITOPK, INTER, NE, TOPK.
+// LR (the keys' rank), QL (the queries'), NI x ID (the index heads), ITOPK (the keys it takes), BL (positions a key of it stands
+// for), PICKS (positions a row then reads), MAPS (the heads' maps are f16 rows, no kv_b nibbles), INTER, NE, TOPK.
 
 // a bank row: the normed latent, then the rotated key
 const D: u32 = LR + RD;
@@ -34,6 +35,9 @@ fn end_of(rows: u32, r: u32, lid: u32) -> u32 {
     if (lid == 0u) { wend = pos_of(rows, r) + 1u; }
     return workgroupUniformLoad(&wend);
 }
+
+// the keys the index has of a row's conversation: its complete blocks
+fn keys_of(rows: u32, r: u32, lid: u32) -> u32 { return end_of(rows, r, lid) / BL; }
 
 // Two rotary pairs turned by t = (cos, sin, cos, sin).
 fn turn4(v: vec4<f32>, t: vec4<f32>) -> vec4<f32> {
@@ -125,10 +129,10 @@ fn gl_gate(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     }
 }
 
-// out = silu(g) * u. P.a[0] = (g4, u4, out4, vec4s).
+// out = silu(g) * u. P.a[0] = (g4, u4, out4, vec4s), P.a[1].x = the factors' limit.
 @compute @workgroup_size(256)
 fn gl_silu(@builtin(global_invocation_id) g: vec3<u32>) {
-    if (g.x < P.a[0].w) { aset4(P.a[0].z + g.x, siluf4(af4(P.a[0].x + g.x)) * af4(P.a[0].y + g.x)); }
+    if (g.x < P.a[0].w) { aset4(P.a[0].z + g.x, gated(af4(P.a[0].x + g.x), af4(P.a[0].y + g.x), fp(P.a[1].x))); }
 }
 
 // S[to..] = S[from..], n words: a conversation's caches, elsewhere. P.a[0] = (to, from, n).
@@ -182,13 +186,13 @@ fn gl_key(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
     }
 }
 
-// The index scores of a tile of 32 positions: the sum over the heads of w_h relu(q_h . k). Grid (positions / 32, n).
+// The index scores of a tile of 32 keys: the sum over the heads of w_h relu(q_h . k). Grid (keys / 32, n).
 // P.a[0] = (q4, w_f, keys, scores_u), P.a[1] = (rows, cap, cs4).
 @compute @workgroup_size(256)
 fn gl_iscore(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let r = wid.y;
     let t0 = wid.x * IT;
-    let end = end_of(P.a[1].x, r, lid);
+    let end = keys_of(P.a[1].x, r, lid);
     if (t0 >= end) { return; }
     let k0 = P.a[0].z + (base_of(P.a[1].x, r) + t0) * ID8;
     for (var i = lid; i < NI * ID4; i += 256u) {
@@ -220,7 +224,7 @@ fn gl_iscore(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_in
 }
 
 // The queries against the latents: ql[r][h] = [q_h[:NP] through the keys' half of kv_b | q_h[NP:] rotated]. kv_b: a row's
-// nibbles, 16 bytes a group of 32, and an f32 scale a group. Grid (NH, n): LR / 8 words of 8 columns, each in parts of the rows.
+// nibbles, 16 bytes a group of 32, and an f32 scale a group; with MAPS its rows as f16. Grid (NH, n): LR / 8 words of 8 columns, each in parts of the rows.
 // P.a[0] = (q4, nibbles' seg, w16, scales' seg), P.a[1] = (scales' w16, cs4, ql4).
 @compute @workgroup_size(256)
 fn gl_qlat(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
@@ -236,10 +240,17 @@ fn gl_qlat(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     var a = vec4<f32>(0.0);
     var b = vec4<f32>(0.0);
     for (var d = p * per; d < min(NP, (p + 1u) * per); d++) {
-        let x = ww(P.a[0].y, P.a[0].z * 4u + (base + d) * words + w);
-        let s = wf1(P.a[0].w, P.a[1].x, (base + d) * (LR / 32u) + w / 4u) * af(q + d);
-        a += nibs(x) * s;
-        b += nibs(x >> 16u) * s;
+        if (MAPS) {
+            let x = wv(P.a[0].y, P.a[0].z + (base + d) * words + w);
+            let v = af(q + d);
+            a += lo8(x) * v;
+            b += hi8(x) * v;
+        } else {
+            let x = ww(P.a[0].y, P.a[0].z * 4u + (base + d) * words + w);
+            let s = wf1(P.a[0].w, P.a[1].x, (base + d) * (LR / 32u) + w / 4u) * af(q + d);
+            a += nibs(x) * s;
+            b += nibs(x >> 16u) * s;
+        }
     }
     qp[p * words * 2u + w * 2u] = a;
     qp[p * words * 2u + w * 2u + 1u] = b;
@@ -285,7 +296,7 @@ fn gl_attn(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
         } else {
             let c = wid.z * KT + lid;
             let cnt = U[P.a[1].y + r];
-            if (cnt == 0u) { a = select(FULL, c, c < end); } else if (c < cnt) { a = U[P.a[1].x + r * ITOPK + c]; }
+            if (cnt == 0u) { a = select(FULL, c, c < end); } else if (c < cnt) { a = U[P.a[1].x + r * PICKS + c]; }
         }
         wi[lid] = a;
     }
@@ -410,8 +421,9 @@ fn gl_attn(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_inde
     }
 }
 
-// The tiles of a head and row joined (64 at most), and the values' half of kv_b over the mix. Grid (NH, n), a thread a
-// value's channel. P.a[0] = (part4, nibbles' seg, w16, scales' seg), P.a[1] = (scales' w16, out_f, tiles).
+// The tiles of a head and row joined (64 at most), and the values' half of kv_b over the mix, under the heads' gate where there
+// is one. Grid (NH, n), a thread a value's channel.
+// P.a[0] = (part4, nibbles' seg, w16, scales' seg), P.a[1] = (scales' w16, out_f, tiles, gate_f or FULL).
 @compute @workgroup_size(256)
 fn gl_merge(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let nt = P.a[1].z;
@@ -438,16 +450,25 @@ fn gl_merge(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_ind
     }
     workgroupBarrier();
     let out = P.a[1].y + (wid.y * NH + wid.x) * VD;
+    var gate = 1.0;
+    if (P.a[1].w != FULL) { gate = sigm(af(P.a[1].w + wid.y * NH + wid.x)); }
     for (var v = lid; v < VD; v += 256u) {
         let row = wid.x * HV + NP + v;
         var a = 0.0;
-        for (var g = 0u; g < LR / 32u; g++) {
-            let x = wv(P.a[0].y, P.a[0].z + row * (LR / 32u) + g);
-            var t = 0.0;
-            for (var j = 0u; j < 4u; j++) { t += dot(nibs(x[j]), mix[g * 8u + 2u * j]) + dot(nibs(x[j] >> 16u), mix[g * 8u + 2u * j + 1u]); }
-            a += t * wf1(P.a[0].w, P.a[1].x, row * (LR / 32u) + g);
+        if (MAPS) {
+            for (var g = 0u; g < LR / 8u; g++) {
+                let x = wv(P.a[0].y, P.a[0].z + row * (LR / 8u) + g);
+                a += dot(lo8(x), mix[2u * g]) + dot(hi8(x), mix[2u * g + 1u]);
+            }
+        } else {
+            for (var g = 0u; g < LR / 32u; g++) {
+                let x = wv(P.a[0].y, P.a[0].z + row * (LR / 32u) + g);
+                var t = 0.0;
+                for (var j = 0u; j < 4u; j++) { t += dot(nibs(x[j]), mix[g * 8u + 2u * j]) + dot(nibs(x[j] >> 16u), mix[g * 8u + 2u * j + 1u]); }
+                a += t * wf1(P.a[0].w, P.a[1].x, row * (LR / 32u) + g);
+            }
         }
-        ws[128u + v] = a;
+        ws[128u + v] = a * gate;
     }
     workgroupBarrier();
     // whole vectors: two threads must not write into one
@@ -459,10 +480,10 @@ fn gl_merge(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_ind
 
 // A matrix pass of the picked experts, any codec: gate and up (`which` 0) over the row's x into silu(gate) * up, or down over
 // that. An expert whose table entry is FULL is the host's. Grid (rows / 8, n TOPK).
-// P.a[0] = (x4, out4, pidx_u, tab_u), P.a[1].x = which.
+// P.a[0] = (x4, out4, pidx_u, tab_u), P.a[1] = (the factors' limit, which).
 @compute @workgroup_size(256)
 fn gl_exp(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
-    let up = P.a[1].x == 0u;
+    let up = P.a[1].y == 0u;
     let entry = U[P.a[0].w + U[P.a[0].z + wid.y]];
     let held = entry != FULL;
     let all_rows = select(H, INTER, up);
@@ -483,7 +504,7 @@ fn gl_exp(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index
     }
     a = warp_sum(lid, a);
     b = warp_sum(lid, b);
-    if (up) { a = siluf(a) * b; }
+    if (up) { a = gated(vec4<f32>(a), vec4<f32>(b), fp(P.a[1].x)).x; }
     if ((lid & 31u) == 0u) { ws[lid >> 5u] = a; }
     workgroupBarrier();
     // whole vectors: two threads must not write into one

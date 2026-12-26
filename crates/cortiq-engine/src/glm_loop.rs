@@ -19,8 +19,13 @@
 //!
 //! The reference's orthonormal Hadamard on the indexer's queries and keys is
 //! left out: it does not change their products.
+//!
+//! Ling-3.3-flash (`ling3`) runs here too: no loop, most layers Kimi delta
+//! attention, the others this MLA with the heads' maps apart, a gate a head
+//! and an indexer over blocks of positions, the experts chosen by groups.
 
 use crate::inference::{rms_norm, rms_norm_into};
+use crate::linear_core::{KdaCfg, KdaWeights};
 use crate::loader::{Overlay, load_f32, load_matrix};
 use crate::pool::Pool;
 use crate::qtensor::QTensor;
@@ -30,26 +35,31 @@ use std::sync::{Arc, OnceLock};
 
 pub const ARCH_NAME: &str = "glm_loop";
 
+/// Whether this stack runs `arch_name`: GLM-5.4 or Ling-3.3-flash.
+pub fn runs(arch_name: &str) -> bool {
+    [ARCH_NAME, crate::ling3::ARCH_NAME].contains(&arch_name)
+}
+
 static SEQUENCES: AtomicU64 = AtomicU64::new(1);
 
 fn err(s: impl Into<String>) -> CmfError {
     CmfError::Parse(format!("{ARCH_NAME}: {}", s.into()))
 }
 
-fn vec_of(model: &CmfModel, name: &str) -> Result<Vec<f32>, CmfError> {
+pub(crate) fn vec_of(model: &CmfModel, name: &str) -> Result<Vec<f32>, CmfError> {
     load_f32(model, name, &Overlay::None).map_err(err)
 }
 
-fn mat_of(model: &Arc<CmfModel>, name: &str) -> Result<QTensor, CmfError> {
+pub(crate) fn mat_of(model: &Arc<CmfModel>, name: &str) -> Result<QTensor, CmfError> {
     load_matrix(model, name, false, &Overlay::None)
 }
 
 #[inline]
-fn sigmoid(x: f32) -> f32 {
+pub(crate) fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0.0f32; 8];
     let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
     let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
@@ -85,7 +95,12 @@ pub struct Cfg {
     pub ix_nh: usize,
     pub ix_hd: usize,
     pub topk: usize,
+    /// Positions one key of the index stands for (1; Ling-3.3-flash 4): it picks `topk / block` whole blocks, and a row always
+    /// reads the block it stands in.
+    pub block: usize,
     pub experts: usize,
+    /// The experts lie in so many groups, and a row chooses in so many of them.
+    pub groups: (usize, usize),
     pub top_k: usize,
     pub route_scale: f32,
     pub inter: usize,
@@ -95,6 +110,8 @@ pub struct Cfg {
     pub invf: Vec<f32>,
     /// `(layer, cycle)` of every visit, in execution order.
     pub visits: Vec<(usize, usize)>,
+    /// The layers of Kimi delta attention, where there are any.
+    pub kda: Option<KdaCfg>,
 }
 
 impl Cfg {
@@ -105,6 +122,11 @@ impl Cfg {
     /// The first visit of `cycle`'s pass over the region.
     pub fn cycle_start(&self, cycle: usize) -> usize {
         self.prelude + cycle * self.region
+    }
+
+    /// The most positions a row reads of a bank: whole blocks, and what it stands in of its own.
+    pub fn reads(&self) -> usize {
+        self.topk + self.block - 1
     }
 
     /// The visit whose bank a later cycle's visit reads beside its own.
@@ -121,6 +143,22 @@ pub struct Indexer {
     pub kn_b: Vec<f32>,
     /// `[ix_nh, dim]`
     pub wp: Vec<f32>,
+    pub blocks: Option<Blocks>,
+}
+
+/// A key of the index for a block of positions: theirs, mixed channel by channel by `softmax(gate(x) + ape)`.
+pub struct Blocks {
+    pub gate: QTensor,
+    /// `[block, ix_hd]`
+    pub ape: Vec<f32>,
+}
+
+/// The heads' own maps from their plain query channels to the latents, and from these to their values.
+pub enum Maps {
+    /// `kv_b`, `[nh * (nope + v), lora]`.
+    Joined(QTensor),
+    /// The file and the names of `w_kc` `[nh, nope, lora]` and `w_vc` `[nh, lora, v]` in it.
+    Apart(Arc<CmfModel>, [String; 2]),
 }
 
 pub struct Attn {
@@ -129,11 +167,42 @@ pub struct Attn {
     pub qb: QTensor,
     pub kva: QTensor,
     pub kvn: Vec<f32>,
-    pub kvb: QTensor,
+    pub kvb: Maps,
     pub o: QTensor,
     pub ix: Option<Indexer>,
-    /// `kvb` in f32, `[nh * (nope + v), lora]`, made on the host's first use.
+    /// `[nh, dim]`: what a head says is weighed by the sigmoid of its row's product with the input.
+    pub gate: Option<Vec<f32>>,
+    /// `kvb` in f32, made on the host's first use.
     kvb_f32: OnceLock<Vec<f32>>,
+}
+
+impl Attn {
+    /// The heads' maps as `kv_b` has them, `[nh * (nope + v), lora]`: a head's keys, then its values.
+    pub fn maps(&self, cfg: &Cfg, pool: Option<&Pool>) -> Result<Vec<f32>, CmfError> {
+        let (lora, stride) = (cfg.lora, cfg.nope + cfg.v);
+        let mut w = vec![0.0f32; cfg.nh * stride * lora];
+        match &self.kvb {
+            Maps::Joined(t) => {
+                let ptr = crate::audiovae::SendPtr(w.as_mut_ptr());
+                // SAFETY: every row is written by one worker.
+                over(pool, t.rows(), &|r| t.row_f32(r, unsafe { ptr.row(r * lora, lora) }));
+            }
+            Maps::Apart(model, [kc, vc]) => {
+                let (kc, vc) = (vec_of(model, kc)?, vec_of(model, vc)?);
+                if kc.len() != cfg.nh * cfg.nope * lora || vc.len() != cfg.nh * cfg.v * lora {
+                    return Err(err("the heads' maps have another shape"));
+                }
+                for (h, head) in w.chunks_exact_mut(stride * lora).enumerate() {
+                    let (keys, values) = head.split_at_mut(cfg.nope * lora);
+                    keys.copy_from_slice(&kc[h * cfg.nope * lora..(h + 1) * cfg.nope * lora]);
+                    for (i, row) in vc[h * cfg.v * lora..(h + 1) * cfg.v * lora].chunks_exact(cfg.v).enumerate() {
+                        row.iter().enumerate().for_each(|(d, &x)| values[d * lora + i] = x);
+                    }
+                }
+            }
+        }
+        Ok(w)
+    }
 }
 
 /// gate, up, down
@@ -145,6 +214,16 @@ pub struct Moe {
     pub bias: Vec<f32>,
     pub shared: Glu,
     pub experts: Vec<Glu>,
+    /// Its experts' gates end at so much, their ups at it and its negative; 0: they do not.
+    pub limit: f32,
+}
+
+/// What a layer reads the conversation by.
+pub enum Mix {
+    /// MLA: every position is kept, as its latent.
+    Latent(Box<Attn>),
+    /// Kimi delta attention: a state of one size, however long the conversation is.
+    Delta(Box<KdaWeights>),
 }
 
 pub enum Ffn {
@@ -155,8 +234,21 @@ pub enum Ffn {
 pub struct Layer {
     pub in_norm: Vec<f32>,
     pub post_norm: Vec<f32>,
-    pub attn: Attn,
+    pub mix: Mix,
     pub ffn: Ffn,
+}
+
+impl Layer {
+    pub fn latent(&self) -> Option<&Attn> {
+        match &self.mix {
+            Mix::Latent(a) => Some(a),
+            Mix::Delta(_) => None,
+        }
+    }
+
+    pub fn index(&self) -> Option<&Indexer> {
+        self.latent()?.ix.as_ref()
+    }
 }
 
 /// The draft layer: `eh([enorm(embed) | hnorm(hidden)])`, one more decoder layer, its own output norm.
@@ -204,8 +296,20 @@ pub struct State {
     on_host: bool,
     banks: Vec<Bank>,
     /// Indexer keys, per layer that has an indexer.
-    ix_keys: Vec<Vec<f32>>,
+    ix_keys: Vec<Keys>,
+    /// The delta layers' states.
+    delta: Vec<Vec<f32>>,
+    /// Some layers are such: the conversation goes back only to where its state has been kept, behind the first `mark` tokens.
+    recurrent: bool,
+    mark: usize,
     pub spec: SpecState,
+}
+
+/// The index's keys of a conversation, and with [`Blocks`] what the positions add to theirs.
+#[derive(Default, Clone)]
+pub(crate) struct Keys {
+    pub keys: Vec<f32>,
+    pub parts: Vec<f32>,
 }
 
 impl Drop for State {
@@ -231,7 +335,10 @@ impl State {
             failed: false,
             on_host: false,
             banks: vec![Bank::default(); cfg.visits.len()],
-            ix_keys: vec![Vec::new(); layers],
+            ix_keys: vec![Keys::default(); layers],
+            delta: vec![Vec::new(); if cfg.kda.is_some() { layers } else { 0 }],
+            recurrent: cfg.kda.is_some(),
+            mark: 0,
             spec: SpecState::default(),
         }
     }
@@ -239,6 +346,9 @@ impl State {
     pub fn clear(&mut self) {
         // a question or two are read again sooner than looked for
         if self.tokens.len() >= 64 && !self.on_host && crate::gpu::glm_loop_holds(self.sequence_id) {
+            if self.recurrent {
+                crate::nemochonk::MARKS.lock().unwrap().insert(self.sequence_id, self.mark);
+            }
             crate::glm_loop_talks::park(self.sequence_id, std::mem::take(&mut self.tokens));
         } else {
             crate::glm_loop_talks::over(self.sequence_id);
@@ -246,6 +356,7 @@ impl State {
         self.sequence_id = SEQUENCES.fetch_add(1, Ordering::Relaxed);
         self.host_clear();
         self.tokens.clear();
+        self.mark = 0;
         self.spec = SpecState::default();
     }
 
@@ -255,7 +366,8 @@ impl State {
         for b in &mut self.banks {
             *b = Bank::default();
         }
-        self.ix_keys.iter_mut().for_each(Vec::clear);
+        self.ix_keys.iter_mut().for_each(|k| *k = Keys::default());
+        self.delta.iter_mut().for_each(Vec::clear);
     }
 }
 
@@ -268,6 +380,8 @@ pub struct Media {
     pub rows: Vec<f32>,
     /// Temporal, height and width positions of the prompt.
     pub places: Vec<[i32; 3]>,
+    /// A picture's rows lie around its moment (Ling-3.3-flash), and the text goes on from the moment, not from the furthest row.
+    pub centred: bool,
 }
 
 impl Media {
@@ -287,7 +401,8 @@ impl Media {
     /// The rotary positions of a token: the prompt's own, then on from where they end.
     pub fn place(&self, pos: usize) -> [i32; 3] {
         self.places.get(pos).copied().unwrap_or_else(|| {
-            let next = self.places.iter().flatten().max().map_or(0, |m| m + 1);
+            let last = if self.centred { self.places.last().map(|p| p[0]) } else { self.places.iter().flatten().max().copied() };
+            let next = last.map_or(0, |m| m + 1);
             [next + (pos - self.places.len()) as i32; 3]
         })
     }
@@ -317,17 +432,18 @@ pub(crate) fn enter(g: &Globals, cfg: &Cfg, ids: &[u32], pos0: usize, pics: Opti
     }
 }
 
-fn turn(x: &mut [f32], cs: &[f32]) {
+pub(crate) fn turn(x: &mut [f32], cs: &[f32]) {
     for (p, c) in x.chunks_exact_mut(2).zip(cs.chunks_exact(2)) {
         (p[0], p[1]) = (p[0] * c[0] - p[1] * c[1], p[1] * c[0] + p[0] * c[1]);
     }
 }
 
-fn load_glu(m: &Arc<CmfModel>, p: &str) -> Result<Glu, CmfError> {
+pub(crate) fn load_glu(m: &Arc<CmfModel>, p: &str) -> Result<Glu, CmfError> {
     Ok([mat_of(m, &format!("{p}.gate_proj.weight"))?, mat_of(m, &format!("{p}.up_proj.weight"))?, mat_of(m, &format!("{p}.down_proj.weight"))?])
 }
 
-fn load_layer(m: &Arc<CmfModel>, p: &str, full: bool, dense: bool, experts: usize) -> Result<Layer, CmfError> {
+/// The latent attention of the layer `p`; `blocks`, `apart`: as Ling-3.3-flash has it.
+pub(crate) fn load_attn(m: &Arc<CmfModel>, p: &str, full: bool, ling: bool) -> Result<Attn, CmfError> {
     let a = format!("{p}self_attn.");
     let w = |n: &str| mat_of(m, &format!("{a}{n}.weight"));
     let v = |n: &str| vec_of(m, &format!("{a}{n}"));
@@ -338,26 +454,32 @@ fn load_layer(m: &Arc<CmfModel>, p: &str, full: bool, dense: bool, experts: usiz
             kn_w: v("indexer.k_norm.weight")?,
             kn_b: v("indexer.k_norm.bias")?,
             wp: v("indexer.weights_proj.weight")?,
+            blocks: if ling { Some(Blocks { gate: w("indexer.wk_gate")?, ape: v("indexer.wk_gate_ape")? }) } else { None },
         })
     } else {
         None
     };
-    let attn = Attn {
+    Ok(Attn {
         qa: w("q_a_proj")?,
         qn: v("q_a_layernorm.weight")?,
         qb: w("q_b_proj")?,
         kva: w("kv_a_proj_with_mqa")?,
         kvn: v("kv_a_layernorm.weight")?,
-        kvb: w("kv_b_proj")?,
+        kvb: if ling { Maps::Apart(m.clone(), ["w_kc", "w_vc"].map(|n| format!("{a}{n}"))) } else { Maps::Joined(w("kv_b_proj")?) },
         o: w("o_proj")?,
         ix,
+        gate: if ling { Some(v("g_proj.weight")?) } else { None },
         kvb_f32: OnceLock::new(),
-    };
+    })
+}
+
+pub(crate) fn load_layer(m: &Arc<CmfModel>, p: &str, mix: Mix, dense: bool, experts: usize, limit: f32) -> Result<Layer, CmfError> {
     let f = format!("{p}mlp");
     let ffn = if dense {
         Ffn::Dense(load_glu(m, &f)?)
     } else {
         Ffn::Moe(Moe {
+            limit,
             gate: vec_of(m, &format!("{f}.gate.weight"))?,
             bias: vec_of(m, &format!("{f}.gate.e_score_correction_bias"))?,
             shared: load_glu(m, &format!("{f}.shared_experts"))?,
@@ -367,7 +489,7 @@ fn load_layer(m: &Arc<CmfModel>, p: &str, full: bool, dense: bool, experts: usiz
     Ok(Layer {
         in_norm: vec_of(m, &format!("{p}input_layernorm.weight"))?,
         post_norm: vec_of(m, &format!("{p}post_attention_layernorm.weight"))?,
-        attn,
+        mix,
         ffn,
     })
 }
@@ -389,6 +511,9 @@ fn mrope_axes(section: &[usize]) -> Vec<u8> {
 }
 
 pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Layer>, Cfg, State), CmfError> {
+    if arch.arch_name == crate::ling3::ARCH_NAME {
+        return crate::ling3::load(model, arch);
+    }
     let prov = model.header.provenance.as_ref().and_then(|p| p.get("glm_loop")).ok_or_else(|| err("the header has no provenance.glm_loop"))?;
     let tc = prov.get("text_config").ok_or_else(|| err("the header has no text_config"))?;
     let u = |k: &str| tc.get(k).and_then(|x| x.as_u64()).map(|x| x as usize).ok_or_else(|| err(format!("text_config has no {k}")));
@@ -440,7 +565,9 @@ pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Lay
         ix_nh: u("index_n_heads")?,
         ix_hd: u("index_head_dim")?,
         topk: u("index_topk")?,
+        block: 1,
         experts,
+        groups: (1, 1),
         top_k: u("num_experts_per_tok")?,
         route_scale: tc.get("routed_scaling_factor").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
         inter: u("intermediate_size")?,
@@ -449,9 +576,11 @@ pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Lay
         // the reference computes these in f32
         invf: (0..rope / 2).map(|i| 1.0 / (theta as f32).powf((2 * i) as f32 / rope as f32)).collect(),
         visits,
+        kda: None,
     };
-    let layers = (0..n_layers).map(|i| load_layer(model, &format!("model.layers.{i}."), full[i], dense[i], experts)).collect::<Result<Vec<_>, _>>()?;
-    if layers.first().is_none_or(|l| l.attn.ix.is_none()) {
+    let layer = |p: &str, full: bool, dense: bool, experts: usize| load_layer(model, p, Mix::Latent(Box::new(load_attn(model, p, full, false)?)), dense, experts, 0.0);
+    let layers = (0..n_layers).map(|i| layer(&format!("model.layers.{i}."), full[i], dense[i], experts)).collect::<Result<Vec<_>, _>>()?;
+    if layers.first().is_none_or(|l| l.index().is_none()) {
         return Err(err("the first layer has no indexer"));
     }
     let gates = (0..cycles)
@@ -467,7 +596,7 @@ pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Lay
             eh: mat_of(model, &format!("{p}eh_proj.weight"))?,
             enorm: vec_of(model, &format!("{p}enorm.weight"))?,
             hnorm: vec_of(model, &format!("{p}hnorm.weight"))?,
-            layer: load_layer(model, p, true, false, kept)?,
+            layer: layer(p, true, false, kept)?,
             norm: vec_of(model, &format!("{p}shared_head.norm.weight"))?,
         })
     } else {
@@ -485,7 +614,7 @@ pub fn load(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Globals, Vec<Lay
     Ok((globals, layers, cfg, state))
 }
 
-fn over(pool: Option<&Pool>, n: usize, f: &(dyn Fn(usize) + Sync)) {
+pub(crate) fn over(pool: Option<&Pool>, n: usize, f: &(dyn Fn(usize) + Sync)) {
     match pool {
         Some(p) if n > 1 => p.run_rows(n, &|lo, hi| (lo..hi).for_each(f)),
         _ => (0..n).for_each(f),
@@ -500,14 +629,14 @@ fn norm_rows(x: &[f32], w: &[f32], eps: f64) -> Vec<f32> {
     out
 }
 
-fn mm(w: &QTensor, x: &[f32], n: usize, pool: Option<&Pool>) -> Vec<f32> {
+pub(crate) fn mm(w: &QTensor, x: &[f32], n: usize, pool: Option<&Pool>) -> Vec<f32> {
     let mut out = vec![0.0f32; n * w.rows()];
     if n == 1 { w.matvec(x, &mut out, pool) } else { w.matmat(x, n, &mut out, pool) }
     out
 }
 
 /// What the rows of a batch read: `None` = every position up to the row's own.
-type Picks = Vec<Option<Vec<u32>>>;
+pub(crate) type Picks = Vec<Option<Vec<u32>>>;
 
 /// The indexer of a layer over `n` rows at `pos0`: its keys join `keys`, then each row picks its positions.
 #[allow(clippy::too_many_arguments)]
@@ -560,13 +689,7 @@ fn pick(ix: &Indexer, cfg: &Cfg, xn: &[f32], qr: &[f32], n: usize, pos0: usize, 
 fn attend(a: &Attn, cfg: &Cfg, q: &[f32], n: usize, pos0: usize, own: &Bank, first: Option<&Bank>, picks: &Picks, pool: Option<&Pool>) -> Vec<f32> {
     let (nh, hd, nope, v, lora) = (cfg.nh, cfg.hd(), cfg.nope, cfg.v, cfg.lora);
     let stride = nope + v;
-    let kvb = a.kvb_f32.get_or_init(|| {
-        let mut w = vec![0.0f32; a.kvb.rows() * lora];
-        let ptr = crate::audiovae::SendPtr(w.as_mut_ptr());
-        // SAFETY: every row is written by one worker.
-        over(pool, a.kvb.rows(), &|r| a.kvb.row_f32(r, unsafe { ptr.row(r * lora, lora) }));
-        w
-    });
+    let kvb = a.kvb_f32.get_or_init(|| a.maps(cfg, pool).unwrap_or_else(|e| panic!("{e}")));
     let scale = (hd as f32).powf(-0.5);
     let mut out = vec![0.0f32; n * nh * v];
     let ptr = crate::audiovae::SendPtr(out.as_mut_ptr());
@@ -607,11 +730,12 @@ fn attend(a: &Attn, cfg: &Cfg, q: &[f32], n: usize, pos0: usize, own: &Bank, fir
     out
 }
 
-fn glu(w: &Glu, x: &[f32], n: usize, pool: Option<&Pool>) -> Vec<f32> {
+fn glu(w: &Glu, x: &[f32], n: usize, limit: f32, pool: Option<&Pool>) -> Vec<f32> {
     let mut g = mm(&w[0], x, n, pool);
     let u = mm(&w[1], x, n, pool);
-    for (g, u) in g.iter_mut().zip(&u) {
-        *g *= sigmoid(*g) * u;
+    for (g, &u) in g.iter_mut().zip(&u) {
+        let s = *g * sigmoid(*g);
+        *g = if limit > 0.0 { s.min(limit) * u.clamp(-limit, limit) } else { s * u };
     }
     mm(&w[2], &g, n, pool)
 }
@@ -620,6 +744,18 @@ fn glu(w: &Glu, x: &[f32], n: usize, pool: Option<&Pool>) -> Vec<f32> {
 pub fn route(m: &Moe, cfg: &Cfg, x: &[f32]) -> Vec<(usize, f32)> {
     let s: Vec<f32> = m.gate.chunks_exact(cfg.dim).map(|g| sigmoid(dot(g, x))).collect();
     let mut order: Vec<usize> = (0..s.len()).collect();
+    let (groups, chosen) = cfg.groups;
+    if chosen < groups {
+        let each = s.len() / groups;
+        // a group is worth its two best
+        let worth = |g: usize| {
+            let (a, b) = (g * each..(g + 1) * each).map(|e| s[e] + m.bias[e]).fold((f32::NEG_INFINITY, f32::NEG_INFINITY), |(a, b), v| if v > a { (v, a) } else { (a, b.max(v)) });
+            a + b
+        };
+        let mut best: Vec<(usize, f32)> = (0..groups).map(|g| (g, worth(g))).collect();
+        best.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        order.retain(|e| best[..chosen].iter().any(|g| g.0 == e / each));
+    }
     order.sort_unstable_by(|&a, &b| (s[b] + m.bias[b]).total_cmp(&(s[a] + m.bias[a])).then(a.cmp(&b)));
     order.truncate(cfg.top_k);
     let sum = order.iter().map(|&e| s[e]).sum::<f32>() + 1e-20;
@@ -632,7 +768,7 @@ fn moe(m: &Moe, cfg: &Cfg, li: usize, x: &[f32], n: usize, pool: Option<&Pool>) 
     for p in &picks {
         crate::pipeline::moe_trace_at(li as i32, &p.iter().map(|e| e.0).collect::<Vec<_>>());
     }
-    let mut out = glu(&m.shared, x, n, pool);
+    let mut out = glu(&m.shared, x, n, m.limit, pool);
     let mut rows: std::collections::BTreeMap<usize, Vec<(usize, f32)>> = Default::default();
     for (r, p) in picks.iter().enumerate() {
         for &(e, w) in p {
@@ -641,7 +777,7 @@ fn moe(m: &Moe, cfg: &Cfg, li: usize, x: &[f32], n: usize, pool: Option<&Pool>) 
     }
     for (e, rs) in rows {
         let part: Vec<f32> = rs.iter().flat_map(|&(r, _)| x[r * dim..(r + 1) * dim].iter().copied()).collect();
-        let y = glu(&m.experts[e], &part, rs.len(), pool);
+        let y = glu(&m.experts[e], &part, rs.len(), m.limit, pool);
         for (&(r, w), y) in rs.iter().zip(y.chunks_exact(dim)) {
             axpy(&mut out[r * dim..(r + 1) * dim], w, y);
         }
@@ -773,7 +909,7 @@ fn host_experts_with(
     for (_, rows) in &sets {
         let n = rows.len() * inter;
         let (g, u) = gu[2 * at..2 * (at + n)].split_at(n);
-        silu_mul(g, u, &mut mid[at..at + n]);
+        silu_mul(g, u, &mut mid[at..at + n], moe.limit);
         at += n;
     }
     let t_mid = t.elapsed();
@@ -809,26 +945,31 @@ fn host_times(experts: usize, parts: [std::time::Duration; 3]) {
     }
 }
 
-/// out = silu(g) * u.
-fn silu_mul(g: &[f32], u: &[f32], out: &mut [f32]) {
+/// out = silu(g) * u; with a `limit` the one at most that, the other within it and its negative.
+fn silu_mul(g: &[f32], u: &[f32], out: &mut [f32], limit: f32) {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
         // SAFETY: checked above.
-        return unsafe { silu_mul_avx2(g, u, out) };
+        return unsafe { silu_mul_avx2(g, u, out, limit) };
     }
-    silu_mul_body(g, u, out)
+    silu_mul_all(g, u, out, limit)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-fn silu_mul_avx2(g: &[f32], u: &[f32], out: &mut [f32]) {
-    silu_mul_body(g, u, out)
+fn silu_mul_avx2(g: &[f32], u: &[f32], out: &mut [f32], limit: f32) {
+    silu_mul_all(g, u, out, limit)
+}
+
+#[inline(always)]
+fn silu_mul_all(g: &[f32], u: &[f32], out: &mut [f32], limit: f32) {
+    if limit > 0.0 { silu_mul_body::<true>(g, u, out, limit) } else { silu_mul_body::<false>(g, u, out, 0.0) }
 }
 
 /// The exponential as 2^n e^r with e^r by its series up to r^7, |r| <= ln 2 / 2: right to about 2e-7, and a loop the compiler
 /// turns into vectors, which it does not with the library's.
 #[inline(always)]
-fn silu_mul_body(g: &[f32], u: &[f32], out: &mut [f32]) {
+fn silu_mul_body<const BOUND: bool>(g: &[f32], u: &[f32], out: &mut [f32], limit: f32) {
     for ((o, &g), &u) in out.iter_mut().zip(g).zip(u) {
         let x = (-g).clamp(-87.0, 88.0);
         // the number of twos sits in the low bits of the sum
@@ -837,7 +978,7 @@ fn silu_mul_body(g: &[f32], u: &[f32], out: &mut [f32]) {
         let r = x - n * 0.693_359_4 + n * 2.121_944_4e-4;
         let p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0)))))));
         let two = f32::from_bits((k.to_bits() << 23).wrapping_add(0x3F80_0000));
-        *o = g * u / (1.0 + p * two);
+        *o = if BOUND { (g / (1.0 + p * two)).min(limit) * u.max(-limit).min(limit) } else { g * u / (1.0 + p * two) };
     }
 }
 
@@ -850,9 +991,27 @@ struct Rows<'a> {
 
 /// One visit of a layer. `first` is the first cycle's bank, with the picks made there.
 #[allow(clippy::too_many_arguments)]
-fn visit(l: &Layer, li: usize, cfg: &Cfg, h: &mut [f32], at: &Rows<'_>, own: &mut Bank, first: Option<&Bank>, picks: &mut Picks, keys: &mut Vec<f32>, pool: Option<&Pool>) {
-    let (n, a) = (at.n, &l.attn);
+fn visit(l: &Layer, li: usize, cfg: &Cfg, h: &mut [f32], at: &Rows<'_>, own: &mut Bank, first: Option<&Bank>, picks: &mut Picks, keys: &mut Keys, delta: &mut Vec<f32>, pool: Option<&Pool>) {
+    let n = at.n;
     let xn = norm_rows(h, &l.in_norm, cfg.eps);
+    let y = match (&l.mix, &cfg.kda) {
+        (Mix::Latent(a), _) => latent(a, cfg, &xn, at, own, first, picks, keys, pool),
+        (Mix::Delta(w), Some(k)) => crate::linear_core::kda_forward_batch(&xn, n, w, k, delta, pool),
+        (Mix::Delta(_), None) => unreachable!("a delta layer without its geometry"),
+    };
+    axpy(h, 1.0, &y);
+    let xn = norm_rows(h, &l.post_norm, cfg.eps);
+    let y = match &l.ffn {
+        Ffn::Dense(w) => glu(w, &xn, n, 0.0, pool),
+        Ffn::Moe(m) => moe(m, cfg, li, &xn, n, pool),
+    };
+    axpy(h, 1.0, &y);
+}
+
+/// The latent attention of a visit over its normed rows.
+#[allow(clippy::too_many_arguments)]
+fn latent(a: &Attn, cfg: &Cfg, xn: &[f32], at: &Rows<'_>, own: &mut Bank, first: Option<&Bank>, picks: &mut Picks, keys: &mut Keys, pool: Option<&Pool>) -> Vec<f32> {
+    let n = at.n;
     let qr = norm_rows(&mm(&a.qa, &xn, n, pool), &a.qn, cfg.eps);
     let mut q = mm(&a.qb, &qr, n, pool);
     for (i, q) in q.chunks_exact_mut(cfg.hd()).enumerate() {
@@ -871,16 +1030,20 @@ fn visit(l: &Layer, li: usize, cfg: &Cfg, h: &mut [f32], at: &Rows<'_>, own: &mu
     if first.is_none()
         && let Some(ix) = &a.ix
     {
-        *picks = pick(ix, cfg, &xn, &qr, n, at.pos0, at.cs, keys, pool);
+        *picks = match &ix.blocks {
+            Some(b) => crate::ling3::pick(ix, b, cfg, xn, &qr, n, at.pos0, at.cs, keys, pool),
+            None => pick(ix, cfg, xn, &qr, n, at.pos0, at.cs, &mut keys.keys, pool),
+        };
     }
-    let y = mm(&a.o, &attend(a, cfg, &q, n, at.pos0, own, first, picks, pool), n, pool);
-    axpy(h, 1.0, &y);
-    let xn = norm_rows(h, &l.post_norm, cfg.eps);
-    let y = match &l.ffn {
-        Ffn::Dense(w) => glu(w, &xn, n, pool),
-        Ffn::Moe(m) => moe(m, cfg, li, &xn, n, pool),
-    };
-    axpy(h, 1.0, &y);
+    let mut y = attend(a, cfg, &q, n, at.pos0, own, first, picks, pool);
+    if let Some(gate) = &a.gate {
+        for (i, y) in y.chunks_exact_mut(cfg.v).enumerate() {
+            let (r, h) = (i / cfg.nh, i % cfg.nh);
+            let g = sigmoid(dot(&gate[h * cfg.dim..(h + 1) * cfg.dim], &xn[r * cfg.dim..(r + 1) * cfg.dim]));
+            y.iter_mut().for_each(|v| *v *= g);
+        }
+    }
+    mm(&a.o, &y, n, pool)
 }
 
 /// `beta` of a cycle for one row: how much of the cycle's change is kept.
@@ -905,6 +1068,10 @@ fn host_rows(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u3
         turns(cfg, place_of(pics, pos0 + r), &mut cs[r * cfg.rope..(r + 1) * cfg.rope]);
     }
     let at = Rows { n, pos0, cs: &cs };
+    if pos0 == 0 {
+        st.delta.iter_mut().for_each(Vec::clear);
+    }
+    let mut none = Vec::new();
     let mut picks: Picks = vec![None; n];
     let mut region: Vec<Picks> = Vec::new();
     // the first cycle's last picks: where the layers after the region go on
@@ -919,10 +1086,10 @@ fn host_rows(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u3
         let own = &mut rest[0];
         if let Some(fi) = cfg.first_pass(vi) {
             let mut p = std::mem::take(&mut region[li - cfg.prelude]);
-            visit(&layers[li], li, cfg, &mut h, &at, own, Some(&before[fi]), &mut p, &mut st.ix_keys[li], pool);
+            visit(&layers[li], li, cfg, &mut h, &at, own, Some(&before[fi]), &mut p, &mut st.ix_keys[li], &mut none, pool);
             region[li - cfg.prelude] = p;
         } else {
-            visit(&layers[li], li, cfg, &mut h, &at, own, None, &mut picks, &mut st.ix_keys[li], pool);
+            visit(&layers[li], li, cfg, &mut h, &at, own, None, &mut picks, &mut st.ix_keys[li], st.delta.get_mut(li).unwrap_or(&mut none), pool);
             if inside {
                 region.push(picks.clone());
             }
@@ -977,7 +1144,7 @@ pub fn draft_logits(g: &Globals, layers: &[Layer], cfg: &Cfg, ids: &[u32], pool:
     }
     let mut y = mm(&m.eh, &x, n, pool);
     let at = Rows { n, pos0: 0, cs: &cs };
-    visit(&m.layer, layers.len(), cfg, &mut y, &at, &mut Bank::default(), None, &mut vec![None; n], &mut Vec::new(), pool);
+    visit(&m.layer, layers.len(), cfg, &mut y, &at, &mut Bank::default(), None, &mut vec![None; n], &mut Keys::default(), &mut Vec::new(), pool);
     let y = norm_rows(&y, &m.norm, cfg.eps);
     Some(mm(&g.lm_head, &y, n, pool))
 }
@@ -988,6 +1155,11 @@ pub fn context() -> usize {
     *N.get_or_init(|| {
         ["CMF_GLM_CTX", "CMF_MAX_SEQ"].iter().find_map(|k| std::env::var(k).ok()?.trim().parse::<usize>().ok()).map_or(32_768, |n| n.clamp(256, 1 << 20))
     })
+}
+
+/// Parts of short prompts the card has read between two layers of a longer one since the start.
+pub fn read_aside() -> u64 {
+    crate::glm_loop_talks::ASIDE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Why the card has not run something.
@@ -1001,6 +1173,8 @@ pub enum No {
     Failed,
     /// Nobody waits for the answer any more.
     Left,
+    /// Not now: a long prompt has the card, or nobody gives up a seat for this one. It does not leave `glm_loop_talks`.
+    Busy,
 }
 
 /// Run `ids` at `start` on the card, the logits of the last `want` rows. The card keeps the caches of some conversations: when
@@ -1020,6 +1194,9 @@ fn card_run(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32
     }
     let id = st.sequence_id;
     st.tokens.truncate(start);
+    if st.mark > start {
+        st.mark = 0;
+    }
     let (mut again, mut lost) = (true, 0);
     loop {
         let mut ran = Ok(());
@@ -1031,6 +1208,9 @@ fn card_run(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32
             Ok(()) => {
                 st.tokens.extend_from_slice(ids);
                 st.pos = start + ids.len();
+                if ids.len() > 1 && want == 1 {
+                    st.mark = st.pos;
+                }
                 return Ok(());
             }
             // another one has taken its place since
@@ -1047,6 +1227,9 @@ fn card_run(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, ids: &[u32
 /// How much of `ids` has been read already: the common beginning, at most all but the last token, with this conversation,
 /// or with one that is parked and then takes its place.
 pub fn cached_prefix(st: &mut State, ids: &[u32]) -> usize {
+    if st.recurrent {
+        return recurrent_prefix(st, ids);
+    }
     let ids = &ids[..ids.len().saturating_sub(1)];
     let own = st.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count();
     let Some((seq, tokens)) = crate::glm_loop_talks::unpark(ids, own) else { return own };
@@ -1056,13 +1239,42 @@ pub fn cached_prefix(st: &mut State, ids: &[u32]) -> usize {
     st.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count()
 }
 
+/// [`cached_prefix`] with delta layers: their state stands behind the last token, and the card keeps it as it was behind the
+/// last prompt.
+fn recurrent_prefix(st: &mut State, ids: &[u32]) -> usize {
+    use crate::nemochonk::{MARKS, reach};
+    if st.on_host || !crate::gpu::enabled() {
+        return 0;
+    }
+    let mut own = if crate::gpu::glm_loop_holds(st.sequence_id) { reach(&st.tokens, st.mark, ids) } else { 0 };
+    let mut marks = MARKS.lock().unwrap();
+    if let Some((seq, tokens, n)) = crate::glm_loop_talks::unpark_by(own, |seq, t| reach(t, marks.get(&seq).copied().unwrap_or(0), ids)) {
+        // the one that was here waits in its place
+        if st.tokens.len() >= 64 && crate::gpu::glm_loop_holds(st.sequence_id) {
+            marks.insert(st.sequence_id, st.mark);
+            crate::glm_loop_talks::park(st.sequence_id, std::mem::take(&mut st.tokens));
+        } else {
+            crate::glm_loop_talks::over(st.sequence_id);
+        }
+        st.mark = marks.remove(&seq).unwrap_or(0);
+        (st.sequence_id, st.tokens, own) = (seq, tokens, n);
+    }
+    marks.retain(|&s, _| crate::glm_loop_talks::holds(s));
+    drop(marks);
+    if own > 0 {
+        st.tokens.truncate(own);
+        st.pos = own;
+    }
+    own
+}
+
 /// Fill the host's caches up to `start`: they are empty when the card has run this conversation so far.
 fn host_catch_up(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, start: usize, pool: Option<&Pool>, pics: Option<&Media>) {
     if start == 0 {
         st.host_clear();
         return;
     }
-    if (st.on_host && st.pos >= start) || st.tokens.len() < start {
+    if (st.on_host && (st.pos == start || st.pos > start && !st.recurrent)) || st.tokens.len() < start {
         return;
     }
     tracing::warn!("{ARCH_NAME}: the card stops at position {start}; the processor reads the conversation again and goes on");
@@ -1143,7 +1355,8 @@ pub fn spec_round(
     use crate::nemochonk::{DraftCost, nc_lookup_continuation};
     static FIXED: OnceLock<Option<usize>> = OnceLock::new();
     const MOST: usize = crate::gpu::GLM_LOOP_STEP - 1;
-    if budget == 0 || next_pos == 0 || all_ids.len() != next_pos + 1 || st.on_host || !crate::gpu::glm_loop_holds(st.sequence_id) {
+    // a delta layer's state cannot go back behind a draft that did not hold
+    if st.recurrent || budget == 0 || next_pos == 0 || all_ids.len() != next_pos + 1 || st.on_host || !crate::gpu::glm_loop_holds(st.sequence_id) {
         return None;
     }
     let fixed = *FIXED.get_or_init(|| std::env::var("CMF_GLM_DRAFTS").ok()?.trim().parse().ok().map(|k: usize| k.clamp(1, MOST)));

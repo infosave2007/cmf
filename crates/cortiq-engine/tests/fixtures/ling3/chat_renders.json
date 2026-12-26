@@ -1,0 +1,477 @@
+{
+ "source": "inclusionAI/Ling-3.3-flash dc830a57 chat_template.jinja, jinja2 3.1.6 set up as transformers does",
+ "cases": [
+  {
+   "name": "plain",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "expected": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>Hello<|role_end|><role>ASSISTANT</role>\n<think>"
+  },
+  {
+   "name": "without thinking",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello"
+    }
+   ],
+   "enable_thinking": false,
+   "expected": "<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>Hello<|role_end|><role>ASSISTANT</role>\n<think></think>"
+  },
+  {
+   "name": "system",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are brief."
+    },
+    {
+     "role": "user",
+     "content": "  2+2?  "
+    }
+   ],
+   "expected": "<role>SYSTEM</role>You are brief.\ndetailed thinking on<|role_end|><role>HUMAN</role>  2+2?  <|role_end|><role>ASSISTANT</role>\n<think>"
+  },
+  {
+   "name": "system that says how to think",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Brief.\ndetailed thinking off"
+    },
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "expected": "<role>SYSTEM</role>Brief.\ndetailed thinking off<|role_end|><role>HUMAN</role>x<|role_end|><role>ASSISTANT</role>\n<think>"
+  },
+  {
+   "name": "system and tools",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Brief.\n"
+    },
+    {
+     "role": "user",
+     "content": "x"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Погода <b>now</b> & \"later\"",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "default": 3
+        },
+        "f": {
+         "type": "number",
+         "default": 0.5
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     },
+     "strict": true
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "strict": false,
+      "description": "find",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "enable_thinking": false,
+   "expected": "<role>SYSTEM</role>Brief.\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Погода <b>now</b> & \\\"later\\\"\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"default\": 3}, \"f\": {\"type\": \"number\", \"default\": 0.5}}, \"required\": [\"city\"]}}, \"strict\": true}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"strict\": false, \"description\": \"find\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking off<|role_end|><role>HUMAN</role>x<|role_end|><role>ASSISTANT</role>\n<think></think>"
+  },
+  {
+   "name": "turns",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "\n b \n",
+     "reasoning_content": "\nbecause\n"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    },
+    {
+     "role": "assistant",
+     "content": "<think>why</think>\n\nd"
+    },
+    {
+     "role": "user",
+     "content": "e"
+    }
+   ],
+   "expected": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>a<|role_end|><role>ASSISTANT</role>\n<think>because</think> b \n<|role_end|><role>HUMAN</role>c<|role_end|><role>ASSISTANT</role>\n<think>why</think>d<|role_end|><role>HUMAN</role>e<|role_end|><role>ASSISTANT</role>\n<think>"
+  },
+  {
+   "name": "an answer without thoughts",
+   "messages": [
+    {
+     "role": "user",
+     "content": "a"
+    },
+    {
+     "role": "assistant",
+     "content": "b"
+    },
+    {
+     "role": "system",
+     "content": "now"
+    },
+    {
+     "role": "user",
+     "content": "c"
+    }
+   ],
+   "expected": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>a<|role_end|><role>ASSISTANT</role>\n<think></think>b<|role_end|><role>SYSTEM</role>now<|role_end|><role>HUMAN</role>c<|role_end|><role>ASSISTANT</role>\n<think>"
+  },
+  {
+   "name": "parts",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "look"
+      },
+      {
+       "type": "image"
+      },
+      {
+       "type": "text",
+       "text": " and "
+      },
+      {
+       "type": "image"
+      }
+     ]
+    }
+   ],
+   "expected": "<role>SYSTEM</role>detailed thinking on<|role_end|><role>HUMAN</role>look<|vision_start|><|image_pad|><|vision_end|> and <|vision_start|><|image_pad|><|vision_end|><|role_end|><role>ASSISTANT</role>\n<think>"
+  },
+  {
+   "name": "a call and its answer",
+   "messages": [
+    {
+     "role": "user",
+     "content": "weather?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "ask",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Москва \"x\"",
+         "days": 2,
+         "deep": {
+          "a": [
+           1,
+           2.5,
+           null,
+           true
+          ]
+         }
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "{\"t\": -3}",
+     "tool_call_id": "c1"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Погода <b>now</b> & \"later\"",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "default": 3
+        },
+        "f": {
+         "type": "number",
+         "default": 0.5
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     },
+     "strict": true
+    }
+   ],
+   "expected": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Погода <b>now</b> & \\\"later\\\"\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"default\": 3}, \"f\": {\"type\": \"number\", \"default\": 0.5}}, \"required\": [\"city\"]}}, \"strict\": true}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>weather?<|role_end|><role>ASSISTANT</role>\n<think>ask</think><tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Москва \"x\"</arg_value>\n<arg_key>days</arg_key>\n<arg_value>2</arg_value>\n<arg_key>deep</arg_key>\n<arg_value>{\"a\": [1, 2.5, null, true]}</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\n{\"t\": -3}\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+  },
+  {
+   "name": "answers out of order",
+   "messages": [
+    {
+     "role": "user",
+     "content": "both"
+    },
+    {
+     "role": "assistant",
+     "content": "I will.\n",
+     "tool_calls": [
+      {
+       "id": "b",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "A"
+        }
+       }
+      },
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {}
+       }
+      },
+      {
+       "id": "C",
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "q": "z"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "second",
+     "tool_call_id": "a"
+    },
+    {
+     "role": "tool",
+     "content": "third",
+     "tool_call_id": "C"
+    },
+    {
+     "role": "tool",
+     "content": [
+      {
+       "type": "text",
+       "text": "first"
+      }
+     ],
+     "tool_call_id": "b"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Погода <b>now</b> & \"later\"",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer",
+         "default": 3
+        },
+        "f": {
+         "type": "number",
+         "default": 0.5
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     },
+     "strict": true
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "strict": false,
+      "description": "find",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "expected": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Погода <b>now</b> & \\\"later\\\"\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"default\": 3}, \"f\": {\"type\": \"number\", \"default\": 0.5}}, \"required\": [\"city\"]}}, \"strict\": true}\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"strict\": false, \"description\": \"find\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>both<|role_end|><role>ASSISTANT</role>\n<think></think>I will.\n<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>A</arg_value>\n</tool_call>\n<tool_call>search\n</tool_call>\n<tool_call>search\n<arg_key>q</arg_key>\n<arg_value>z</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\nfirst\n</tool_response>\n<tool_response>\nsecond\n</tool_response>\n<tool_response>\nthird\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+  },
+  {
+   "name": "answers without ids",
+   "messages": [
+    {
+     "role": "user",
+     "content": "both"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "b",
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "q": 1
+        }
+       }
+      },
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "q": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "x"
+    },
+    {
+     "role": "tool",
+     "content": "y"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "strict": false,
+      "description": "find",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "expected": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"strict\": false, \"description\": \"find\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>both<|role_end|><role>ASSISTANT</role>\n<think></think><tool_call>search\n<arg_key>q</arg_key>\n<arg_value>1</arg_value>\n</tool_call>\n<tool_call>search\n<arg_key>q</arg_key>\n<arg_value>2</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\nx\n</tool_response>\n<tool_response>\ny\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+  },
+  {
+   "name": "a doubled id",
+   "messages": [
+    {
+     "role": "user",
+     "content": "both"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "b",
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "q": 1
+        }
+       }
+      },
+      {
+       "id": "a",
+       "type": "function",
+       "function": {
+        "name": "search",
+        "arguments": {
+         "q": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "x",
+     "tool_call_id": "a"
+    },
+    {
+     "role": "tool",
+     "content": "y",
+     "tool_call_id": "a"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search",
+      "strict": false,
+      "description": "find",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "expected": "<role>SYSTEM</role># Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"search\", \"strict\": false, \"description\": \"find\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\ndetailed thinking on<|role_end|><role>HUMAN</role>both<|role_end|><role>ASSISTANT</role>\n<think></think><tool_call>search\n<arg_key>q</arg_key>\n<arg_value>1</arg_value>\n</tool_call>\n<tool_call>search\n<arg_key>q</arg_key>\n<arg_value>2</arg_value>\n</tool_call><|role_end|><role>OBSERVATION</role>\n<tool_response>\nx\n</tool_response>\n<tool_response>\ny\n</tool_response><|role_end|><role>ASSISTANT</role>\n<think>"
+  }
+ ]
+}

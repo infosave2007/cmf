@@ -19111,7 +19111,7 @@ impl Pipeline {
                         conv_k: &w.conv_k,
                         conv_v: &w.conv_v,
                         f_a: gw(&w.f_a)?,
-                        f_b: gw(&w.f_b)?,
+                        f_b: gw(w.f_b.as_ref()?)?,
                         dt_bias: &w.dt_bias,
                         a_log: &w.a_log,
                         b: gw(&w.b_proj)?,
