@@ -729,7 +729,17 @@ fn remove(st: &Studio, shelf: &Shelf, file: &str) -> Result<(), Fault> {
 fn describe(st: &Studio, refused: Option<&str>) -> Value {
     let Some(shelf) = st.shelf() else { return json!({"refused": "fixed", "files": []}) };
     let makers = st.makers();
-    let mut v = json!({"refused": refused, "files": shelf.list(|f| makers.iter().any(|m| m.file.eq_ignore_ascii_case(f)))});
+    let mut v = json!({
+        "refused": refused,
+        "files": shelf.list(|f| makers.iter().any(|m| m.file.eq_ignore_ascii_case(f))),
+        "resources": super::resources::snapshot(),
+    });
+    for f in v["files"].as_array_mut().into_iter().flatten() {
+        if let Some(w) = f["file"].as_str().and_then(|n| shelf.ware(n)) {
+            let bytes = f["bytes"].as_u64().unwrap_or(w.bytes);
+            f["memory"] = json!(super::resources::estimate_spec(w.kind, bytes));
+        }
+    }
     // The disk is the owner's business.
     if refused.is_none() {
         for f in v["files"].as_array_mut().into_iter().flatten() {

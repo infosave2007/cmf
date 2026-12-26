@@ -78,6 +78,7 @@ pub fn run(
     task: &str,
     max_new_tokens: usize,
 ) -> Result<String> {
+    crate::serve_settings::tell_the_stage("transcribing");
     cortiq_engine::whisper::transcribe(
         model,
         std::path::Path::new(audio),
@@ -100,6 +101,7 @@ const LANGUAGES: [(&str, &str); 24] = [
 /// LFM3-Audio and LFM3-Omni: a chat model told to write down what it hears.
 pub fn run_lfm3(model: &std::sync::Arc<cortiq_core::CmfModel>, audio: &str, language: &str, max_new_tokens: usize) -> Result<String> {
     use cortiq_engine::{Pipeline, SamplerConfig, lfm3_audio};
+    crate::serve_settings::tell_the_stage("loading");
     let name = LANGUAGES.iter().find(|(code, _)| *code == language).map_or(language, |(_, name)| name);
     let mut pipe = Pipeline::from_model(model, SamplerConfig { temperature: 0.0, ..SamplerConfig::default() })?;
     pipe.sampler_config.suppress_tokens.extend(lfm3_audio::text_only_suppress(&pipe.tokenizer));
@@ -110,6 +112,7 @@ pub fn run_lfm3(model: &std::sync::Arc<cortiq_core::CmfModel>, audio: &str, lang
     let ready = lfm3_audio::prepare(model, &pipe, &messages, None, None).map_err(anyhow::Error::msg).with_context(|| format!("reading {audio}"))?;
     let room = pipe.kv_cache.max_seq_len.saturating_sub(ready.token_ids.len());
     anyhow::ensure!(room > 0, "{audio}: the recording does not fit the model's context (CMF_MAX_SEQ raises it)");
+    crate::serve_settings::tell_the_stage("transcribing");
     let out = match &ready.rows {
         Some(rows) => pipe.generate_from_embeds(&ready.token_ids, rows, max_new_tokens.min(room), None, None),
         None => pipe.generate_from_ids(&ready.token_ids, max_new_tokens.min(room), None, None),
@@ -131,6 +134,7 @@ pub fn run_nemotron(
 ) -> Result<()> {
     use std::io::Write;
     let t0 = std::time::Instant::now();
+    crate::serve_settings::tell_the_stage("loading");
     let tr = cortiq_engine::nemotron_asr::Transcriber::load(model).map_err(anyhow::Error::msg)?;
     let load_s = t0.elapsed().as_secs_f64();
     if stats {
@@ -165,11 +169,13 @@ pub fn run_nemotron(
             continue;
         }
         if !files.is_empty() {
+            crate::serve_settings::tell_the_stage("transcribing");
             let out = tr
                 .transcribe(&samples, prompt, max_new_tokens, files.timed(), pool.as_deref(), |_| {})
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("transcribing {path}"))?;
             let words = out.words.transpose().map_err(|e| anyhow::anyhow!("word timestamps: {e}"))?;
+            crate::serve_settings::tell_the_stage("saving");
             files.write(&Transcript { text: out.text, segments: cues(&words.unwrap_or_default()) })?;
             continue;
         }
@@ -246,6 +252,7 @@ pub fn run_gigaam(
         other => anyhow::bail!("--head {other}: use e2e (formatted text), raw (lower-case words) or both"),
     };
     let t0 = std::time::Instant::now();
+    crate::serve_settings::tell_the_stage("loading");
     let tr = gigaam::Transcriber::load(model).map_err(anyhow::Error::msg)?;
     if stats {
         eprintln!("load {:.2}s ({}, device {})", t0.elapsed().as_secs_f64(), tr.revision, cortiq_engine::gpu::backend_name());
@@ -267,8 +274,10 @@ pub fn run_gigaam(
             eprintln!("trace written to {dir}");
             continue;
         }
+        crate::serve_settings::tell_the_stage("transcribing");
         let out = tr.transcribe(&samples, &opts, pool.as_deref()).map_err(anyhow::Error::msg).with_context(|| format!("transcribing {path}"))?;
         if !files.is_empty() {
+            crate::serve_settings::tell_the_stage("saving");
             files.write(out.e2e.as_ref().or(out.raw.as_ref()).unwrap_or(&Transcript::default()))?;
         } else if json {
             let part = |t: &Option<gigaam::Transcript>| {

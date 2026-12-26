@@ -28,6 +28,7 @@ const studio = (() => {
   const HELP = { seed: "opt.seedHelp", steps: "opt.stepsHelp", creativity: "opt.creativityHelp", instruct: "opt.instructHelp", ref_text: "opt.refTextHelp", lyrics: "opt.lyricsHelp" };
   const VALUES = { female: "opt.female", male: "opt.male", transcribe: "opt.transcribe", translate: "opt.translate" };
   let makers = null;       // nothing is known yet; then what the server can make: one entry an ability of a file
+  let resources = null;    // GET /v1/cortiq/media & /shelf: live GPU VRAM and host RAM snapshot
   let kept = true;
   let installs = false;    // the server can install models
   let shelf = null;        // GET /v1/cortiq/media/shelf: the models that can be installed
@@ -64,7 +65,9 @@ const studio = (() => {
     // A server that starts again right now has what it had.
     try { j = await getJson("/v1/cortiq/media"); } catch { if (makers) return; j = {}; }
     const was = JSON.stringify(makers);
+    const wasRes = JSON.stringify(resources);
     [makers, kept, installs] = [j.makers || [], j.kept !== false, j.installing != null];
+    if (j.resources) resources = j.resources;
     if (JSON.stringify(makers) !== was) {
       const old = mode;
       settle();
@@ -73,8 +76,10 @@ const studio = (() => {
       else drawChat();
       drawn["add-list"] = null;
       drawShelf();
+    } else if (JSON.stringify(resources) !== wasRes) {
+      refresh();
     }
-    if (j.installing && !coming().length) watch();
+    if (j.installing && !coming().length) watchShelf();
   }
 
   /** The mode must be one there is. */
@@ -126,6 +131,7 @@ const studio = (() => {
     if (v === usual(m, f)) delete all[key]; else all[key] = v;
     set[id(m)] = all;
     remember();
+    if (key === "size" || key === "seconds" || key === "scale") refresh();
   }
 
   /** What the request says; `sound`: a voice goes with it. */
@@ -196,7 +202,9 @@ const studio = (() => {
       : el("span", { class: "opt" }, el("span", {}, t("opt.model")), el("b", { title: `${num(m.bytes / 1e9, 1)} ${t("unit.gb")}` }, m.name));
     const rest = more.length > 0 && el("details", { class: "more", open: fine }, el("summary", {}, t("opt.more")), el("div", { class: "opts" }, ...more.map((f) => control(m, f))));
     if (rest) rest.addEventListener("toggle", () => { fine = rest.open; });
-    return [el("div", { class: "opts" }, which, ...main.map((f) => control(m, f))), rest || ""];
+    const vals = Object.fromEntries(m.fields.map((f) => [f.key, value(m, f)]));
+    const forecast = m.memory && resources ? drawResourceForecast(m, vals) : null;
+    return [el("div", { class: "opts" }, which, ...main.map((f) => control(m, f))), rest || "", forecast || ""];
   }
 
   /** What still has to be given: a place to drop it, choose it or record it. */
@@ -229,7 +237,10 @@ const studio = (() => {
       ...(tabs.length < 2 ? [] : tabs).map((k) => el("button", { type: "button", class: "mode", "aria-pressed": String(k === mode), onclick: () => pick(k) }, icon(k), t(k ? KINDS[k].name : "nav.chat"))),
       installs && el("button", { type: "button", class: "mode", title: get ? t("add.going", { f: get.name, n: percent(get) }) : t("add.title"), "aria-label": t("add.title"), onclick: add }, `+ ${going || (tabs.length < 2 ? t("add.short") : "")}`.trim())].filter(Boolean));
     $("make").hidden = !m;
-    if (m) draw("make", [lang, m, of(mode).map((x) => x.file), Boolean(sound), (set[id(m)] || {}).ref_text], () => drawOptions(m, sound));
+    if (m) {
+      const s = set[id(m)] || {};
+      draw("make", [lang, m, of(mode).map((x) => x.file), Boolean(sound), s.ref_text, s.size, s.seconds, s.scale, resources], () => drawOptions(m, sound));
+    }
     const wait = m ? zones(m) : [];
     $("zones").hidden = !wait.length;
     $("zones").replaceChildren(...wait);
@@ -392,51 +403,180 @@ const studio = (() => {
     refresh();
   }
 
+  // ── Resource forecasting ─────────────────────────────────
+
+  function parseSize(s, defW, defH) {
+    const m = /^(\d+)x(\d+)$/.exec(String(s || ""));
+    return m ? [Number(m[1]), Number(m[2])] : [defW, defH];
+  }
+
+  function estimateNeedMb(mem, kind, vals = {}) {
+    if (!mem) return null;
+    let extra = 0;
+    if (kind === "picture" || mem.scale_kind === "picture") {
+      const [w, h] = parseSize(vals.size, 1024, 1024);
+      extra = Math.round(((w * h) / (1024 * 1024)) * 900);
+    } else if (kind === "video" || mem.scale_kind === "video") {
+      const [w, h] = parseSize(vals.size, 512, 288);
+      const secs = Math.max(1, Number(vals.seconds) || 2);
+      extra = Math.round(((w * h) / (512 * 288)) * secs * 220);
+    } else if (kind === "music" || mem.scale_kind === "music") {
+      const secs = Math.max(1, Number(vals.seconds) || 10);
+      extra = Math.round(secs * 12);
+    } else if (kind === "upscale" || mem.scale_kind === "upscale") {
+      const scale = Number(vals.scale) || 2;
+      extra = scale >= 4 ? 1024 : scale >= 2 ? 384 : 128;
+    }
+    return (mem.base_mb || 0) + (mem.workspace_mb || 0) + extra;
+  }
+
+  function assessResources(needMb, res) {
+    if (!needMb || !res) return null;
+    const needGb = num(needMb / 1024, 1);
+    if (res.gpu_api && !res.unified_memory && res.best_free_vram_mb != null) {
+      const free = res.best_free_vram_mb;
+      const dev = res.best_card != null ? `GPU ${res.best_card}` : res.gpu_api;
+      const freeGb = num(free / 1024, 1);
+      const ram = res.ram_available_mb;
+      const ramGb = ram != null ? num(ram / 1024, 1) : "—";
+      if (needMb <= free * 0.85) return { level: "good", needGb, text: t("make.resGoodGpu", { need: needGb, free: freeGb, dev }) };
+      if (needMb <= free) return { level: "warn", needGb, text: t("make.resTightGpu", { need: needGb, free: freeGb, dev }) };
+      if (ram != null && ram >= needMb * 1.2) return { level: "warn", needGb, text: t("make.resOverGpu", { need: needGb, free: freeGb, dev, ram: ramGb }) };
+      return { level: "bad", needGb, text: t("make.resOverGpu", { need: needGb, free: freeGb, dev, ram: ramGb }) };
+    }
+    const avail = res.unified_memory
+      ? Math.min(res.best_free_vram_mb ?? Infinity, res.ram_available_mb ?? Infinity)
+      : res.ram_available_mb;
+    if (!Number.isFinite(avail) || avail == null) return null;
+    const freeGb = num(avail / 1024, 1);
+    if (needMb <= avail * 0.75) return { level: "good", needGb, text: t("make.resGoodRam", { need: needGb, free: freeGb }) };
+    if (needMb <= avail * 0.95) return { level: "warn", needGb, text: t("make.resTightRam", { need: needGb, free: freeGb }) };
+    return { level: "bad", needGb, text: t("make.resOverRam", { need: needGb, free: freeGb }) };
+  }
+
+  function drawResourceForecast(m, vals) {
+    const needMb = estimateNeedMb(m.memory, m.kind, vals);
+    const a = assessResources(needMb, resources);
+    if (!a) return null;
+    return el("div", { class: `banner ${a.level} media-res`, role: "status" }, el("b", {}, `${t("make.resTitle")}:`), el("span", {}, a.text));
+  }
+
   // ── Jobs ─────────────────────────────────────────────────
 
   const open = (job) => job.state === "waiting" || job.state === "running";
   const at = (job, name) => `/v1/cortiq/media/files/${job.id}/${encodeURIComponent(name)}`;
   const ending = (job, end) => (job.files || []).filter((f) => f.name.endsWith(end));
   const following = new Map();
+  const inFlight = new WeakMap();   // job -> AbortController while POST /jobs is in flight
+  const cancelling = new WeakMap(); // job -> true after Cancel is pressed
 
   /** Ask the server for something: the job, once it has taken it. */
   async function order({ m, prompt, options: o, images, audio }, job = {}) {
     Object.assign(job, { state: "waiting", kind: m.kind, maker: m.file, name: m.name, order: { prompt, options: o } });
-    const r = await fetch("/v1/cortiq/media/jobs", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ maker: m.file, kind: m.kind, prompt, options: o, images, audio: audio || null }),
-    });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
-    Object.assign(job, j);
-    // The server holds what was given: another go needs no upload.
-    const refs = (job.given || []).map((f) => ({ job: job.id, file: f.name }));
-    job.order.images = refs.filter((f) => !f.file.endsWith(".wav"));
-    job.order.audio = refs.find((f) => f.file.endsWith(".wav")) || null;
-    return job;
+    const ac = new AbortController();
+    inFlight.set(job, ac);
+    try {
+      const r = await fetch("/v1/cortiq/media/jobs", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        signal: ac.signal,
+        body: JSON.stringify({ maker: m.file, kind: m.kind, prompt, options: o, images, audio: audio || null }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
+      Object.assign(job, j);
+      // The server holds what was given: another go needs no upload.
+      const refs = (job.given || []).map((f) => ({ job: job.id, file: f.name }));
+      job.order.images = refs.filter((f) => !f.file.endsWith(".wav"));
+      job.order.audio = refs.find((f) => f.file.endsWith(".wav")) || null;
+      return job;
+    } finally {
+      inFlight.delete(job);
+    }
   }
 
   /** Look after a job until it is over. */
   function follow(job) {
-    if (!following.has(job.id)) following.set(job.id, watch(job).finally(() => following.delete(job.id)));
+    if (!following.has(job.id)) following.set(job.id, watchJob(job).finally(() => following.delete(job.id)));
     return following.get(job.id);
   }
-  async function watch(job) {
-    for (;;) {
+  async function watchJob(job) {
+    let lastSec = job.seconds || 0;
+    let tickStart = Date.now();
+    const ticker = setInterval(() => {
+      if (!open(job)) return;
+      job._liveSec = lastSec + (Date.now() - tickStart) / 1000;
+      const c = cards.get(job);
+      if (c && c.move) c.move();
+    }, 500);
+    try {
+      for (;;) {
+        paint(job);
+        if (!open(job)) break;
+        const waitMs = cancelling.has(job) ? 200 : (job.seconds || 0) > 20 ? 1000 : 350;
+        await new Promise((ok) => setTimeout(ok, waitMs));
+        if (cancelling.has(job) && job.stage !== "cancelling" && job.id) {
+          try {
+            const cr = await fetch(`/v1/cortiq/media/jobs/${job.id}/cancel`, { method: "POST" });
+            if (cr.status === 404) { job.state = "gone"; break; }
+            if (cr.ok) {
+              const cj = await cr.json().catch(() => ({}));
+              if (cj.state) { const { cancelled: _, ...rest } = cj; Object.assign(job, rest); }
+            }
+          } catch { /* retry on next tick */ }
+        }
+        try {
+          const r = await fetch(`/v1/cortiq/media/jobs/${job.id}`, { cache: "no-store" });
+          if (r.status === 404) { job.state = "gone"; break; }
+          if (r.ok) {
+            const next = await r.json();
+            Object.assign(job, next);
+            lastSec = job.seconds || 0;
+            tickStart = Date.now();
+            job._liveSec = lastSec;
+          }
+        } catch { /* the server starts again: it will know */ }
+      }
+    } finally {
+      clearInterval(ticker);
+      delete job._liveSec;
+      if (!open(job)) cancelling.delete(job);
       paint(job);
-      if (!open(job)) break;
-      await new Promise((ok) => setTimeout(ok, job.seconds > 20 ? 1000 : 350));
-      try {
-        const r = await fetch(`/v1/cortiq/media/jobs/${job.id}`, { cache: "no-store" });
-        if (r.status === 404) job.state = "gone";
-        else if (r.ok) Object.assign(job, await r.json());
-      } catch { /* the server starts again: it will know */ }
     }
     if (document.hidden) { doneAway = true; renderTop(); }
     saveChat();
     renderTop();
   }
-  const cancel = (job) => fetch(`/v1/cortiq/media/jobs/${job.id}/cancel`, { method: "POST" }).catch(() => {});
+  async function cancel(job) {
+    cancelling.set(job, true);
+    paint(job);
+    if (!job.id) {
+      const ac = inFlight.get(job);
+      if (ac) ac.abort();
+      job.state = "cancelled";
+      cancelling.delete(job);
+      paint(job);
+      saveChat();
+      renderTop();
+      return;
+    }
+    try {
+      const r = await fetch(`/v1/cortiq/media/jobs/${job.id}/cancel`, { method: "POST" });
+      if (r.status === 404) {
+        job.state = "gone";
+        cancelling.delete(job);
+      } else if (r.ok) {
+        const j = await r.json().catch(() => ({}));
+        if (j.state) {
+          const { cancelled: _, ...rest } = j;
+          Object.assign(job, rest);
+        }
+        if (!open(job)) cancelling.delete(job);
+      }
+    } catch { /* watchJob retries while cancelling is set */ }
+    paint(job);
+    saveChat();
+    renderTop();
+  }
 
   /** Every job of the conversation. */
   const jobs = () => chat.flatMap((m) => [...(m.made || []), ...(m.voice ? [m.voice] : [])]);
@@ -483,11 +623,21 @@ const studio = (() => {
         user.sounds = user.sounds.map((s) => (heard ? { ...s, url: at(job, heard.file) } : s));
       }
     } catch (e) {
-      job.state = "failed";
-      job.error = e instanceof TypeError ? t("chat.lost") : e.message;
+      if (e && e.name === "AbortError") {
+        job.state = "cancelled";
+        job.error = null;
+      } else {
+        job.state = "failed";
+        job.error = e instanceof TypeError ? t("chat.lost") : e.message;
+      }
+      cancelling.delete(job);
       paint(job);
       saveChat();
+      renderTop();
       return;
+    }
+    if (cancelling.has(job)) {
+      cancel(job);
     }
     saveChat();
     await follow(job);
@@ -521,23 +671,52 @@ const studio = (() => {
     if (open(job)) c.move();
   }
 
+  function stageText(job) {
+    if (cancelling.has(job) || job.stage === "cancelling") return t("make.cancelling");
+    if (job.state === "waiting") return job.ahead ? t("make.queue", { n: num(job.ahead) }) : t("make.starting");
+    const st = String(job.stage || "").toLowerCase();
+    let label = "";
+    if (st.includes("loading")) label = t("make.loading");
+    else if (st.includes("transcribing")) label = t("make.stageTranscribing");
+    else if (st.includes("text encoder")) label = t("make.stageText");
+    else if (st.includes("encoding")) label = t("make.stageEncoding");
+    else if (st.includes("decoding")) label = t("make.stageDecoding");
+    else if (st.includes("saving")) label = t("make.stageSaving");
+    else if (st.includes("upscale") || st.includes("tile")) label = t("make.stageUpscaling");
+    else if (st.includes("generating") || st.includes("denoise") || st.includes("step") || st === "ar") label = t("make.stageGenerating");
+    else if (!job.of) label = t("make.loading");
+    else if (job.at >= job.of) label = t("make.finishing");
+    else label = t("make.working");
+    if (job.of > 1) return `${label} · ${t("make.step", { a: num(job.at), b: num(job.of) })}`;
+    return label;
+  }
+
   function progress(job, c) {
     const doing = el("b", {}), bar = el("i", {}), left = el("span", { class: "muted" });
+    const meta = el("div", { class: "doing-meta" });
+    const cancelBtn = el("button", { type: "button", class: "copy", onclick: () => cancel(job) }, t("make.cancel"));
     c.live = true;
     c.move = () => {
-      const s = job.seconds || 0, waits = job.state === "waiting", steps = job.of > 2;
-      doing.textContent = waits ? (job.ahead ? t("make.queue", { n: num(job.ahead) }) : t("make.starting"))
-        : !job.of ? t("make.loading") : job.at >= job.of ? t("make.finishing") : steps ? t("make.step", { a: num(job.at), b: num(job.of) }) : t("make.working");
-      const share = waits ? 0 : job.usual ? Math.min(0.97, s / job.usual) : steps ? (job.at / job.of) * 0.95 : 0;
+      const s = job._liveSec != null ? job._liveSec : (job.seconds || 0);
+      const waits = job.state === "waiting";
+      const isCancelling = cancelling.has(job) || job.stage === "cancelling";
+      const steps = job.of > 2;
+      const share = waits || isCancelling ? 0 : job.usual ? Math.min(0.97, s / job.usual) : steps ? Math.min(0.97, job.at / job.of) : 0;
+      const label = stageText(job);
+      doing.textContent = share > 0 && !waits ? `${label} (${Math.round(share * 100)}%)` : label;
       bar.parentElement.classList.toggle("unsure", !waits && !share);
       bar.style.width = share || waits ? `${share * 100}%` : "";
-      const rest = job.usual ? job.usual - s : 0;
-      left.textContent = waits ? "" : [span(s), rest > 2 ? t("make.left", { s: span(Math.ceil(rest)) }) : !job.usual && !job.of && s > 10 ? t("make.first") : null].filter(Boolean).join(" · ");
+      const estTotal = job.usual || (steps && job.at >= 2 && s >= 1.5 ? s * (job.of / job.at) : 0);
+      const rest = estTotal ? estTotal - s : 0;
+      left.textContent = waits ? "" : [span(s), !isCancelling && rest > 2 ? t("make.left", { s: span(Math.ceil(rest)) }) : !isCancelling && !estTotal && !job.of && s > 10 ? t("make.first") : null].filter(Boolean).join(" · ");
+      meta.textContent = [job.name || job.maker, job.device].filter(Boolean).join(" · ");
+      meta.hidden = !meta.textContent;
+      cancelBtn.disabled = isCancelling;
     };
     return [el("div", { class: "card doing" },
-      el("div", { class: "doing-head" }, el("span", { class: "doing-icon" }, icon(job.kind)), doing, left,
-        el("button", { type: "button", class: "copy", onclick: (e) => { e.currentTarget.disabled = true; cancel(job); } }, t("make.cancel"))),
-      el("div", { class: "bar tall" }, bar))];
+      el("div", { class: "doing-head" }, el("span", { class: "doing-icon" }, icon(job.kind)), doing, left, cancelBtn),
+      el("div", { class: "bar tall" }, bar),
+      meta)];
   }
 
   function result(job, c) {
@@ -751,6 +930,7 @@ const studio = (() => {
   function takeShelf(j) {
     const before = shelf;
     shelf = j;
+    if (j.resources) resources = j.resources;
     for (const f of j.files) {
       const seen = (flow[f.file] || []).filter(([ms, at]) => Date.now() - ms < 10000 && at <= f.at);
       flow[f.file] = f.state === "running" ? [...seen, [Date.now(), f.at]] : [];
@@ -762,12 +942,12 @@ const studio = (() => {
   }
 
   /** Look again and again while something comes or the window is open; the download itself needs no page. */
-  async function watch() {
+  async function watchShelf() {
     clearTimeout(shelfTimer);
     // A server that starts again right now goes on with it afterwards.
     try { takeShelf(await getJson("/v1/cortiq/media/shelf")); } catch { /* not up yet */ }
     clearTimeout(shelfTimer);
-    if ($("add").open || coming().length) shelfTimer = setTimeout(watch, $("add").open ? 700 : 2000);
+    if ($("add").open || coming().length) shelfTimer = setTimeout(watchShelf, $("add").open ? 700 : 2000);
   }
 
   async function act(f, what) {
@@ -779,7 +959,7 @@ const studio = (() => {
       if (r.ok) takeShelf(j);
       else drawShelf();
     } catch { /* the next look tells */ }
-    watch();
+    watchShelf();
   }
 
   /** What a download says of itself. */
@@ -800,7 +980,7 @@ const studio = (() => {
     if (!$("add").open || !shelf) return;
     const own = !shelf.refused;
     $("add-folder").textContent = own ? [t("add.folder", { d: shelf.folder }), shelf.free != null && t("add.free", { n: gb(shelf.free) })].filter(Boolean).join(" · ") : t("add.remote");
-    draw("add-list", [lang, own, asking, stays, shelf.files.map((f) => [f.file, f.state, f.fault, f.path])], () => {
+    draw("add-list", [lang, own, asking, stays, shelf.resources, shelf.files.map((f) => [f.file, f.state, f.fault, f.path])], () => {
       rows = {};
       return shelf.files.map((f) => {
         const button = (key, what, cls = "btn small") => el("button", { type: "button", class: cls, "aria-label": `${t(key)}: ${f.name}`, onclick: (e) => { e.currentTarget.disabled = true; act(f, what); } }, t(key));
@@ -816,9 +996,12 @@ const studio = (() => {
         const bar = el("i", {}), text = el("small", { class: "muted" });
         const shows = moving(f) || f.state === "stopped";
         if (shows) rows[f.file] = { bar, text };
+        const fit = f.memory && shelf.resources ? assessResources(estimateNeedMb(f.memory, f.kind, {}), shelf.resources) : null;
+        const fitKey = fit && (fit.level === "good" ? "add.fitGood" : fit.level === "warn" ? "add.fitTight" : "add.fitOver");
+        const fitBadge = fit && el("span", { class: `shelf-fit ${fit.level}`, title: fit.text }, t(fitKey, { need: fit.needGb }));
         const why = stays[f.file] || f.state === "failed" && f.fault && t(FAULTS[f.fault.code], { a: gb(f.fault.need || 0), b: gb(f.fault.free || 0), e: f.fault.text || "" });
         return el("div", { class: "shelf" }, icon(f.kind),
-          el("div", {}, el("b", {}, t(KINDS[f.kind].name)), el("small", { class: "muted" }, el("a", { href: f.page, target: "_blank", rel: "noopener" }, f.name), ` · ${gb(f.bytes)} ${t("unit.gb")}`)),
+          el("div", {}, el("b", {}, t(KINDS[f.kind].name)), el("small", { class: "muted" }, el("a", { href: f.page, target: "_blank", rel: "noopener" }, f.name), ` · ${gb(f.bytes)} ${t("unit.gb")}`), fitBadge || ""),
           el("div", { class: "shelf-do" }, ...buttons),
           shows && el("div", { class: "shelf-way" }, el("div", { class: "bar tall" }, bar), text),
           sure && el("p", { class: "shelf-way" }, t("add.sure", { n: gb(f.bytes) }), el("small", { class: "muted" }, f.path)),
@@ -838,7 +1021,7 @@ const studio = (() => {
     [asking, stays] = ["", {}];
     $("add").showModal();
     drawShelf();
-    watch();
+    watchShelf();
   }
 
   // ── Together ─────────────────────────────────────────────

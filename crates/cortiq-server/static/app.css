@@ -246,6 +246,12 @@ details.think div { padding: 0 12px 10px; white-space: pre-wrap; overflow-wrap: 
 .doing-head .copy { margin-left: auto; }
 .doing-head b { font-weight: 550; }
 .doing-icon { display: grid; color: var(--accent); }
+.doing-meta { margin-top: 6px; font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.media-res { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; margin-top: 8px; padding: 8px 12px; font-size: 12.5px; }
+.shelf-fit { display: inline-block; margin-left: 8px; font-size: 12px; padding: 1px 7px; border-radius: 999px; font-variant-numeric: tabular-nums; }
+.shelf-fit.good { background: var(--good-soft); color: var(--good); }
+.shelf-fit.warn { background: var(--warn-soft); color: var(--warn); }
+.shelf-fit.bad { background: var(--bad-soft); color: var(--bad); }
 .bar.unsure i { width: 30%; animation: sway 1.4s ease-in-out infinite alternate; }
 @keyframes sway { to { transform: translateX(233%); } }
 .result { --tall: min(54dvh, 640px); display: block; max-width: 100%; max-height: var(--tall); border-radius: 12px; }
