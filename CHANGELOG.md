@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- wgpu on Windows/DX12: the compute programs FXC refuses (X3694, X4026, X3663, X3511/X3550) are written so it takes them, workgroup memory is no longer zeroed on DX12 where FXC expands the zeroing into a store per element, and the kernels whose workgroup memory exceeds the 32 KB that shader model 5.1 allows are not created there. `cortiq upscale` on SeedVR2 measured on Windows: processor, Vulkan, DX12 and CUDA, 9 runs and 21 comparisons against the Linux reference frames pass (`scripts/seedvr2/accept_wsa_report_windows.md`).
+
 ## [0.9.71] — 2026-12-26
 
 ### Added
