@@ -930,8 +930,7 @@ fn drafts_worth(told: &[f32], first: f32, row: f32, step: f32) -> usize {
     best.1
 }
 
-/// What a check of drafts costs here, from the rounds so far.
-/// What a check costs, for both ranges of [`ONE_ROW`].
+/// What a check of drafts costs here, from the rounds so far, for both ranges of [`ONE_ROW`].
 static DRAFT_COST: std::sync::Mutex<[Price; 2]> = std::sync::Mutex::new([Price::NONE; 2]);
 
 #[derive(Clone, Copy)]

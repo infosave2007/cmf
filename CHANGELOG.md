@@ -13,8 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hy4.1-flash on CUDA weighs its drafts by what a round without them takes now that such a round replays a recorded graph: that time is
   taken anew as the answer goes on, below and past 2,048 positions apart, the first draft of a check pays for leaving the graph, and the
   drafter is believed as far as its drafts have held in the conversation. On an RTX PRO 6000 with `q4tp`, sampled at 0.9: twenty
-  questions of eight kinds 92.6 → 95.3 tok/s, prose 71.2 → 73.8, four conversations at once 125 → 157 together. Which drafts are
-  accepted is decided as before.
+  questions of eight kinds 92.6 → 95.3 tok/s, prose 71.2 → 73.8, four conversations at once 125 → 157 together; with `q2tp`
+  107.7 → 111.9, 85.7 → 89.0 and 129 → 158. Which drafts are accepted is decided as before.
 
 ### Fixed
 - `cortiq-engine`'s package leaves out the test models of GLM-5.4 and Ling-3.3-flash, over crates.io's 10 MB with them.
