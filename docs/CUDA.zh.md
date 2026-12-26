@@ -1030,6 +1030,9 @@ cortiq glmloop-join --config Ling-3.3-flash --parts parts --kinds common,gu4 --q
 启动后的第一张图片在 CUDA 上需 3.3 秒，在 Vulkan 上需 6.1 秒，之后分别为 0.6 秒和 1.5 秒。HumanEval（贪心、不开启推理）：164 题中解决 158 题。约 20,000 个 token 的
 提示词，CUDA 的读取速度约为九倍；智能体请使用 CUDA。
 
+请不要对该模型启用 `CMF_GLM_KEEP`。只保留 34,816 个专家中最常用的 10,569 个（占画像选择的 61 %）时，同一文件在 13 个简单问题中答错 6 个；
+使用全部专家时全部答对。
+
 ### GLM-5.4 铺在多张显卡上，以及大于显存与内存的文件
 
 `CMF_CUDA_SPREAD=all` 时每张显卡得到一段连续的层，分界的选取使路由统计中最常用的专家在自己的显卡上有位置。数据流在显卡之间直接传递（NVLink 或总线）。
@@ -1129,7 +1132,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_GLM_GUESTS=N` | CUDA：供 GLM-5.4 与 Ling-3.3-flash 过路专家使用的位置，按显卡大小为 64 至 256。一次通过所需而没有位置的专家，一部分经总线送入这些位置在显卡上计算，其余同时由处理器计算；比例按两者实测的速度分配 |
 | `CMF_GLM_DENSE=N` | CUDA：在 N 个位置以内，提示词的各行与全部键计算得分，索引未选中的部分用掩码屏蔽；超过后则与每 128 行所选位置的并集计算。默认 12288；0 表示每行只读自己选中的位置，与生成 token 时相同 |
 | `CMF_GLM_SCORES_MB=N` | CUDA：每块得分的大小，默认 64（显卡缓存能容纳的量） |
-| `CMF_GLM_MANY=N` | 提示词中从多少行起把专家解包做整块矩阵乘法：CUDA 为 32，Vulkan 为 16 |
+| `CMF_GLM_MANY=N` | 提示词中从多少行起把专家解包做整块矩阵乘法：CUDA 上 GLM-5.4 为 8，专家较小的 Ling-3.3-flash 为 64；Vulkan 为 16 |
 | `CMF_GLM_UNITS=0` | Vulkan：GLM-5.4 的提示词不用显卡的矩阵单元 |
 | `CMF_GLM_PROF=N` | GLM-5.4 各计算核的用时：CUDA 上为每个提示词和每第 N 次少量行的调用，Vulkan 上取 1 为每次调用；会使调用变慢 |
 | `CMF_Q2_HOST=8`、`CMF_Q2_HOST=0` | 处理器上的 `q2tp` 行：输入取 8 位而不是 16 位（误差 0.3 %，而不是 0.001 %）；用通用计算核代替专门的计算核 |

@@ -1249,6 +1249,9 @@ sampling:
 The first picture after a start takes 3.3 s on CUDA and 6.1 s on Vulkan, later ones 0.6 and 1.5 s. HumanEval, greedy and without reasoning: 158 of 164. A prompt
 of 20,000 tokens is read some nine times faster on CUDA; for agents take CUDA.
 
+Leave `CMF_GLM_KEEP` alone with this model. Cut to the 10,569 most used of its 34,816 experts (61 % of the profile's picks), the same file got 6
+of 13 simple questions wrong; with all of them it gets none wrong.
+
 ### GLM-5.4 over several cards, and a file larger than cards and memory
 
 With `CMF_CUDA_SPREAD=all` each card gets a run of the layers, cut so that the experts the profile calls the busiest find a
@@ -1355,7 +1358,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_GLM_PDL=0` | CUDA, compute capability 9 and up: GLM-5.4's kernels do not start while the one before them ends |
 | `CMF_GLM_DENSE=N` | CUDA: up to N positions a prompt's rows are scored against all keys, and what the index did not pick is masked; beyond that against the union of the picks of 128 rows. 12288 by default; 0: every row reads its own picks, as an answer's token does |
 | `CMF_GLM_SCORES_MB=N` | CUDA: the size of a piece of those scores, 64 by default (what the card's cache holds) |
-| `CMF_GLM_MANY=N` | rows of a prompt from which an expert is unpacked for whole matrix products: 32 on CUDA, 16 on Vulkan |
+| `CMF_GLM_MANY=N` | rows of a prompt from which an expert is unpacked for whole matrix products: on CUDA 8 for GLM-5.4, 64 for the smaller experts of Ling-3.3-flash; 16 on Vulkan |
 | `CMF_GLM_UNITS=0` | Vulkan: GLM-5.4's prompts without the card's matrix units |
 | `CMF_GLM_PROF=N` | the time of GLM-5.4's kernels, of each prompt and of each Nth call of a few rows on CUDA, of every call with 1 on Vulkan; it slows the calls down |
 | `CMF_Q2_HOST=8`, `CMF_Q2_HOST=0` | the host's `q2tp` rows with 8-bit inputs instead of 16-bit ones (0.3 % off instead of 0.001 %); by the general kernels instead of those made for them |

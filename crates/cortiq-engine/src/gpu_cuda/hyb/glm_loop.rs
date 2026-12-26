@@ -57,8 +57,11 @@ const TOGETHER: usize = 128;
 /// Rows of a prompt's expert batch, and rows of one of its jobs.
 const LOT: usize = 2048;
 const JOB: usize = 64;
-/// Rows from which a prompt's expert is worth expanding to f16 for cuBLAS (`CMF_GLM_MANY`).
-const MANY: usize = 64;
+/// Rows from which a prompt's expert is worth expanding to f16 for cuBLAS (`CMF_GLM_MANY`): its launches cost the same whatever the
+/// size, the reading of the weights does not. Measured on experts of 5 and of 12 million weights a matrix.
+fn many_rows(weights: usize) -> usize {
+    if weights > 8 << 20 { 8 } else { 64 }
+}
 /// Experts without a place that are on the card in passing: at least so many, up to four times that on a card with room for
 /// thousands (`CMF_GLM_GUESTS`); and how many of them a launch waits for.
 const GUESTS: usize = 64;
@@ -2569,7 +2572,7 @@ unsafe fn moe_big(k_all: &mut Cards, bs: &mut [Big], m: &Model, owner: usize, vi
     let mark = if plain.is_some() { RAW } else { 0 };
     let mut lot_plain = Lot::default();
     // the experts of many rows: each one's place in the lists
-    let most = env("CMF_GLM_MANY").unwrap_or(MANY).max(1);
+    let most = env("CMF_GLM_MANY").unwrap_or_else(|| many_rows(cfg.dim * cfg.moe_inter)).max(1);
     let least = if plain.is_some() { most.min(STEP + 1) } else { most };
     let (mut rows, mut wts, mut many) = (Vec::with_capacity(n * k * 4), Vec::with_capacity(n * k * 4), vec![None; e]);
     for (x, u) in uses.iter().enumerate().filter(|(_, u)| u.len() >= least) {
