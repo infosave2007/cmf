@@ -247,10 +247,11 @@ pub unsafe fn caches(c: &Ctx, st: &mut State, fx: &HFuncs, ml: &MlaL, ds: &DsaL,
             None => 0u64,
         };
         unsafe {
+            let pthr = if ds.id == 128 && ds.kp <= 8 { 512 } else { ds.id as u32 };
             c.launch(
                 fx.hy4_pool,
                 ((p1 - p0) as u32, 1),
-                ds.id as u32,
+                pthr,
                 ds.id * 4,
                 kargs!(ikc, hx.kv.ptr, hx.kg.ptr, ds.ape.ptr, hx.knw.ptr, eps, hx.invf.ptr, turns, rope_i, pooled, p0_i, kp_i, id_i),
             )?;
@@ -266,11 +267,25 @@ pub fn shares(plan: &HPlan) -> bool {
 }
 
 /// A call's rows into the caches: the latents and the rotated shared keys, the token keys, and the groups they complete.
+/// When `cip` is `Some(ci)` (and there are no vision turns), launches graph-safe `hy_hy4_put_ci` + `hy_hy4_pool_ci`.
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn keys(c: &Ctx, fx: &HFuncs, (ml, ds, hx): (&MlaL, &DsaL, &HyIx), dc: &DsaCall, kva: u64, xk: u64, xs: usize, tab: u64, eps: f32, n: usize) -> Res<()> {
+pub unsafe fn keys(c: &Ctx, fx: &HFuncs, (ml, ds, hx): (&MlaL, &DsaL, &HyIx), dc: &DsaCall, kva: u64, xk: u64, xs: usize, tab: u64, eps: f32, n: usize, cip: Option<u64>) -> Res<()> {
     let (st_i, lora_i, rope_i) = ((ml.lora + ml.rope) as i32, ml.lora as i32, hx.rope as i32);
     let (xs_i, id_i, pos_i) = (xs as i32, ds.id as i32, dc.pos0 as i32);
+    let pthr = if ds.id == 128 && ds.kp <= 8 { 512 } else { ds.id as u32 };
     unsafe {
+        if let Some(ci) = cip {
+            let (n_i, kp_i, zero_u) = (n as i32, ds.kp as i32, 0u64);
+            let grid = ((n.div_ceil(ds.kp) + 1) as u32, 1);
+            c.launch(fx.hy4_put_ci, (n as u32, 1), 256, 0, kargs!(kva, st_i, ml.kv_a_norm.ptr, lora_i, rope_i, eps, xk, xs_i, ds.k_norm.ptr, id_i, tab, dc.lat, dc.ikc, ci))?;
+            return c.launch(
+                fx.hy4_pool_ci,
+                grid,
+                pthr,
+                ds.id * 4,
+                kargs!(dc.ikc, hx.kv.ptr, hx.kg.ptr, ds.ape.ptr, hx.knw.ptr, eps, hx.invf.ptr, zero_u, rope_i, dc.pooled, ci, n_i, kp_i, id_i),
+            );
+        }
         c.launch(fx.hy4_put, (n as u32, 1), 256, 0, kargs!(kva, st_i, ml.kv_a_norm.ptr, lora_i, rope_i, eps, xk, xs_i, ds.k_norm.ptr, id_i, tab, dc.lat, dc.ikc, pos_i))?;
         let (p0, p1) = (dc.pos0 / ds.kp, (dc.pos0 + n) / ds.kp);
         if p1 == p0 {
@@ -288,7 +303,7 @@ pub unsafe fn keys(c: &Ctx, fx: &HFuncs, (ml, ds, hx): (&MlaL, &DsaL, &HyIx), dc
         c.launch(
             fx.hy4_pool,
             ((p1 - p0) as u32, 1),
-            ds.id as u32,
+            pthr,
             ds.id * 4,
             kargs!(dc.ikc, hx.kv.ptr, hx.kg.ptr, ds.ape.ptr, hx.knw.ptr, eps, hx.invf.ptr, turns, rope_i, dc.pooled, p0_i, kp_i, id_i),
         )
@@ -324,7 +339,7 @@ pub unsafe fn parts(c: &Ctx, fx: &HFuncs, plan: &HPlan, a: &AttnL, (ml, mb): (&M
         let (o0, o1) = (from(mb.op[0].ptr, od * 2), from(mb.op[1].ptr, od * 2));
         if let (Some((ds, db, hx)), Some(dc)) = (index, p.bk.dsa[at.0]) {
             let xk = from(db.xk.ptr, db.xstride * 4);
-            unsafe { keys(c, fx, (ml, ds, hx), &dc, from(mb.kva.ptr, (ml.lora + ml.rope) * 4), xk, db.xstride, tab, eps, n)? };
+            unsafe { keys(c, fx, (ml, ds, hx), &dc, from(mb.kva.ptr, (ml.lora + ml.rope) * 4), xk, db.xstride, tab, eps, n, None)? };
             if dc.mode {
                 let held = db.held.as_ref().ok_or("no room for the rows of an index")?;
                 let (sel, nsel) = if dc.sel == 0 { (db.sel.ptr, db.nsel.ptr) } else { (dc.sel, dc.nsel) };

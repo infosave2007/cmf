@@ -239,6 +239,8 @@ pub(super) struct HFuncs {
     /// device holds of each
     mmpkg: [cs::CUfunction; 2],
     mmpkg_res: [u32; 2],
+    /// Compact active-count virtual-block kernels: `[nt][tb-1][ks_idx][kd_idx]` (kd 6 -> 0, kd 1 -> 1).
+    mmpkc: [[[[cs::CUfunction; 2]; 2]; 2]; 3],
     /// The grouped experts' launches: `hy_mmp_8_2_8` (32 rows a job), `hy_mmp_16_1_8` (64).
     mmp_g: [cs::CUfunction; 2],
     /// Volta FP16 Tensor Core grouped MoE + multi-GPU job filter kernels.
@@ -247,6 +249,8 @@ pub(super) struct HFuncs {
     f32_to_h1_jobs: cs::CUfunction,
     moe_filter_jobs: cs::CUfunction,
     moe_filter_jobs_n: cs::CUfunction,
+    moe_filter_jobs_c: cs::CUfunction,
+    copy_p2p_u16: cs::CUfunction,
     q24_wmma_g: cs::CUfunction,
 
     split: cs::CUfunction,
@@ -273,6 +277,8 @@ pub(super) struct HFuncs {
     field_h1: cs::CUfunction,
     field_h2: cs::CUfunction,
     field_h2_n: cs::CUfunction,
+    f32_h2: cs::CUfunction,
+    f32_h2_n: cs::CUfunction,
     /// `hy_i8_wmma1_{1,2}_1_{8,16}` (8-row single-plane FP16) for Volta/Turing.
     i8_wmma1: [[cs::CUfunction; 2]; 2],
     /// `hy_i8_wmma_{1,2,4}_1_{8,16}` (22-bit hi+lo FP16 pair) for Volta/Turing.
@@ -322,7 +328,9 @@ pub(super) struct HFuncs {
     mhc_route_ihc_norm: cs::CUfunction,
     engram: cs::CUfunction,
     hy4_put: cs::CUfunction,
+    hy4_put_ci: cs::CUfunction,
     hy4_pool: cs::CUfunction,
+    hy4_pool_ci: cs::CUfunction,
     rope_rows: cs::CUfunction,
     hy4_attn: cs::CUfunction,
     hy4_out: cs::CUfunction,
@@ -465,6 +473,16 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
     }
     let mmpkg = [func(module, "hy_mmpkg_1_1_16_6")?, func(module, "hy_mmpkg_1_1_16_5")?];
     let mmpkg_res = [super::resident_blocks(mmpkg[0], 512), super::resident_blocks(mmpkg[1], 512)];
+    let mut mmpkc = [[[[std::ptr::null_mut(); 2]; 2]; 2]; 3];
+    for (ni, nt) in [1usize, 2, 4].into_iter().enumerate() {
+        for tb in 1..=2usize {
+            for (ki, ks) in [8usize, 16].into_iter().enumerate() {
+                for (di, kd) in [6i32, 1].into_iter().enumerate() {
+                    mmpkc[ni][tb - 1][ki][di] = func(module, &format!("hy_mmpkc_{nt}_{tb}_{ks}_{kd}"))?;
+                }
+            }
+        }
+    }
     let mmpk32 = [func(module, "hy_mmpkp_1_1_32_6")?, func(module, "hy_mmpk_1_1_32_6")?, func(module, "hy_mmpk_2_1_32_6")?, func(module, "hy_mmpk_4_1_32_6")?];
     Ok(HFuncs {
         pf: reads.filter(|_| std::env::var_os("CMF_HYB_PF").is_none()).map_or_else(pf_on, |r| r.ahead),
@@ -474,12 +492,15 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
         mmpk32,
         mmpkg,
         mmpkg_res,
+        mmpkc,
         mmp_g: [func(module, "hy_mmp_8_2_8")?, func(module, "hy_mmp_16_1_8")?],
         moe_gather_h1: func(module, "hy_moe_gather_h1")?,
         moe_gather_h1_jobs: func(module, "hy_moe_gather_h1_jobs")?,
         f32_to_h1_jobs: func(module, "hy_f32_to_h1_jobs")?,
         moe_filter_jobs: func(module, "hy_moe_filter_jobs")?,
         moe_filter_jobs_n: func(module, "hy_moe_filter_jobs_n")?,
+        moe_filter_jobs_c: func(module, "hy_moe_filter_jobs_c")?,
+        copy_p2p_u16: func(module, "hy_copy_p2p_u16")?,
         q24_wmma_g: func(module, "hy_q24_wmma_g_4_8")?,
 
         moe_topk: func(module, "hy_moe_topk")?,
@@ -511,6 +532,8 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
         field_h1: func(module, "hy_field_h1")?,
         field_h2: func(module, "hy_field_h2")?,
         field_h2_n: func(module, "hy_field_h2_n")?,
+        f32_h2: func(module, "hy_f32_h2")?,
+        f32_h2_n: func(module, "hy_f32_h2_n")?,
         i8_wmma1: [
             [func(module, "hy_i8_wmma1_1_1_8")?, func(module, "hy_i8_wmma1_1_1_16")?],
             [func(module, "hy_i8_wmma1_2_1_8")?, func(module, "hy_i8_wmma1_2_1_16")?],
@@ -563,7 +586,9 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
         mhc_route_ihc_norm: func(module, "hy_mhc_route_ihc_norm")?,
         engram: func(module, "hy_engram")?,
         hy4_put: func(module, "hy_hy4_put")?,
+        hy4_put_ci: func(module, "hy_hy4_put_ci")?,
         hy4_pool: func(module, "hy_hy4_pool")?,
+        hy4_pool_ci: func(module, "hy_hy4_pool_ci")?,
         rope_rows: func(module, "hy_rope_rows")?,
         hy4_attn: func(module, "hy_hy4_attn")?,
         hy4_out: func(module, "hy_hy4_out")?,
@@ -1174,6 +1199,64 @@ impl MmaSet {
     /// The window's rows of x (as split planes) through every matrix.
     unsafe fn run(&self, c: &Ctx, fx: &HFuncs, p: &Planes, cols: usize, n: usize) -> Res<()> {
         unsafe { self.run_at(c, fx, p, cols, n, wmma_mode()) }
+    }
+
+    /// Direct f32 -> Volta exact FP16-pair WMMA path (skips `hy_split` round-trip when eligible).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_f32(&self, c: &Ctx, fx: &HFuncs, x_f32: u64, xstride: usize, cols: usize, n: usize, fallback: &Planes) -> Res<()> {
+        let wm = wmma_mode();
+        let wm_hit = wm == 4 || wm == 1 || (wm == 3 && n >= 2);
+        let fast = wm == 4 && n >= 5;
+        if self.n > 0 && self.blr.is_none() && wm_hit && !fast && self.kd == Some(1) && n <= 16 {
+            if let Some((o0, o1, sc, cap)) = &fx.wmma_scr {
+                let width = self.pre.as_ref().map_or(xstride, |pr| pr.width);
+                if width % 32 == 0 && n * width <= *cap {
+                    let k16 = match decode_ks() {
+                        Some(k) if n <= NMAX => k == 16,
+                        _ => self.ks16,
+                    };
+                    let ks = if k16 { 16 } else { 8 };
+                    let (xs_i, n_i) = (xstride as i32, n as i32);
+                    if let Some(pre) = &self.pre {
+                        let os_i = pre.width as i32;
+                        let cols0 = pre.ents.first().map_or(0, |e| e.2);
+                        if pre.regions > 1 && cols0 > 0 && cols0 % 32 == 0 && pre.ents.iter().all(|&(_, _, cj, _)| cj == cols0) {
+                            let (nreg_i, c_i) = (pre.regions as i32, cols0 as i32);
+                            let warps = (n * pre.regions * (cols0 / 32)) as u32;
+                            unsafe {
+                                c.launch(fx.f32_h2_n, (warps.div_ceil(8), 1), 256, 0, kargs!(x_f32, xs_i, pre.tab.ptr, nreg_i, c_i, n_i, o0.ptr, o1.ptr, os_i, sc.ptr))?;
+                            }
+                        } else {
+                            for &(cf, fields, cols_j, at) in &pre.ents {
+                                let (f_i, c_i, at_i) = (fields as i32, cols_j as i32, at as i32);
+                                let warps = (n * fields.max(1) * (cols_j / 32)) as u32;
+                                unsafe {
+                                    c.launch(fx.f32_h2, (warps.div_ceil(8), 1), 256, 0, kargs!(x_f32, xs_i, cf, f_i, c_i, n_i, o0.ptr, o1.ptr, os_i, at_i, sc.ptr))?;
+                                }
+                            }
+                        }
+                    } else {
+                        let (w_i, z_i, nul) = (width as i32, 0i32, 0u64);
+                        let warps = (n * (width / 32)) as u32;
+                        unsafe {
+                            c.launch(fx.f32_h2, (warps.div_ceil(8), 1), 256, 0, kargs!(x_f32, xs_i, nul, z_i, w_i, n_i, o0.ptr, o1.ptr, w_i, z_i, sc.ptr))?;
+                        }
+                    }
+                    let (nj, w_i, cols_i) = (self.n, width as i32, cols as i32);
+                    return unsafe {
+                        if n == 1 && wmma_n1_on() {
+                            c.launch(fx.i8_wmma_n1[k16 as usize], (self.blocks[0], 1), (32 * ks) as u32, 0, kargs!(self.bufs[0].ptr, nj, o0.ptr, o1.ptr, sc.ptr, cols_i))
+                        } else {
+                            c.launch(fx.i8_wmma[nt_of(n)][k16 as usize], (self.blocks[0], 1), (32 * ks) as u32, 0, kargs!(self.bufs[0].ptr, nj, o0.ptr, o1.ptr, sc.ptr, w_i, n_i, cols_i))
+                        }
+                    };
+                }
+            }
+        }
+        unsafe {
+            split(c, fx, fallback, x_f32, xstride, cols, n)?;
+            self.run(c, fx, fallback, cols, n)
+        }
     }
 
     /// [`Self::run`] with Volta's int8 kernels chosen by the caller (`wm` as in [`wmma_mode`], 0: none).
@@ -2611,6 +2694,7 @@ struct PeerExec {
     xp0: u64,
     xp1: u64,
     xp_bytes: usize,
+    act_cnt: u64,
     grouped: std::sync::Mutex<PeerGrouped>,
 }
 
@@ -2624,7 +2708,7 @@ impl PeerExec {
         if rc != cs::cudaError_enum::CUDA_SUCCESS {
             return Err(format!("peer ev_go create: {rc:?}"));
         }
-        let res = (|| -> Res<(Arc<HFuncs>, cs::CUevent, u64, u64, u64, u64, u64, u64)> {
+        let res = (|| -> Res<(Arc<HFuncs>, cs::CUevent, u64, u64, u64, u64, u64, u64, u64)> {
             let _on = super::CardGuard::enter(pc);
             let fx = {
                 let mut pst = pc.st.lock().unwrap();
@@ -2649,16 +2733,18 @@ impl PeerExec {
             let q1 = Buf::new(qq_bytes)?;
             let x0 = Buf::new(xp_bytes)?;
             let x1 = Buf::new(xp_bytes)?;
-            let (gu_p, dn_p, q0_p, q1_p, x0_p, x1_p) = (gu.ptr, dn.ptr, q0.ptr, q1.ptr, x0.ptr, x1.ptr);
+            let ac = Buf::new(4)?;
+            let (gu_p, dn_p, q0_p, q1_p, x0_p, x1_p, ac_p) = (gu.ptr, dn.ptr, q0.ptr, q1.ptr, x0.ptr, x1.ptr, ac.ptr);
             std::mem::forget(gu);
             std::mem::forget(dn);
             std::mem::forget(q0);
             std::mem::forget(q1);
             std::mem::forget(x0);
             std::mem::forget(x1);
-            Ok((fx, ev_done, gu_p, dn_p, q0_p, q1_p, x0_p, x1_p))
+            std::mem::forget(ac);
+            Ok((fx, ev_done, gu_p, dn_p, q0_p, q1_p, x0_p, x1_p, ac_p))
         })();
-        let (fx, ev_done, gu_a, dn_a, qq0, qq1, xp0, xp1) = match res {
+        let (fx, ev_done, gu_a, dn_a, qq0, qq1, xp0, xp1, act_cnt) = match res {
             Ok(v) => v,
             Err(e) => {
                 unsafe { let _ = cs::cuEventDestroy_v2(ev_go); }
@@ -2680,6 +2766,7 @@ impl PeerExec {
             xp0,
             xp1,
             xp_bytes,
+            act_cnt,
             grouped: std::sync::Mutex::new(PeerGrouped {
                 gu_a: 0,
                 dn_a: 0,
@@ -2712,7 +2799,7 @@ impl Drop for PeerExec {
         let _on = super::CardGuard::enter(self.pc);
         unsafe {
             let _ = cs::cuEventDestroy_v2(self.ev_done);
-            for p in [self.gu_a, self.dn_a, self.qq0, self.qq1, self.xp0, self.xp1] {
+            for p in [self.gu_a, self.dn_a, self.qq0, self.qq1, self.xp0, self.xp1, self.act_cnt] {
                 if p != 0 {
                     let _ = cu::free_sync(p);
                 }
@@ -2733,6 +2820,7 @@ struct HyFilterCard {
     arena_hi: u64,
     qq0_new: u64,
     qq1_new: u64,
+    dst_cnt: u64,
 }
 
 #[repr(C)]
@@ -6027,6 +6115,7 @@ pub(super) struct HPlan {
     c0_arena: (u64, u64),
     c0_gu_a: Option<Buf>,
     c0_dn_a: Option<Buf>,
+    c0_act_cnt: Option<Buf>,
     /// Hy4-flash's Engram rows: per Engram layer the call's memory rows
     /// (f32, uploaded before a call), their planes, the projections
     /// `[row][(1 + ns)·hidden]` and the rows' on flags; the memory width.
@@ -8319,7 +8408,7 @@ fn build(
         })
         .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
     let has_vres = out.iter().any(|l| matches!(&l.mix, Mix::Attn(a) if a.vres.is_some()));
-    let (peer_exec, c0_arena, c0_gu_a, c0_dn_a) = if peer_exec_on() && moe_bufs.is_some() {
+    let (peer_exec, c0_arena, c0_gu_a, c0_dn_a, c0_act_cnt) = if peer_exec_on() && moe_bufs.is_some() {
         let mb = moe_bufs.as_ref().unwrap();
         let jbytes = mb.smax * std::mem::size_of::<HyJob>();
         if !peer_exec_ranges.is_empty() {
@@ -8345,18 +8434,18 @@ fn build(
                 let pex = Arc::new(pex);
                 st.hyb.peer_execs.insert(uid, (c0_arena, pex.clone()));
                 tracing::info!("cuda hybrid: active parallel MoE enabled across card {} and peer(s) {:?}", c.ordinal, ords);
-                (pex, c0_arena, Some(Buf::new(jbytes)?), Some(Buf::new(jbytes)?))
+                (pex, c0_arena, Some(Buf::new(jbytes)?), Some(Buf::new(jbytes)?), Some(Buf::new(4)?))
             } else {
-                (Arc::new(Vec::new()), c0_arena, None, None)
+                (Arc::new(Vec::new()), c0_arena, None, None, None)
             }
         } else if let Some(&(saved_c0, ref saved_pex)) = st.hyb.peer_execs.get(&uid) {
             tracing::info!("cuda hybrid: active parallel MoE attached (reused) across card {} and {} peer(s)", c.ordinal, saved_pex.len());
-            (saved_pex.clone(), saved_c0, Some(Buf::new(jbytes)?), Some(Buf::new(jbytes)?))
+            (saved_pex.clone(), saved_c0, Some(Buf::new(jbytes)?), Some(Buf::new(jbytes)?), Some(Buf::new(4)?))
         } else {
-            (Arc::new(Vec::new()), c0_arena, None, None)
+            (Arc::new(Vec::new()), c0_arena, None, None, None)
         }
     } else {
-        (Arc::new(Vec::new()), c0_arena, None, None)
+        (Arc::new(Vec::new()), c0_arena, None, None, None)
     };
     drop(_stage_buf);
     Ok(HPlan {
@@ -8456,6 +8545,7 @@ fn build(
         c0_arena,
         c0_gu_a,
         c0_dn_a,
+        c0_act_cnt,
         engram: eng_bufs,
     })
 }
@@ -9675,7 +9765,16 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                             }
                             let (xs_i, id_i, pos_i) = (db.xstride as i32, ds.id as i32, dc.pos0 as i32);
                             if let Some(hx) = &ds.hy {
-                                hy4_rows::keys(c, fx, (ml, ds, hx), &dc, mb.kva.ptr, db.xk.ptr, db.xstride, tabl, eps, n)?;
+                                let cip_g = if hy4_graph_on()
+                                    && !dc.mode
+                                    && bk.ci.get((ai - 1) * 8).is_some_and(|&p| p as usize == dc.pos0)
+                                    && crate::hy4::picture_turns(&plan.invf, dc.pos0..dc.pos0 + n).is_none()
+                                {
+                                    Some(cib + ((ai - 1) * 8 * 4) as u64)
+                                } else {
+                                    None
+                                };
+                                hy4_rows::keys(c, fx, (ml, ds, hx), &dc, mb.kva.ptr, db.xk.ptr, db.xstride, tabl, eps, n, cip_g)?;
                             } else {
                             c.launch(
                                 fx.dsa_put,
@@ -10120,11 +10219,10 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                             )?,
                         }
                         let lpl = Planes { p0: lap[0].ptr, p1: lap[1].ptr, p2: lap[1].ptr, stride: lt.dim };
-                        split(c, fx, &lpl, lacc.ptr, lt.dim, lt.dim, n)?;
                         if !m.shared {
                             cu::memset_d8_async(mb.dsh.ptr, 0, n * hidden * 4, c.stream).map_err(derr)?;
                         }
-                        lt.ms_up.run(c, fx, &lpl, lt.dim, n)?;
+                        lt.ms_up.run_f32(c, fx, lacc.ptr, lt.dim, lt.dim, n, &lpl)?;
                         return Ok(());
                     }
                     if moe_into != plan.h.ptr {
@@ -10205,9 +10303,9 @@ unsafe fn mhc_out(c: &Ctx, fx: &HFuncs, hidden: usize, m: &MhcL, mp: &MhcPlan, r
     let (ns_i, hid_i) = (mp.ns as i32, hidden as i32);
     let grid = (hidden.div_ceil(256) as u32, n as u32);
     unsafe {
-        // Hy4-flash: fuse the product's sandwich norm into its merge, spread across blocks
+        // Hy4-flash: fuse the product's sandwich norm into its merge, spread across 256-col blocks
         if let Some((w, eps)) = norm {
-            let mgrid = (hidden.div_ceil(512) as u32, n as u32);
+            let mgrid = (hidden.div_ceil(256) as u32, n as u32);
             c.launch(fx.mhc_norm_merge, mgrid, 256, 0, kargs!(rows.r, rows.yo, w.ptr, rows.coef, ns_i, hid_i, eps))?;
         } else {
             c.launch(fx.mhc_merge, grid, 256, 0, kargs!(rows.r, rows.yo, rows.coef, ns_i, hid_i))?;
@@ -10446,11 +10544,55 @@ unsafe fn moe_routed_launch(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &M
                 let (z64, zi) = (0u64, 0i32);
                 let ev_go = plan.peer_exec[0].ev_go;
                 let n_cards = 1 + plan.peer_exec.len();
+                let kd_c = |kd: Option<usize>| match kd {
+                    Some(0) => Some(0usize), // KD = 6 (q4tp)
+                    Some(4) => Some(1usize), // KD = 1 (q2tp)
+                    _ => None,
+                };
+                if let (Some(c0_cnt), Some(k0), Some(k1)) = (&plan.c0_act_cnt, kd_c(m.kd.0), kd_c(m.kd.1)) {
+                    if s_n <= 256 && n_cards <= 8 && moe_compact_c_on() {
+                        let mut pack = HyFilterPack::default();
+                        pack.c[0] = HyFilterCard { dst_gu: c0_gu.ptr, dst_dn: c0_dn.ptr, arena_lo: c0_lo, arena_hi: c0_hi, qq0_new: 0, qq1_new: 0, dst_cnt: c0_cnt.ptr };
+                        for (pi, pe) in plan.peer_exec.iter().enumerate() {
+                            pack.c[pi + 1] = HyFilterCard { dst_gu: pe.gu_a, dst_dn: pe.dn_a, arena_lo: pe.arena_lo, arena_hi: pe.arena_hi, qq0_new: pe.qq0, qq1_new: pe.qq1, dst_cnt: pe.act_cnt };
+                        }
+                        c.launch(fx.moe_filter_jobs_c, (n_cards as u32, 1), 256, 0, kargs!(mb.gu_a.ptr, mb.dn_a.ptr, pack, si, q0, q1, bg, bd))?;
+                        c.record_event(ev_go)?;
+                        let xp_copy = if compact.is_some() { n * m.k * ehid * 2 } else { n * xs * 2 };
+                        let n_u16 = (xp_copy / 2) as i32;
+                        let copy_grid = ((n_u16 as usize).div_ceil(8).div_ceil(256).clamp(1, 32) as u32, 1);
+                        let gu_cap = if n == 1 { 640u32 } else { 1280u32 };
+                        let dn_cap = if n == 1 { 320u32 } else { 640u32 };
+                        let gu_grid = ((s_n as u32 * bpg).min(gu_cap).max(1), 1);
+                        let dn_grid = ((s_n as u32 * bpd).min(dn_cap).max(1), 1);
+                        for pe in plan.peer_exec.iter() {
+                            pe.pc.current()?;
+                            pe.pc.wait_event(ev_go)?;
+                            let (p_xp0, p_xp1) = if xp_copy <= pe.xp_bytes {
+                                pe.pc.launch(pe.fx.copy_p2p_u16, copy_grid, 256, 0, kargs!(xp0, xp1, pe.xp0, pe.xp1, n_u16))?;
+                                (pe.xp0, pe.xp1)
+                            } else {
+                                (xp0, xp1)
+                            };
+                            pe.pc.launch(pe.fx.mmpkc[nt_of(n)][t][ks_idx][k0], gu_grid, threads, 0, kargs!(pe.gu_a, pe.act_cnt, bg, p_xp0, p_xp1, p_xp1, xs_i, ni, hi))?;
+                            pe.pc.launch(pe.fx.mmpkc[nt_of(n)][t][ks_idx][k1], dn_grid, threads, 0, kargs!(pe.dn_a, pe.act_cnt, bd, pe.qq0, pe.qq1, pe.qq1, ps_i, ni, inter_i))?;
+                            pe.pc.record_event(pe.ev_done)?;
+                        }
+                        c.current()?;
+                        if c0_lo < c0_hi {
+                            c.launch(fx.mmpkc[nt_of(n)][t][ks_idx][k0], gu_grid, threads, 0, kargs!(c0_gu.ptr, c0_cnt.ptr, bg, xp0, xp1, xp1, xs_i, ni, hi))?;
+                            moe_t(c, 2, &mut tm)?;
+                            c.launch(fx.mmpkc[nt_of(n)][t][ks_idx][k1], dn_grid, threads, 0, kargs!(c0_dn.ptr, c0_cnt.ptr, bd, q0, q1, q1, ps_i, ni, inter_i))?;
+                            moe_t(c, 3, &mut tm)?;
+                        }
+                        return Ok(true);
+                    }
+                }
                 if n_cards <= 8 {
                     let mut pack = HyFilterPack::default();
-                    pack.c[0] = HyFilterCard { dst_gu: c0_gu.ptr, dst_dn: c0_dn.ptr, arena_lo: c0_lo, arena_hi: c0_hi, qq0_new: 0, qq1_new: 0 };
+                    pack.c[0] = HyFilterCard { dst_gu: c0_gu.ptr, dst_dn: c0_dn.ptr, arena_lo: c0_lo, arena_hi: c0_hi, qq0_new: 0, qq1_new: 0, dst_cnt: 0 };
                     for (pi, pe) in plan.peer_exec.iter().enumerate() {
-                        pack.c[pi + 1] = HyFilterCard { dst_gu: pe.gu_a, dst_dn: pe.dn_a, arena_lo: pe.arena_lo, arena_hi: pe.arena_hi, qq0_new: pe.qq0, qq1_new: pe.qq1 };
+                        pack.c[pi + 1] = HyFilterCard { dst_gu: pe.gu_a, dst_dn: pe.dn_a, arena_lo: pe.arena_lo, arena_hi: pe.arena_hi, qq0_new: pe.qq0, qq1_new: pe.qq1, dst_cnt: 0 };
                     }
                     c.launch(fx.moe_filter_jobs_n, (n_cards as u32, 1), 256, 0, kargs!(mb.gu_a.ptr, mb.dn_a.ptr, pack, si, q0, q1, zi))?;
                 } else {
@@ -10588,6 +10730,23 @@ impl Drop for GraphRec {
 fn graphs_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_CUDA_GRAPH").as_deref() != Ok("0")) && !super::prof_on() && !KT_TOKEN.with(|k| k.get())
+}
+
+/// `CMF_HYB_HY4_GRAPH=0|1`: 4-GPU CUDA Graph capture for Hy4.1-flash (DSA + P2P peers).
+/// Default off on Volta (`sm_70`) where eager multi-stream launches beat cross-context graph replay.
+fn hy4_graph_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("CMF_HYB_HY4_GRAPH").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => super::cc_major() >= 8,
+    })
+}
+
+/// `CMF_HYB_MOE_COMPACT_C=0`: disable compact active-count multi-GPU MoE launches (`hy_mmpkc`).
+fn moe_compact_c_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_HYB_MOE_COMPACT_C").as_deref() != Ok("0"))
 }
 
 thread_local! {
@@ -10892,7 +11051,23 @@ unsafe fn run_small_inner(
         // a prompt read through this path a chunk at a time launches directly:
         // capturing a graph per chunk shape cost more than the chunk
         // (a streamed plan's host patches the jobs between the launches)
-        if !graphs_on() || DIRECT.with(|d| d.get()) || plan.stream.is_some() || plan.turns.is_some() || plan.dsa.is_some() || !plan.peer_exec.is_empty() || hy4_cap_armed() {
+        static GRAPH_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let try_multi_gpu_graph = plan.dsa.is_some() || !plan.peer_exec.is_empty();
+        let dsa_graph_ok = plan.dsa.is_none()
+            || (hy4_graph_on()
+                && bk.parts.is_empty()
+                && bk.dsa.iter().all(|d| d.is_none_or(|x| !x.mode))
+                && crate::hy4::picture_turns(&plan.invf, pos0..pos0 + n).is_none());
+        let peer_graph_ok = plan.peer_exec.is_empty() || hy4_graph_on();
+        let skip_graph = !graphs_on()
+            || DIRECT.with(|d| d.get())
+            || plan.stream.is_some()
+            || plan.turns.is_some()
+            || hy4_cap_armed()
+            || !dsa_graph_ok
+            || !peer_graph_ok
+            || (try_multi_gpu_graph && GRAPH_FAIL.load(Ordering::Relaxed));
+        if skip_graph {
             launch(c, plan, &bk, n, tape, plan.ci.ptr, plan.tab.ptr, taps)?;
             if head {
                 head_launch(c, plan, n)?;
@@ -10914,6 +11089,10 @@ unsafe fn run_small_inner(
         let mut sig: Vec<u64> = bk.layers.iter().flatten().copied().collect();
         sig.extend(bk.scratch);
         sig.push(bk.grid as u64);
+        sig.push(plan.peer_exec.len() as u64);
+        for dc in bk.dsa.iter().flatten() {
+            sig.extend([dc.lat, dc.ikc, dc.pooled, dc.sel, dc.nsel]);
+        }
         sig.extend(bk.far.iter().map(|&f| f as u64));
         sig.extend(bk.farp.iter().map(|&(m, sc, r)| (m as u64) << 33 | (sc.to_bits() as u64) << 1 | r as u64));
         sig.extend(taps.iter().flat_map(|&(tl, dst)| [tl as u64, dst]));
@@ -10928,13 +11107,27 @@ unsafe fn run_small_inner(
                 };
                 eprintln!("cuda hybrid: recording a graph for {n} rows (tape {tape}, head {head}): {why}");
             }
-            let exec = capture(c, || {
+            let cap_res = capture(c, || {
                 launch(c, plan, &bk, n, tape, plan.ci.ptr, plan.tab.ptr, taps)?;
                 if head {
                     head_launch(c, plan, n)?;
                 }
                 Ok(())
-            })?;
+            });
+            let exec = match cap_res {
+                Ok(ex) => ex,
+                Err(e) if try_multi_gpu_graph => {
+                    tracing::warn!("cuda hybrid graph capture unsupported, falling back to eager: {e}");
+                    GRAPH_FAIL.store(true, Ordering::Relaxed);
+                    let _ = c.current();
+                    launch(c, plan, &bk, n, tape, plan.ci.ptr, plan.tab.ptr, taps)?;
+                    if head {
+                        head_launch(c, plan, n)?;
+                    }
+                    return Ok(if head { rows } else { 0 });
+                }
+                Err(e) => return Err(e),
+            };
             st.hyb.graphs.insert(key, GraphRec { exec, sig });
         }
         let g = &st.hyb.graphs[&key];
@@ -12073,10 +12266,10 @@ unsafe fn moe_grouped(c: &Ctx, st: &mut State, plan: &HPlan, fx: &HFuncs, m: &Mo
             let n_cards = 1 + plan.peer_exec.len();
             if n_cards <= 8 {
                 let mut pack = HyFilterPack::default();
-                pack.c[0] = HyFilterCard { dst_gu: c0_gu_a, dst_dn: c0_dn_a, arena_lo: c0_lo, arena_hi: c0_hi, qq0_new: c0_q0, qq1_new: c0_q1 };
+                pack.c[0] = HyFilterCard { dst_gu: c0_gu_a, dst_dn: c0_dn_a, arena_lo: c0_lo, arena_hi: c0_hi, qq0_new: c0_q0, qq1_new: c0_q1, dst_cnt: 0 };
                 for (pi, pe) in plan.peer_exec.iter().enumerate() {
                     let pt = p_ptrs[pi];
-                    pack.c[pi + 1] = HyFilterCard { dst_gu: pt.0, dst_dn: pt.1, arena_lo: pe.arena_lo, arena_hi: pe.arena_hi, qq0_new: pt.6, qq1_new: pt.7 };
+                    pack.c[pi + 1] = HyFilterCard { dst_gu: pt.0, dst_dn: pt.1, arena_lo: pe.arena_lo, arena_hi: pe.arena_hi, qq0_new: pt.6, qq1_new: pt.7, dst_cnt: 0 };
                 }
                 c.launch(fx.moe_filter_jobs_n, (n_cards as u32, 1), 256, 0, kargs!(gu_a, dn_a, pack, jmax_i, qq0, qq1, f32_gu))?;
             } else {

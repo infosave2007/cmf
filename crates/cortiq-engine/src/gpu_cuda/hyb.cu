@@ -1660,6 +1660,24 @@ MMPKP(32, 6) MMPK(1, 1, 32, 6) MMPK(2, 1, 32, 6) MMPK(4, 1, 32, 6)
         }                                                                                                       \
     }
 MMPKG(16, 6) MMPKG(16, 5)
+// Compact active-count virtual-block kernels for multi-GPU CUDA graphs
+#define MMPKC(NT, TB, KS, KD)                                                                                   \
+    extern "C" __global__ void __launch_bounds__(32 * KS) hy_mmpkc_##NT##_##TB##_##KS##_##KD(                   \
+        const HyJob* __restrict__ j, const int* __restrict__ nj_p, int bpj, const u16* __restrict__ x0,         \
+        const u16* __restrict__ x1, const u16* __restrict__ x2, int xstride, int n, int cols)                   \
+    {                                                                                                           \
+        PDL_PRO();                                                                                              \
+        const int nj = *nj_p;                                                                                   \
+        const int nblk = nj * bpj;                                                                              \
+        for (int vb = blockIdx.x; vb < nblk; vb += gridDim.x) {                                                 \
+            mmp_body<NT, TB, KS, KD>(j, nj, x0, x1, x2, xstride, n, cols, vb);                                  \
+            __syncthreads();                                                                                    \
+        }                                                                                                       \
+    }
+#define MMPKC3(TB, KS, KD) MMPKC(1, TB, KS, KD) MMPKC(2, TB, KS, KD) MMPKC(4, TB, KS, KD)
+#define MMPKC4(KD) MMPKC3(1, 8, KD) MMPKC3(2, 8, KD) MMPKC3(1, 16, KD) MMPKC3(2, 16, KD)
+MMPKC4(6)
+MMPKC4(1)
 MMPK4(6)
 MMPK4(5)
 MMPK4(3)
@@ -1748,6 +1766,54 @@ extern "C" __global__ void hy_field_h2_n(const u16* __restrict__ p0, const u16* 
     const HyFold f = tab[ri];
     const size_t at = (size_t)j * pstride + (size_t)g * 32 + lane;
     float v = __fadd_rn(__uint_as_float((u32)p0[at] << 16), __uint_as_float((u32)p1[at] << 16));
+    if (f.cf) v = __fmul_rn(v, ((const float*)f.cf)[(size_t)g * 32 + lane]);
+    u16 hi, lo;
+    float down;
+    const size_t dst_col = (size_t)f.at + (size_t)g * 32;
+    const size_t to = (size_t)j * ostride + dst_col + hy_h2_group(v, lane, hi, lo, down);
+    o0[to] = hi;
+    o1[to] = lo;
+    if (lane == 0) sc[(size_t)j * (ostride >> 5) + (dst_col >> 5)] = down;
+}
+
+// Direct f32 -> power-of-two scaled FP16-pair layout (skips bf16-plane split round-trip).
+extern "C" __global__ void hy_f32_h2(const float* __restrict__ x, int xstride,
+                                     const float* __restrict__ cf, int fields, int cols, int n,
+                                     u16* __restrict__ o0, u16* __restrict__ o1, int ostride, int ooff,
+                                     float* __restrict__ sc)
+{
+    const int nf = fields > 0 ? fields : 1;
+    const size_t w = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, gpr = cols >> 5;
+    const int g = (int)(w % gpr);
+    const size_t jf = w / gpr;
+    const int fi = (int)(jf % nf), j = (int)(jf / nf);
+    if (j >= n) return;
+    float v = x[(size_t)j * xstride + (size_t)g * 32 + lane];
+    if (fields > 0 && cf) v = __fmul_rn(v, cf[(size_t)fi * cols + (size_t)g * 32 + lane]);
+    u16 hi, lo;
+    float down;
+    const size_t dst_col = (size_t)ooff + (size_t)fi * cols + (size_t)g * 32;
+    const size_t to = (size_t)j * ostride + dst_col + hy_h2_group(v, lane, hi, lo, down);
+    o0[to] = hi;
+    o1[to] = lo;
+    if (lane == 0) sc[(size_t)j * (ostride >> 5) + (dst_col >> 5)] = down;
+}
+
+// Batched variant of `hy_f32_h2`: processes all `nreg` uniform-width regions from `tab`.
+extern "C" __global__ void hy_f32_h2_n(const float* __restrict__ x, int xstride,
+                                       const HyFold* __restrict__ tab, int nreg, int cols, int n,
+                                       u16* __restrict__ o0, u16* __restrict__ o1, int ostride,
+                                       float* __restrict__ sc)
+{
+    const size_t w = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, gpr = cols >> 5;
+    const int g = (int)(w % gpr);
+    const size_t jr = w / gpr;
+    const int ri = (int)(jr % nreg), j = (int)(jr / nreg);
+    if (j >= n) return;
+    const HyFold f = tab[ri];
+    float v = x[(size_t)j * xstride + (size_t)g * 32 + lane];
     if (f.cf) v = __fmul_rn(v, ((const float*)f.cf)[(size_t)g * 32 + lane]);
     u16 hi, lo;
     float down;
@@ -5945,7 +6011,7 @@ extern "C" __global__ void hy_mhc_norm_merge(float* __restrict__ R, const float*
     }
     __syncthreads();
     const float inv = inv_s;
-    const int c0 = chunk * 512, c1 = min(dim, c0 + 512);
+    const int c0 = chunk * 256, c1 = min(dim, c0 + 256);
     for (int e = c0 + tid; e < c1; e += T) {
         const float yv = __fmul_rn(__fmul_rn(yr[e], inv), nw[e]);
         float t[4];
@@ -6927,11 +6993,11 @@ extern "C" __global__ void hy_dsa_out(const float* __restrict__ olat, const floa
 
 // A block a row: the latent normed and the shared key rotated (the row's
 // table `tab`, sin / cos pairs) into the latent cache, the token key normed.
-extern "C" __global__ void hy_hy4_put(const float* __restrict__ kva, int kstride, const float* __restrict__ lw, int lora, int rope,
-                                      float eps, const float* __restrict__ xk, int xstride, const float* __restrict__ tkw, int id,
-                                      const float* __restrict__ tab, float* __restrict__ lat, float* __restrict__ ikc, int pos0)
+__device__ __forceinline__ void hy_hy4_put_body(const float* __restrict__ kva, int kstride, const float* __restrict__ lw,
+                                                int lora, int rope, float eps, const float* __restrict__ xk, int xstride,
+                                                const float* __restrict__ tkw, int id, const float* __restrict__ tab,
+                                                float* __restrict__ lat, float* __restrict__ ikc, int pos0)
 {
-    PDL_PRO();
     __shared__ float red[32];
     const int r = blockIdx.x, tid = threadIdx.x;
     const size_t pos = (size_t)pos0 + r;
@@ -6957,40 +7023,56 @@ extern "C" __global__ void hy_hy4_put(const float* __restrict__ kva, int kstride
     for (int i = tid; i < id; i += blockDim.x) ikc[pos * id + i] = __fmul_rn(__fmul_rn(k[i], kinv), tkw[i]);
 }
 
-// Groups [p0, p0 + np), a block a group (blockDim = id): value and gate
+extern "C" __global__ void hy_hy4_put(const float* __restrict__ kva, int kstride, const float* __restrict__ lw, int lora, int rope,
+                                      float eps, const float* __restrict__ xk, int xstride, const float* __restrict__ tkw, int id,
+                                      const float* __restrict__ tab, float* __restrict__ lat, float* __restrict__ ikc, int pos0)
+{
+    PDL_PRO();
+    hy_hy4_put_body(kva, kstride, lw, lora, rope, eps, xk, xstride, tkw, id, tab, lat, ikc, pos0);
+}
+
+extern "C" __global__ void hy_hy4_put_ci(const float* __restrict__ kva, int kstride, const float* __restrict__ lw, int lora, int rope,
+                                         float eps, const float* __restrict__ xk, int xstride, const float* __restrict__ tkw, int id,
+                                         const float* __restrict__ tab, float* __restrict__ lat, float* __restrict__ ikc,
+                                         const int* __restrict__ ci)
+{
+    PDL_PRO();
+    hy_hy4_put_body(kva, kstride, lw, lora, rope, eps, xk, xstride, tkw, id, tab, lat, ikc, ci[0]);
+}
+
+// Groups [p0, p0 + np), a block a group (512 threads for id=128, kp<=8): value and gate
 // projections of the group's token keys (f32 `[id][id]`), the gate plus the
 // group's position embedding softmaxed over the slots, the mixture normed
 // (knw) and its last `rope` channels rotated at the group's first position.
-extern "C" __global__ void hy_hy4_pool(const float* __restrict__ ikc, const float* __restrict__ kv, const float* __restrict__ kg,
-                                       const float* __restrict__ ape, const float* __restrict__ knw, float eps,
-                                       const float* __restrict__ invf, const float* __restrict__ turns, int rope, float* __restrict__ pooled,
-                                       int p0, int kp, int id)
+__device__ __forceinline__ void hy_hy4_pool_body(const float* __restrict__ ikc, const float* __restrict__ kv,
+                                                 const float* __restrict__ kg, const float* __restrict__ ape,
+                                                 const float* __restrict__ knw, float eps, const float* __restrict__ invf,
+                                                 const float* __restrict__ turns, int rope, float* __restrict__ pooled,
+                                                 int p0, int kp, int id)
 {
-    PDL_PRO();
     extern __shared__ float key[];
     __shared__ float red[32];
     __shared__ float stk[8][128];
     const size_t p = (size_t)p0 + blockIdx.x;
     const int d = threadIdx.x;
     float m;
-    if (id <= 128 && kp <= 8 && (id & 31) == 0) {
-        for (int t = 0; t < kp; t++) stk[t][d] = ikc[(p * kp + t) * id + d];
+    if (id == 128 && kp <= 8 && blockDim.x >= 128 && (blockDim.x & 31) == 0) {
+        if (d < 128) {
+            for (int t = 0; t < kp; t++) stk[t][d] = ikc[(p * kp + t) * 128 + d];
+        }
         __syncthreads();
-        const int lane = d & 31, warp = d >> 5, NW = id >> 5;
-        for (int row = warp; row < id; row += NW) {
+        const int lane = d & 31, warp = d >> 5, NW = blockDim.x >> 5;
+        for (int row = warp; row < 128; row += NW) {
+            const float4 wv = ((const float4*)(kv + (size_t)row * 128))[lane];
+            const float4 wg = ((const float4*)(kg + (size_t)row * 128))[lane];
             float a[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
             float b[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-            const float* kvr = kv + (size_t)row * id;
-            const float* kgr = kg + (size_t)row * id;
-            for (int c = lane; c < id; c += 32) {
-                const float wv = kvr[c], wg = kgr[c];
 #pragma unroll
-                for (int t = 0; t < 8; t++) {
-                    if (t < kp) {
-                        const float tv = stk[t][c];
-                        a[t] = fmaf(wv, tv, a[t]);
-                        b[t] = fmaf(wg, tv, b[t]);
-                    }
+            for (int t = 0; t < 8; t++) {
+                if (t < kp) {
+                    const float4 tv = ((const float4*)stk[t])[lane];
+                    a[t] = fmaf(wv.x, tv.x, fmaf(wv.y, tv.y, fmaf(wv.z, tv.z, wv.w * tv.w)));
+                    b[t] = fmaf(wg.x, tv.x, fmaf(wg.y, tv.y, fmaf(wg.z, tv.z, wg.w * tv.w)));
                 }
             }
 #pragma unroll
@@ -7006,7 +7088,7 @@ extern "C" __global__ void hy_hy4_pool(const float* __restrict__ ikc, const floa
                 float g[8];
                 float mx = -3.0e38f;
                 for (int t = 0; t < kp; t++) {
-                    g[t] = b[t] + ape[(size_t)t * id + row];
+                    g[t] = b[t] + ape[(size_t)t * 128 + row];
                     mx = fmaxf(mx, g[t]);
                 }
                 float z = 0.0f, acc = 0.0f;
@@ -7019,7 +7101,7 @@ extern "C" __global__ void hy_hy4_pool(const float* __restrict__ ikc, const floa
             }
         }
         __syncthreads();
-        m = key[d];
+        m = (d < 128) ? key[d] : 0.0f;
     } else {
         float v[8], g[8];
         float mx = -3.0e38f;
@@ -7043,8 +7125,9 @@ extern "C" __global__ void hy_hy4_pool(const float* __restrict__ ikc, const floa
         m = acc / z;
     }
     const float ss = hy_block_sum(m * m, red);
-    key[d] = m * rsqrtf(ss / (float)id + eps) * knw[d];
+    if (d < id) key[d] = m * rsqrtf(ss / (float)id + eps) * knw[d];
     __syncthreads();
+    if (d >= id) return;
     const int half = rope >> 1, base = id - rope;
     float o = key[d];
     if (d >= base) {
@@ -7061,6 +7144,27 @@ extern "C" __global__ void hy_hy4_pool(const float* __restrict__ ikc, const floa
         else o = key[d] * c + key[d - half] * sn;
     }
     pooled[p * id + d] = o;
+}
+
+extern "C" __global__ void hy_hy4_pool(const float* __restrict__ ikc, const float* __restrict__ kv, const float* __restrict__ kg,
+                                       const float* __restrict__ ape, const float* __restrict__ knw, float eps,
+                                       const float* __restrict__ invf, const float* __restrict__ turns, int rope, float* __restrict__ pooled,
+                                       int p0, int kp, int id)
+{
+    PDL_PRO();
+    hy_hy4_pool_body(ikc, kv, kg, ape, knw, eps, invf, turns, rope, pooled, p0, kp, id);
+}
+
+extern "C" __global__ void hy_hy4_pool_ci(const float* __restrict__ ikc, const float* __restrict__ kv, const float* __restrict__ kg,
+                                          const float* __restrict__ ape, const float* __restrict__ knw, float eps,
+                                          const float* __restrict__ invf, const float* __restrict__ turns, int rope, float* __restrict__ pooled,
+                                          const int* __restrict__ ci, int n_rows, int kp, int id)
+{
+    PDL_PRO();
+    const int pos0 = ci[0];
+    const int p0 = pos0 / kp, p1 = (pos0 + n_rows) / kp;
+    if ((int)blockIdx.x >= p1 - p0) return;
+    hy_hy4_pool_body(ikc, kv, kg, ape, knw, eps, invf, turns, rope, pooled, p0, kp, id);
 }
 
 // The rotary slice of every head of n rows, in place: x[r][h·hstride + off
@@ -7341,11 +7445,78 @@ struct HyFilterCard {
     u64 arena_hi;
     u64 qq0_new;
     u64 qq1_new;
+    u64 dst_cnt;
 };
 
 struct HyFilterPack {
     HyFilterCard c[8];
 };
+
+// Graph-capturable P2P dual-plane copy executed on the peer card's stream.
+extern "C" __global__ void hy_copy_p2p_u16(const u16* __restrict__ s0, const u16* __restrict__ s1,
+                                           u16* __restrict__ d0, u16* __restrict__ d1, int n_u16)
+{
+    const bool aligned = ((n_u16 & 7) == 0)
+        && (((u64)s0 | (u64)s1 | (u64)d0 | (u64)d1) & 15u) == 0;
+    if (aligned) {
+        const int n4 = n_u16 >> 3;
+        const uint4* a0 = (const uint4*)s0;
+        const uint4* a1 = (const uint4*)s1;
+        uint4* b0 = (uint4*)d0;
+        uint4* b1 = (uint4*)d1;
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += gridDim.x * blockDim.x) {
+            b0[i] = a0[i];
+            b1[i] = a1[i];
+        }
+    } else {
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_u16; i += gridDim.x * blockDim.x) {
+            d0[i] = s0[i];
+            d1[i] = s1[i];
+        }
+    }
+}
+
+// Compacting multi-GPU job filter (nj <= 256, 256 threads/block, 1 block per card).
+// Writes only active kept jobs with compacted blk0 = idx * bpj and stores count in *fc.dst_cnt.
+extern "C" __global__ void hy_moe_filter_jobs_c(const HyJob* __restrict__ src_gu, const HyJob* __restrict__ src_dn,
+                                                HyFilterPack pack, int nj, u64 qq0_old, u64 qq1_old,
+                                                int bpg, int bpd)
+{
+    const HyFilterCard fc = pack.c[blockIdx.x];
+    HyJob* dst_gu = (HyJob*)fc.dst_gu;
+    HyJob* dst_dn = (HyJob*)fc.dst_dn;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    __shared__ int wsum[8];
+    HyJob g, d;
+    bool keep = false;
+    if (tid < nj) {
+        g = src_gu[tid];
+        d = src_dn[tid];
+        keep = (g.rows > 0) && (d.rows > 0) && (g.w >= fc.arena_lo) && (g.w < fc.arena_hi)
+            && (d.w >= fc.arena_lo) && (d.w < fc.arena_hi);
+    }
+    const unsigned mask = __ballot_sync(FULL, keep);
+    if (lane == 0) wsum[warp] = __popc(mask);
+    __syncthreads();
+    int base = 0;
+    for (int w = 0; w < warp; w++) base += wsum[w];
+    if (keep) {
+        const int idx = base + __popc(mask & ((1u << lane) - 1u));
+        g.blk0 = idx * bpg;
+        d.blk0 = idx * bpd;
+        if (fc.qq0_new != 0) {
+            g.y = fc.qq0_new + (g.y - qq0_old);
+            if (fc.qq1_new != 0) g.res = fc.qq1_new + (g.res - qq1_old);
+        }
+        dst_gu[idx] = g;
+        dst_dn[idx] = d;
+    }
+    if (tid == 0) {
+        int tot = 0;
+        for (int w = 0; w < 8; w++) tot += wsum[w];
+        *(int*)fc.dst_cnt = tot;
+    }
+}
 
 // Fused multi-GPU job filter: block `blockIdx.x` handles card `pack.c[blockIdx.x]`.
 extern "C" __global__ void hy_moe_filter_jobs_n(const HyJob* __restrict__ src_gu, const HyJob* __restrict__ src_dn,
