@@ -7,19 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.73] — 2026-12-26
+
 ### Changed
 - NemoChonk on CUDA shares a single token's off-card `q4tp` experts across CPU threads through the activation as well as
   both projections. On AVX2 the host packs inputs in registers and schedules rows in groups of four. The cards expand
   the row parameters of incoming experts, and the host selects cache victims without rescanning all their scores.
   On several cards under 40 GB the cache can keep compact experts at their natural slot sizes instead of rounding
   them up twice. AVX2 accumulates four independent results together without changing the order of their sums.
+  On four Tesla V100 with `q4tp` one conversation went from 63.6 to 65.7 tok/s and two at once from 64.9 to 67.9 together (#331).
 - The NemoChonk topic worker reuses similarities between unchanged topics when it merges two of them.
 
 ### Fixed
 - NemoChonk on CUDA reports each round's expert choices with its own row count before the next prompt. Short prompt
   blocks no longer count as answer steps, and late predictions from the previous answer cannot overwrite the new ones.
-
-### Fixed
 - Hy4.1-flash on CUDA reads long prompts in long calls again after several conversations at once. Those that were over kept their caches
   on the card, 5.3 GB for three of them with `q4tp` on an RTX PRO 6000, and prompts went on in calls of 512 rows instead of 2,048. Now a
   long prompt takes that room when it is worth more than the next turn of the conversation it belonged to: 3,791 tokens are read in 2.4 s
