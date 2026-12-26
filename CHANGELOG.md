@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.71] — 2026-12-26
+
 ### Added
 - Ling-3.3-flash (`bailing_moe_v3_vl`, 560B, 25B active): 63 layers of delta attention, whose state does not grow with the text, 9 of
   latent attention with an index over blocks of four positions, 512 experts a layer chosen by groups, pictures. On the processor, CUDA
