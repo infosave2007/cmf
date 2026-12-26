@@ -44,6 +44,8 @@ struct Want {
 pub(super) struct Places {
     /// By layer: the scores of its coldest places at its last turn.
     cold: Vec<Vec<f32>>,
+    /// Scratch for the global cutoff, reused across layers and steps.
+    scores: Vec<f32>,
     /// By layer and card: the scores of its experts there. A layer takes as long as the card with the most of its work.
     load: Vec<Vec<f32>>,
     /// The experts that wait for a place.
@@ -51,6 +53,58 @@ pub(super) struct Places {
     /// The moves ahead since the first layer's turn.
     ahead: usize,
     last: usize,
+}
+
+impl Places {
+    /// Even queued misses have scores from the previous answer and the
+    /// prompt can bring them in before their turn. Keep the allocations,
+    /// not those candidates or the old cutoffs. No transfers are cancelled.
+    pub(super) fn forget_predictions(&mut self) {
+        self.wants.clear();
+        self.cold.iter_mut().for_each(Vec::clear);
+        self.load.iter_mut().for_each(|cards| cards.fill(0.0));
+        self.ahead = 0;
+    }
+}
+
+#[test]
+fn a_new_prompt_drops_stale_candidates_and_scores() {
+    let mut p = Places::default();
+    for (e, asked) in [false, true, false].into_iter().enumerate() {
+        p.wants.push(Want { li: 0, e, need: 1, score: 1.0, asked });
+    }
+    p.cold.push(vec![2.0]);
+    p.load.push(vec![5.0, 4.0]);
+    p.forget_predictions();
+    assert!(p.wants.is_empty() && p.cold[0].is_empty());
+    assert_eq!(p.load[0], [0.0, 0.0]);
+}
+
+/// The score at zero-based rank UNDER across the sorted layers, exactly
+/// as if we flattened them. First select on the last of every full block:
+/// at least (UNDER / BLOCK + 1) * BLOCK scores cannot exceed that bound.
+/// Only the shorter prefixes strictly below it need a second selection.
+fn cold_line(cold: &[Vec<f32>], scores: &mut Vec<f32>) -> f32 {
+    const BLOCK: usize = 16;
+    scores.clear();
+    for layer in cold {
+        scores.extend(layer.chunks_exact(BLOCK).map(|b| b[BLOCK - 1]));
+    }
+    let bound = if scores.len() > UNDER / BLOCK {
+        Some(*scores.select_nth_unstable_by(UNDER / BLOCK, f32::total_cmp).1)
+    } else {
+        None
+    };
+    scores.clear();
+    for layer in cold {
+        let n = bound.map_or(layer.len(), |b| layer.partition_point(|v| v.total_cmp(&b).is_lt()));
+        scores.extend_from_slice(&layer[..n]);
+    }
+    if scores.len() > UNDER {
+        *scores.select_nth_unstable_by(UNDER, f32::total_cmp).1
+    } else {
+        bound.unwrap_or(f32::INFINITY)
+    }
 }
 
 /// Layer `li` has counted the uses of its part of a step, in which it missed `missed`.
@@ -65,21 +119,23 @@ pub(super) fn turn(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, li: usize, mis
     }
     p.last = li;
     p.cold.resize(d.layers.len(), Vec::new());
-    p.load.resize(d.layers.len(), vec![0.0; 1 + d.remotes.len()]);
+    p.load.resize_with(d.layers.len(), || vec![0.0; 1 + d.remotes.len()]);
     p.wants.retain(|w| w.li != li);
-    let mut mine: Vec<(f32, usize, usize, usize)> = Vec::new();
+    let mut mine;
     {
         let cache = &*cache.lock().unwrap();
+        mine = Vec::with_capacity(cache.slots.len());
         let tick = cache.tick;
         p.load[li].fill(0.0);
         for (i, s) in cache.slots.iter().enumerate() {
-            if let Some(e) = s.resident {
-                p.load[li][s.card] += cache.score(e) * weight(s.card);
+            let score = s.resident.map_or(-1.0, |e| cache.score(e));
+            if s.resident.is_some() {
+                p.load[li][s.card] += score * weight(s.card);
             }
             if s.promoting || s.lent || cache.stays(s) || s.resident.is_some() && s.last_used + 2 > tick {
                 continue;
             }
-            mine.push((s.resident.map_or(-1.0, |e| cache.score(e)), i, s.card, s.bytes));
+            mine.push((score, i, s.card, s.bytes));
         }
         let off = |e: usize| cache.exp_to_slot[e].is_none() && !cache.inflight_exps[e] && in_background(&m_cpu.experts[e]);
         let want = |e: usize, asked| Want { score: cache.score(e), li, e, need: cache.need[e], asked };
@@ -94,12 +150,11 @@ pub(super) fn turn(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, li: usize, mis
     mine.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     p.cold[li].clear();
     p.cold[li].extend(mine.iter().map(|v| v.0));
-    let mut all: Vec<f32> = p.cold.iter().flatten().copied().collect();
-    let line = match all.len() > UNDER {
-        true => *all.select_nth_unstable_by(UNDER, f32::total_cmp).1,
-        false => f32::INFINITY,
-    };
     p.wants.sort_unstable_by(|a, b| b.asked.cmp(&a.asked).then(b.score.total_cmp(&a.score)));
+    if mine.is_empty() || p.wants.is_empty() {
+        return Ok(());
+    }
+    let line = cold_line(&p.cold, &mut p.scores);
     let (mut given, mut i) = (0, 0);
     while given < GIVE && i < p.wants.len() {
         let w = &p.wants[i];
@@ -118,7 +173,8 @@ pub(super) fn turn(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, li: usize, mis
             .take(CHOICE)
             .min_by(|a, b| {
                 let then = |card: usize| p.load[w.li][card] + w.score * weight(card);
-                then(a.1.2).total_cmp(&then(b.1.2))
+                // Given equal load, keep a larger slot for a wider expert.
+                then(a.1.2).total_cmp(&then(b.1.2)).then(a.1.3.cmp(&b.1.3))
             })
             .map(|(k, _)| k);
         let Some(k) = place else {
@@ -133,6 +189,37 @@ pub(super) fn turn(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, li: usize, mis
         hand_over(c, d, layers, cfg, (li, slot, card), &w)?;
     }
     Ok(())
+}
+
+#[test]
+fn cold_line_matches_flat_selection() {
+    let mut scores = Vec::new();
+    let mut check = |cold: &[Vec<f32>]| {
+        let mut all: Vec<_> = cold.iter().flatten().copied().collect();
+        let expected = if all.len() > UNDER {
+            *all.select_nth_unstable_by(UNDER, f32::total_cmp).1
+        } else {
+            f32::INFINITY
+        };
+        assert_eq!(cold_line(cold, &mut scores).to_bits(), expected.to_bits());
+    };
+    check(&[]);
+    check(&[vec![1.0; UNDER]]);
+    check(&[vec![1.0; UNDER], vec![0.0]]);
+    check(&[vec![2.0; UNDER], vec![2.0; UNDER]]);
+    let mut cold = vec![vec![]; 52];
+    let mut seed = 1u32;
+    for step in 0..256 {
+        let layer = &mut cold[step % 52];
+        layer.clear();
+        for _ in 0..(step * 31 % (UNDER + 1)) {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            // Repeated scores, empty slots, and the full total_cmp order.
+            layer.push(if step < 100 { (seed % 17) as f32 - 1.0 } else { f32::from_bits(seed) });
+        }
+        layer.sort_unstable_by(f32::total_cmp);
+        check(&cold);
+    }
 }
 
 /// The place `slot` leaves layer `li` with its expert dropped, and `w` starts on its way there from the host's memory.

@@ -304,6 +304,23 @@ fn slots_by_use(rows: &[&[u64]], slots: usize) -> Vec<f64> {
     share
 }
 
+/// Compact files already round expert widths to tiles of 256 neurons.
+/// Keep their natural slot sizes instead of rounding them up a second
+/// time. For many distinct sizes keep the coarser classes, so that an
+/// incoming expert still has enough interchangeable slots to choose from.
+fn size_slots(need: &mut [Vec<usize>], largest: usize, compact: bool) {
+    if compact {
+        let sizes: std::collections::HashSet<_> = need.iter().flatten().copied().collect();
+        if sizes.len() <= 32 {
+            return;
+        }
+    }
+    let step = (largest / 16).next_multiple_of(4096).max(4096);
+    for b in need.iter_mut().flatten() {
+        *b = b.next_multiple_of(step).min(largest);
+    }
+}
+
 /// Slots for experts of different widths, by card and layer: the experts in the order of their use (`used`), each with
 /// a slot of its own size (`need`) on the card that holds the least of its layer, until nothing fits; `most` slots a
 /// layer.
@@ -2218,11 +2235,10 @@ fn plan_placement(
     }
 
     let cache_slot_bytes = max_exp_pair;
-    // experts without their dead neurons take slots of sixteen sizes, so that one can follow another
     let narrow = slot_need.iter().flatten().any(|&b| b < cache_slot_bytes);
-    let step = (cache_slot_bytes / 16).next_multiple_of(4096).max(4096);
-    for b in slot_need.iter_mut().flatten() {
-        *b = b.next_multiple_of(step).min(cache_slot_bytes);
+    if narrow {
+        // The movers and the prompt path use one byte per scale code.
+        size_slots(&mut slot_need, cache_slot_bytes, !super::cc5() && span::by_default());
     }
     let cache_stage_bytes = (cache_slot_bytes * 2).max(256 << 10);
     let force_slots = cache_slots_override();
@@ -3558,7 +3574,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     let _ = placement.non_tp_dense_bytes;
     let _ = placement.tp_per_card_bytes;
     let promoter = if placement.use_exp_cache && async_promo_on() {
-        Some(AsyncPromoter::new(&g.model, &hfx, &remotes, placement.cache_stage_bytes)?)
+        Some(AsyncPromoter::new(&g.model, &fx, &hfx, &remotes, placement.cache_stage_bytes)?)
     } else {
         None
     };
@@ -4834,7 +4850,7 @@ impl Tp4Set {
     }
 }
 
-/// Where the picks, their weights, the latent rows, the host's sums and the word that comes after the rows are in a stage.
+/// Where the picks, weights, latent rows and host's sums start, and where the stage ends.
 fn cpu_stage_offsets(rows: usize, cfg: &Cfg) -> (usize, usize, usize, usize, usize) {
     let nk_bytes = (rows * cfg.top_k * 4).next_multiple_of(256);
     let lat_bytes = (rows * cfg.latent_dim * 4).next_multiple_of(256);
@@ -4847,7 +4863,7 @@ fn cpu_stage_offsets(rows: usize, cfg: &Cfg) -> (usize, usize, usize, usize, usi
 
 /// Bytes of a stage for `rows` rows.
 fn cpu_stage_bytes(rows: usize, cfg: &Cfg) -> usize {
-    cpu_stage_offsets(rows, cfg).4 + 256
+    cpu_stage_offsets(rows, cfg).4
 }
 
 /// One allocation in the host stage's order. The picks own the allocation;
@@ -4860,23 +4876,21 @@ fn route_buffers(rows: usize, cfg: &Cfg) -> Res<(Buf, Buf, Buf)> {
     Ok((pidx, pwt, lat_f))
 }
 
-/// One payload DMA per layer plus the readiness word. The host still
-/// checks the event before using any part of the payload.
+/// Use the last word of the payload as a polling hint instead of scheduling
+/// a second DtoH for four bytes. Only the event proves the copy is finished.
 fn enqueue_cpu_overflow_inputs(c: &Ctx, ln: &Lane, cfg: &Cfg, n: usize) -> Res<bool> {
     if n <= ln.stage_rows
         && let Some(st) = ln.stage
     {
-        let (_, w, lat, _, last_off) = cpu_stage_offsets(ln.stage_rows, cfg);
+        let (_, w, lat, ..) = cpu_stage_offsets(ln.stage_rows, cfg);
         debug_assert_eq!(ln.pidx + w as u64, ln.pwt);
         debug_assert_eq!(ln.pidx + lat as u64, ln.lat_f);
-        unsafe {
-            let bytes = lat + n * cfg.latent_dim * 4;
-            get_async(st.host_mut(0, bytes).ok_or("cpu_stage payload")?, ln.pidx, c.stream)?;
-            // an expert's number takes the place of what is none: see `Lane::arrived`
-            let last = st.host_mut(last_off, 4).ok_or("cpu_stage last")?;
-            last.fill(0xFF);
-            get_async(last, ln.pidx, c.stream)?;
-        }
+        let bytes = lat + n * cfg.latent_dim * 4;
+        let payload = st.host_mut(0, bytes).ok_or("cpu_stage payload")?;
+        let at = bytes.checked_sub(4).ok_or("empty cpu_stage payload")?;
+        payload[at..].fill(0xff);
+        // SAFETY: the lane owns both allocations through the event below.
+        unsafe { get_async(payload, ln.pidx, c.stream)? };
         c.record_event(ln.ev_cpu)?;
         return Ok(true);
     }
@@ -4901,8 +4915,8 @@ fn finish_cpu_overflow_inputs(
         && n <= ln.stage_rows
         && let Some(st) = ln.stage
     {
-        ln.arrived(cfg)?;
         let (pidx_off, pwt_off, lat_off, ..) = cpu_stage_offsets(ln.stage_rows, cfg);
+        ln.arrived(lat_off + n * lat_dim * 4)?;
         let p_buf = st.host_read(pidx_off, nk * 4).ok_or("cpu_stage pidx read")?;
         let w_buf = st.host_read(pwt_off, nk * 4).ok_or("cpu_stage pwt read")?;
         let l_buf = st.host_read(lat_off, n * lat_dim * 4).ok_or("cpu_stage lat read")?;
@@ -4952,8 +4966,8 @@ fn finish_cpu_overflow_decode(
         && 1 <= ln.stage_rows
         && let Some(st) = ln.stage
     {
-        ln.arrived(cfg)?;
         let (pidx_off, pwt_off, lat_off, ..) = cpu_stage_offsets(ln.stage_rows, cfg);
+        ln.arrived(lat_off + lat_dim * 4)?;
         let p_buf = st.host_read(pidx_off, nk * 4).ok_or("cpu_stage pidx read")?;
         unsafe {
             let p_src = std::slice::from_raw_parts(p_buf.as_ptr().cast::<i32>(), nk);
@@ -5155,8 +5169,49 @@ fn eval_cpu_overflow_moe(
             all_q4_or_q2 && crate::qtensor::a8w8_enabled()
         };
 
+        let add_picks = |extra: &mut [f32], outputs: &[f32]| {
+            for (&(_, w), y) in scr.picks_cpu.iter().zip(outputs.chunks_exact(lat_dim)) {
+                for (a, &v) in extra.iter_mut().zip(y) {
+                    *a += w * v;
+                }
+            }
+        };
+
+        // As for verification, let each worker apply clamped_relu2 to the W1 rows it
+        // just wrote. Keep the single-row scalar reference when FMA is off, and
+        // keep the original pick order (including the order of the weighted sum).
+        #[cfg(target_arch = "x86_64")]
+        if exact
+            && !cpu_fused_decode()
+            && crate::qtensor::q4tp_host_fma_enabled(lat_dim)
+            && scr
+                .picks_cpu
+                .iter()
+                .all(|&(e, _)| crate::qtensor::q4tp_host_groups_enabled(width(e)))
+        {
+            scr.active_buf.clear();
+            for (i, &(e, _)) in scr.picks_cpu.iter().enumerate() {
+                scr.active_buf.push((e, i, 1));
+            }
+            if eval_host_split(
+                model,
+                m_cpu,
+                &scr.active_buf,
+                &[],
+                &scr.lat[..lat_dim],
+                cfg,
+                exact,
+                pool,
+                &mut scr.h_e,
+                &mut scr.y_e,
+            ) {
+                add_picks(&mut scr.extra, &scr.y_e);
+                return true;
+            }
+        }
+
         if m == 1 && can_tiledp {
-            let (e, wt) = scr.picks_cpu[0];
+            let e = scr.picks_cpu[0].0;
             let [w1, w2] = &m_cpu.experts[e];
             let inter = w1.rows();
             let dt1 = w1.model_dtype().unwrap();
@@ -5188,9 +5243,7 @@ fn eval_cpu_overflow_moe(
                     Some(pool),
                     exact,
                 ) {
-                    for (a, &v) in scr.extra[..lat_dim].iter_mut().zip(&scr.y_e[..lat_dim]) {
-                        *a += wt * v;
-                    }
+                    add_picks(&mut scr.extra, &scr.y_e);
                     return true;
                 }
             }
@@ -5260,11 +5313,7 @@ fn eval_cpu_overflow_moe(
                 }
             });
             if ok.load(Ordering::Relaxed) {
-                for (&(_, w), y) in scr.picks_cpu.iter().zip(scr.y_e.chunks(lat_dim)) {
-                    for (a, &v) in scr.extra[..lat_dim].iter_mut().zip(y) {
-                        *a += w * v;
-                    }
-                }
+                add_picks(&mut scr.extra, &scr.y_e);
                 return true;
             }
         }
@@ -5321,11 +5370,7 @@ fn eval_cpu_overflow_moe(
                 ok = crate::qtensor::tiledp_rows_host_own(&mut sets, &xs, Some(pool), exact);
             }
             if ok {
-                for (&(_, w), y) in scr.picks_cpu.iter().zip(scr.y_e.chunks(lat_dim)) {
-                    for (a, &v) in scr.extra[..lat_dim].iter_mut().zip(y) {
-                        *a += w * v;
-                    }
-                }
+                add_picks(&mut scr.extra, &scr.y_e);
                 return true;
             }
         }
@@ -5870,9 +5915,10 @@ fn in_background(expert: &[QTensor; 2]) -> bool {
 }
 
 impl AsyncPromoter {
-    fn new(model: &Arc<CmfModel>, hfx0: &Arc<HFuncs>, remotes: &[RemoteNc], stage_bytes: usize) -> Res<Self> {
+    fn new(model: &Arc<CmfModel>, fx: &Fx, hfx0: &Arc<HFuncs>, remotes: &[RemoteNc], stage_bytes: usize) -> Res<Self> {
         let c0 = super::super::ctx().ok_or("async promoter primary ctx missing")?;
-        let cards: Vec<_> = std::iter::once((c0, hfx0.clone())).chain(remotes.iter().map(|rm| (rm.c, rm.hfx.clone()))).collect();
+        let first = movers::Target(c0, hfx0.clone(), fx.span_ladder);
+        let cards: Vec<_> = std::iter::once(first).chain(remotes.iter().map(|rm| movers::Target(rm.c, rm.hfx.clone(), rm.fx.span_ladder))).collect();
         let inflight: Arc<[std::sync::atomic::AtomicUsize]> = cards.iter().map(|_| Default::default()).collect();
         let ready = Arc::new(Mutex::new(Vec::<ReadyPromo>::new()));
         let ready_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -6137,7 +6183,7 @@ fn update_cache_decode(
     let tick = cache.tick;
     cache.fade(1.0);
     if let Some(t) = &d.topics {
-        t.step(li, picks, n);
+        t.collect(li, picks);
         let cache = &mut *cache;
         t.tell(li, &mut cache.told, &mut cache.ahead);
     }
@@ -6411,6 +6457,8 @@ fn update_cache_prefill(
     }
     if let Some(t) = &d.topics {
         t.prompt(li, freq.iter().map(|&(e, n)| (e, n as u32)), tokens);
+        let cache = &mut *cache;
+        t.tell(li, &mut cache.told, &mut cache.ahead);
     }
     freq.sort_unstable_by(|a, b| b.1.cmp(&a.1));
     if let Some(promoter) = &d.promoter {
@@ -8640,22 +8688,30 @@ unsafe fn run_step(
     if let Some(e) = d.keeper.as_ref().and_then(|k| k.failed.lock().unwrap().take()) {
         return Err(e);
     }
-    let _kept = KeeperIdle(d.keeper.as_ref());
     let n = rows_of(segs);
-    let is_big = d.big.is_some() && n > NMAX;
-    let mut tp = std::time::Instant::now();
-    if let Some(cut) = lanes::cut(d, segs).filter(|_| grid.is_none() && want_logits && all_logits) {
-        return unsafe { lanes::take_turns(c, d, layers_cpu, cfg, segs, cut, record_tape) };
+    let result = (|| {
+        let _kept = KeeperIdle(d.keeper.as_ref());
+        let is_big = d.big.is_some() && n > NMAX;
+        let mut tp = std::time::Instant::now();
+        if let Some(cut) = lanes::cut(d, segs).filter(|_| grid.is_none() && want_logits && all_logits) {
+            return unsafe { lanes::take_turns(c, d, layers_cpu, cfg, segs, cut, record_tape) };
+        }
+        let ln = &if n <= NMAX { d.check_lane(cfg) } else { d.lane() };
+        let _idle = d.host.as_ref().map(lanes::Idle);
+        unsafe { go(c, d, ln, layers_cpu, cfg, segs, grid, record_tape, 0, &mut tp)? };
+        if want_logits {
+            let (out_n, row0) = if all_logits { (n, 0) } else { (1, n - 1) };
+            unsafe { read_out(c, d, cfg, d.streams.ptr, row0, out_n)? };
+            st(c, 9, is_big, &mut tp)?;
+        }
+        Ok(())
+    })();
+    // KeeperIdle has drained both lanes, including out-of-order updates.
+    // Big prompt blocks report their own frequencies and collect no picks.
+    if let Some(t) = &d.topics {
+        t.finish(n, !want_logits, result.is_ok());
     }
-    let ln = &if n <= NMAX { d.check_lane(cfg) } else { d.lane() };
-    let _idle = d.host.as_ref().map(lanes::Idle);
-    unsafe { go(c, d, ln, layers_cpu, cfg, segs, grid, record_tape, 0, &mut tp)? };
-    if want_logits {
-        let (out_n, row0) = if all_logits { (n, 0) } else { (1, n - 1) };
-        unsafe { read_out(c, d, cfg, d.streams.ptr, row0, out_n)? };
-        st(c, 9, is_big, &mut tp)?;
-    }
-    Ok(())
+    result
 }
 
 /// Rows `row0..row0 + out_n` of `streams` through the final norm, into the rows of `d.fin` from `to` on.
@@ -9903,6 +9959,21 @@ impl Stack for Dev {
     fn read(&mut self, m: &Model<'_>, parts: &[(usize, usize, &Part)], between: &mut dyn FnMut(&mut Self) -> Res<()>) -> Res<Vec<Vec<f32>>> {
         let c = card()?;
         self.aside(c)?;
+        if let Some(t) = &mut self.topics {
+            t.begin_prompt();
+            self.places.lock().unwrap().forget_predictions();
+            // Growing a prompt can evict experts before the first layer
+            // reports its new picks. Keep heat and residency, not forecasts.
+            for layer in &self.layers {
+                if let FfnD::Moe(m) = &layer.ffn
+                    && let Some(cache) = &m.cache
+                {
+                    let mut cache = cache.lock().unwrap();
+                    cache.ahead.clear();
+                    cache.told = 0;
+                }
+            }
+        }
         let said = self.read_parts(c, m, parts, between)?;
         for (seat, _, p) in parts {
             self.stood[*seat] = p.pos + p.ids.len();
@@ -10085,7 +10156,28 @@ pub(in crate::gpu_cuda) fn cache_stats() -> (u64, u64, u64, u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{prefill_active_mask, slots_by_use};
+    use super::{prefill_active_mask, size_slots, slots_by_size, slots_by_use};
+
+    #[test]
+    fn compact_slots_fit_more_experts_without_increasing_the_budget() {
+        let page = 4096;
+        let mut need = vec![vec![33 * page, 33 * page], vec![64 * page]];
+        let room = [64 * page, 66 * page];
+        let used = [vec![3, 2], vec![4]];
+        size_slots(&mut need, 64 * page, true);
+        let plan = slots_by_size(&need, Some(&used), &room, usize::MAX);
+        assert_eq!(plan.iter().flatten().flatten().count(), 3);
+        for (card, limit) in plan.iter().zip(room) {
+            assert!(card.iter().flatten().sum::<usize>() <= limit);
+        }
+        size_slots(&mut need, 64 * page, false);
+        assert_eq!(need, [vec![36 * page, 36 * page], vec![64 * page]]);
+        let coarse = slots_by_size(&need, Some(&used), &room, usize::MAX);
+        assert_eq!(coarse.iter().flatten().flatten().count(), 2);
+        let mut varied = vec![(1..=64).map(|i| i * page).collect()];
+        size_slots(&mut varied, 64 * page, true);
+        assert!(varied[0].iter().enumerate().all(|(i, &b)| b == (i + 1).next_multiple_of(4) * page));
+    }
 
     #[test]
     fn slots_go_where_the_experts_are_used() {

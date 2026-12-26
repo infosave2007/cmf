@@ -25,18 +25,18 @@ const PIECE_US: f64 = 5.0;
 /// The smallest piece, and the step to larger ones.
 const PIECE: usize = 32 << 10;
 
-/// A part of an expert.
-enum Part {
-    /// Bytes `from..to` of tensor `idx`; `seen`: the card reads them where the host keeps them.
-    Tensor { idx: usize, from: usize, to: usize, seen: bool },
-    Own(Vec<u8>),
-}
+/// The card and the kernels loaded in its context, including `nc_span_ladder`.
+pub(super) struct Target(pub(super) &'static Ctx, pub(super) Arc<HFuncs>, pub(super) cs::CUfunction);
+
+// SAFETY: the mover enters this card's context for every launch. The promoter
+// joins it before the device or its remote cards are released.
+unsafe impl Send for Target {}
 
 enum Op {
-    /// `part` to `dst`, its first `at` bytes gone.
-    Put { dst: u64, part: Part, at: usize },
-    /// The stage's nibbles and codes into the card's tiles.
-    Tile { two_bits: bool, nib: u64, codes: u64, stride: i32, tiles: u64, rungs: u64, rows: i32, cols: i32 },
+    /// Tensor `idx` to the stage, its first `at` bytes gone. If `seen`, the card reads it directly.
+    Put { idx: usize, end: usize, at: usize, seen: bool },
+    /// Expand the row parameters and tile the weights and codes into the slot.
+    Tile { two_bits: bool, params: u64, codes: u64, stride: i32, job: HyJob, cols: i32 },
 }
 
 struct Move<'a> {
@@ -52,6 +52,7 @@ struct Move<'a> {
 struct Lane<'a> {
     c: &'static Ctx,
     hfx: Arc<HFuncs>,
+    ladder: cs::CUfunction,
     stream: cs::CUstream,
     /// After the last piece.
     ev: cs::CUevent,
@@ -69,12 +70,12 @@ struct Lane<'a> {
 const ROOM: usize = 512 << 10;
 
 impl<'a> Lane<'a> {
-    fn new(c: &'static Ctx, hfx: Arc<HFuncs>, stage: usize) -> Res<Self> {
+    fn new(Target(c, hfx, ladder): Target, stage: usize) -> Res<Self> {
         let _on = CardGuard::enter(c);
         let (stage, host) = (Buf::direct(stage)?, HostArena::new(ROOM)?);
         let ev = cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr)?;
         let stream = cu::stream::create(cu::stream::StreamKind::NonBlocking).map_err(derr)?;
-        let mut lane = Self { c, hfx, stream, ev, stage, host, piece: PIECE, line: VecDeque::new(), now: None };
+        let mut lane = Self { c, hfx, ladder, stream, ev, stage, host, piece: PIECE, line: VecDeque::new(), now: None };
         lane.piece = lane.piece_of_the_bus()?;
         Ok(lane)
     }
@@ -110,7 +111,7 @@ impl<'a> Lane<'a> {
 
     /// The parts of `task`'s expert, and its jobs once they are all there.
     fn plan(&self, model: &'a CmfModel, task: &PromoTask) -> Res<(ExpertBytes<'a>, VecDeque<Op>, [HyJob; 2])> {
-        use cortiq_core::quant::{GROUP_SIZE, f16_to_f32, q2tp_sections, q4tp_sections};
+        use cortiq_core::quant::{GROUP_SIZE, q2tp_sections, q4tp_sections};
         let held = ExpertBytes::of(model);
         let (mut used, mut ops, mut jobs) = (0usize, VecDeque::new(), [job_zero(), job_zero()]);
         let mats = [(task.ew1_idx, task.ew1_rows, task.ew1_cols), (task.ew2_idx, task.ew2_rows, task.ew2_cols)];
@@ -127,28 +128,22 @@ impl<'a> Lane<'a> {
                 other => return Err(format!("a {other:?} expert has no background upload")),
             };
             let end = codes + rows * stride;
-            let ladders: Vec<u8> = {
-                let b = held.get(idx).get(params..end).ok_or("the tensor is short")?;
-                b[..rows * 4].chunks_exact(2).flat_map(|h| f16_to_f32(u16::from_le_bytes([h[0], h[1]])).to_le_bytes()).collect()
-            };
+            held.get(idx).get(..end).ok_or("the tensor is short")?;
             let ntile = rows.div_ceil(16);
             let (t_bytes, cc_bytes) = (ntile * groups * if two_bits { 128 } else { 256 }, ntile * groups * 16);
             let (cc_at, lad_at) = plane_offsets(t_bytes, cc_bytes);
             let base = task.base_ptr + used as u64;
             used += (lad_at + rows * 8 + 64).next_multiple_of(256);
-            let nib_room = (params + 64).next_multiple_of(256);
-            if used > task.slot_bytes || nib_room + rows * stride + 64 > self.stage.bytes {
+            if used > task.slot_bytes || end + 64 > self.stage.bytes {
                 return Err("the expert is larger than its place".into());
             }
-            let (nib, code) = (self.stage.ptr, self.stage.ptr + nib_room as u64);
+            // As in span::bring, send the file layout intact. The f16 pair per row
+            // goes between weights and codes, not through a separate host f32 buffer.
             let seen = held.pinned(idx).is_some();
-            let put = |dst, part| Op::Put { dst, part, at: 0 };
-            ops.push_back(put(nib, Part::Tensor { idx, from: 0, to: params, seen }));
-            ops.push_back(put(code, Part::Tensor { idx, from: codes, to: end, seen }));
-            ops.push_back(put(base + lad_at as u64, Part::Own(ladders)));
-            let (tiles, rungs) = (base, base + cc_at as u64);
-            ops.push_back(Op::Tile { two_bits, nib, codes: code, stride: stride as i32, tiles, rungs, rows: rows as i32, cols: cols as i32 });
-            *job = HyJob { w: tiles, aux0: rungs, aux1: base + lad_at as u64, rows: rows as i32, kind: if two_bits { 1 } else { 6 }, ..job_zero() };
+            let from = |off: usize| self.stage.ptr + off as u64;
+            *job = HyJob { w: base, aux0: base + cc_at as u64, aux1: base + lad_at as u64, rows: rows as i32, kind: if two_bits { 1 } else { 6 }, ..job_zero() };
+            ops.push_back(Op::Put { idx, end, at: 0, seen });
+            ops.push_back(Op::Tile { two_bits, params: from(params), codes: from(codes), stride: stride as i32, job: *job, cols: cols as i32 });
         }
         jobs[1] = own_cols(jobs[1], task.ew2_cols, task.exp_dim);
         Ok((held, ops, jobs))
@@ -159,21 +154,18 @@ impl<'a> Lane<'a> {
         let Some(m) = &mut self.now else { return Ok(false) };
         while let Some(op) = m.ops.front_mut() {
             match op {
-                Op::Put { dst, part, at } => {
-                    let (left, seen) = match part {
-                        Part::Tensor { idx, from, to, seen } => (&m.held.get(*idx)[*from + *at..*to], *seen),
-                        Part::Own(v) => (&v[*at..], false),
-                    };
+                Op::Put { idx, end, at, seen } => {
+                    let left = &m.held.get(*idx)[*at..*end];
                     let n = left.len().min(self.piece << usize::from(FREE.load(Ordering::Relaxed)));
-                    let to = *dst + *at as u64;
-                    let src = if seen {
+                    let to = self.stage.ptr + *at as u64;
+                    let src = if *seen {
                         &left[..n]
                     } else {
                         self.host.host_mut(0, n).ok_or("the piece has no room")?.copy_from_slice(&left[..n]);
                         self.host.host_read(0, n).ok_or("the piece has no room")?
                     };
                     let last = n == left.len();
-                    // SAFETY: `plan` made room for the part at `dst`; the bytes stay as they are until the event is through: the
+                    // SAFETY: `plan` made room in the stage; the bytes stay as they are until the event is through: the
                     // host's room is written again only then, and `held` keeps the store.
                     unsafe {
                         put_async(to, src, self.stream)?;
@@ -187,14 +179,16 @@ impl<'a> Lane<'a> {
                     }
                     return Ok(true);
                 }
-                Op::Tile { two_bits, nib, codes, stride, tiles, rungs, rows, cols } => {
+                Op::Tile { two_bits, params, codes, stride, job, cols } => {
                     let f = if *two_bits { self.hfx.repack2 } else { self.hfx.repack };
-                    let lanes = (*rows as u64).div_ceil(16) * *cols as u64;
+                    let lanes = (job.rows as u64).div_ceil(16) * *cols as u64;
                     let grid = (lanes.div_ceil(256) as u32, 1);
-                    let (nib, codes, stride, tiles, rungs, rows, cols, pair) = (*nib, *codes, *stride, *tiles, *rungs, *rows, *cols, 0i32);
-                    // SAFETY: the stage and the place hold what the kernel reads and writes, behind the copies on this stream.
+                    let (nib, rows, pair) = (self.stage.ptr, job.rows, 0i32);
+                    // SAFETY: both kernels read this matrix's stage and write disjoint planes in its slot.
+                    // The next matrix reuses the stage only after them on this same stream.
                     unsafe {
-                        self.c.launch_on(self.stream, f, grid, 256, 0, kargs!(nib, codes, nib, codes, stride, pair, tiles, rungs, rows, cols))?;
+                        self.c.launch_on(self.stream, self.ladder, ((rows as u32).div_ceil(256), 1), 256, 0, kargs!(*params, job.aux1, rows))?;
+                        self.c.launch_on(self.stream, f, grid, 256, 0, kargs!(nib, *codes, nib, *codes, *stride, pair, job.w, job.aux0, rows, *cols))?;
                         cu::event::record(self.ev, self.stream).map_err(derr)?;
                     }
                     m.ops.pop_front();
@@ -276,8 +270,8 @@ impl Drop for Lane<'_> {
 }
 
 /// Takes experts until nobody can send any more. `done` hears of each.
-pub(super) fn run(cards: Vec<(&'static Ctx, Arc<HFuncs>)>, stage: usize, model: &CmfModel, rx: &Receiver<PromoTask>, done: impl Fn(ReadyPromo)) -> Res<()> {
-    let mut lanes = cards.into_iter().map(|(c, hfx)| Lane::new(c, hfx, stage)).collect::<Res<Vec<_>>>()?;
+pub(super) fn run(cards: Vec<Target>, stage: usize, model: &CmfModel, rx: &Receiver<PromoTask>, done: impl Fn(ReadyPromo)) -> Res<()> {
+    let mut lanes = cards.into_iter().map(|card| Lane::new(card, stage)).collect::<Res<Vec<_>>>()?;
     tracing::info!("mistral_large5: experts go to the cards in pieces of {:?} KB", lanes.iter().map(|l| l.piece >> 10).collect::<Vec<_>>());
     loop {
         if lanes.iter().all(Lane::idle) {
