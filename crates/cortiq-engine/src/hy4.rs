@@ -2115,8 +2115,9 @@ fn past_dense(state: &State, cfg: &Cfg, before: usize) {
     let _ = (state, cfg, before);
 }
 
-/// From here on a card takes a prompt in long calls (28 GiB covers 32 GB cards, since `vram_budget()` is `total_mem - 2 GiB ≈ 29.7 GiB`).
-const BIG_CARD: u64 = 28 << 30;
+/// From here on a card takes a prompt in long calls (28 GiB covers 32 GB cards, since `vram_budget()` is `total_mem - 2 GiB ≈ 29.7 GiB`),
+/// and its plan keeps the room for them (`gpu_cuda::hyb`).
+pub(crate) const BIG_CARD: u64 = 28 << 30;
 
 /// Rows of the next call of a prompt with `left` rows to go on CUDA (`room::Room::rows`), `most` at most; None: the request has
 /// been stopped while it waited for room.

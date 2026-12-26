@@ -25,6 +25,10 @@ type St = State<Arc<Alone>>;
 /// `speech`: the recognizer that answers `/v1/audio/transcriptions` and
 /// speaks for the server's state too.
 pub fn build_router(state: Arc<Alone>, speech: Option<Arc<crate::transcriptions::AsrState>>) -> Router {
+    // (a recognizer has its model in this process, so its device is up anyway)
+    if speech.is_none() {
+        super::resources::loads_nothing();
+    }
     let own = match speech {
         Some(s) => crate::transcriptions::router(s),
         None => Router::new()

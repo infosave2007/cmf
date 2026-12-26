@@ -7029,11 +7029,11 @@ fn build(
             reserve = tight_reserve(m, rows, nh, hd).saturating_sub(there).max(96 << 20);
             st.hyb.rows_left.insert(uid, rows);
         }
-        // Hy4-flash's long prompt calls (2048 rows a chunk on a card of 32 GB
-        // and more, `hy4::prompt_rows`) and the layer-major rows beside them:
+        // Hy4-flash's long prompt calls (2048 rows a chunk from
+        // `hy4::BIG_CARD` on, `hy4::prompt_rows`) and the layer-major rows beside them:
         // at the plain reserve an A40's 2048-row call failed an allocation
         if std::env::var("CMF_HYB_RESERVE_MB").is_err() && layers.iter().any(|l| l.engram.is_some()) {
-            if super::vram_budget() >= 32 << 30 {
+            if super::vram_budget() >= crate::hy4::BIG_CARD {
                 reserve += 3 << 30;
             } else {
                 // a 12 or 16 GB card: the prompt's chunks, the token plan and
@@ -11053,8 +11053,14 @@ unsafe fn run_small_inner(
         // (a streamed plan's host patches the jobs between the launches)
         static GRAPH_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let try_multi_gpu_graph = plan.dsa.is_some() || !plan.peer_exec.is_empty();
+        // (only Hy4-flash's indexer takes the position from the call's record; GLM-5.3's launches carry it as a value, and a
+        // replayed graph would write every token's keys to the row of the first one)
         let dsa_graph_ok = plan.dsa.is_none()
             || (hy4_graph_on()
+                && plan.layers.iter().all(|l| match &l.mix {
+                    Mix::Attn(a) => a.mla.as_ref().and_then(|m| m.dsa.as_ref()).is_none_or(|d| d.hy.is_some()),
+                    _ => true,
+                })
                 && bk.parts.is_empty()
                 && bk.dsa.iter().all(|d| d.is_none_or(|x| !x.mode))
                 && crate::hy4::picture_turns(&plan.invf, pos0..pos0 + n).is_none());
@@ -13573,6 +13579,11 @@ pub(super) fn trim(c: &Ctx, st: &mut State, kv_id: u64, dense: usize) -> Res<()>
 
 pub(super) fn reset(c: &Ctx, st: &mut State, kv_id: u64) {
     st.hyb.rtabs.remove(&kv_id);
+    // a stack with an indexer takes a new id for every conversation (`hy4::State::reset`): the graphs of this one are never
+    // replayed again. (Other pipelines keep one id, and their graphs hold.)
+    if st.hyb.dsa.keys().any(|&(id, _)| id == kv_id) {
+        st.hyb.graphs.retain(|k, _| k.1 != kv_id);
+    }
     st.hyb.route.retain(|&(id, _), r| {
         if id == kv_id {
             c.kv_bytes.fetch_sub(r.bytes, Ordering::Relaxed);

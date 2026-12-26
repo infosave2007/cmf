@@ -5142,8 +5142,27 @@ struct NvSmiSample {
     power_w: Option<f32>,
 }
 
-fn nvidia_smi_telemetry() -> HashMap<usize, NvSmiSample> {
-    static CACHE: Mutex<Option<(std::time::Instant, HashMap<usize, NvSmiSample>)>> = Mutex::new(None);
+/// A card's place on the bus, written one way: `nvidia-smi` prints an 8-digit domain ("00000000:3B:00.0"), the driver a 4-digit one.
+fn bus_key(id: &str) -> Option<(u32, String)> {
+    let (domain, rest) = id.trim().trim_end_matches('\0').split_once(':')?;
+    Some((u32::from_str_radix(domain, 16).ok()?, rest.to_ascii_lowercase()))
+}
+
+/// The bus address of a CUDA ordinal (no context needed).
+fn card_bus(ordinal: i32) -> Option<(u32, String)> {
+    let dev = cu::device::get(ordinal).ok()?;
+    let mut buf = [0 as std::ffi::c_char; 32];
+    // SAFETY: the driver writes a NUL-terminated string of at most `len` bytes.
+    unsafe { cs::cuDeviceGetPCIBusId(buf.as_mut_ptr(), buf.len() as i32, dev) }.result().ok()?;
+    let bytes: Vec<u8> = buf.iter().map(|&b| b as u8).take_while(|&b| b != 0).collect();
+    bus_key(std::str::from_utf8(&bytes).ok()?)
+}
+
+/// `nvidia-smi`'s figures by bus address: its indices are the machine's, not the ordinals CUDA hands out
+/// (`CUDA_VISIBLE_DEVICES`, the fastest card first).
+fn nvidia_smi_telemetry() -> HashMap<(u32, String), NvSmiSample> {
+    type Samples = HashMap<(u32, String), NvSmiSample>;
+    static CACHE: Mutex<Option<(std::time::Instant, Samples)>> = Mutex::new(None);
     if let Ok(g) = CACHE.lock()
         && let Some((at, map)) = &*g
         && at.elapsed() < std::time::Duration::from_millis(1500)
@@ -5152,7 +5171,7 @@ fn nvidia_smi_telemetry() -> HashMap<usize, NvSmiSample> {
     }
     let mut map = HashMap::new();
     if let Ok(out) = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=index,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw", "--format=csv,noheader,nounits"])
+        .args(["--query-gpu=pci.bus_id,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw", "--format=csv,noheader,nounits"])
         .output()
         && out.status.success()
     {
@@ -5160,10 +5179,10 @@ fn nvidia_smi_telemetry() -> HashMap<usize, NvSmiSample> {
         for line in text.lines() {
             let p: Vec<&str> = line.split(',').map(str::trim).collect();
             if p.len() >= 6
-                && let Ok(idx) = p[0].parse::<usize>()
+                && let Some(bus) = bus_key(p[0])
             {
                 map.insert(
-                    idx,
+                    bus,
                     NvSmiSample {
                         mem_used_mb: p[1].parse::<u64>().ok(),
                         mem_total_mb: p[2].parse::<u64>().ok(),
@@ -5244,7 +5263,7 @@ pub fn cards_info(num_layers: usize, replica_devices: &[usize]) -> crate::gpu::G
     for i in 0..n {
         let ord = i as i32;
         let meta = cuda_card_meta(ord);
-        let sample = smi.get(&i).copied();
+        let sample = card_bus(ord).and_then(|b| smi.get(&b)).copied();
         let open_c = open.iter().find(|c| c.ordinal == ord).copied();
         let name = meta
             .as_ref()
@@ -5389,6 +5408,13 @@ mod tests {
 
     /// Where a chat's next turn may go back to in a sliding layer's mirror: its window, or the rows the host kept when an
     /// answer moved it on.
+    #[test]
+    fn a_bus_address_reads_the_same_from_nvidia_smi_and_the_driver() {
+        assert_eq!(bus_key("00000000:3B:00.0"), bus_key("0000:3b:00.0"));
+        assert_ne!(bus_key("00000001:3B:00.0"), bus_key("0000:3b:00.0"));
+        assert_eq!(bus_key("[N/A]"), None);
+    }
+
     #[test]
     fn a_sliding_mirror_goes_back_to_the_prompts_end() {
         let mut m = KvMirror::new(256, 2048);

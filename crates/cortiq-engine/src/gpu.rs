@@ -2045,6 +2045,16 @@ pub fn cards_info(num_layers: usize, replica_devices: &[usize]) -> GpuInventory 
     GpuInventory { cards: Vec::new(), mode: "cpu".into(), peer_p2p: false }
 }
 
+/// [`cards_info`] for a process that computes nothing itself: what the driver says, with no backend brought up for it. Cards of
+/// the CUDA backend only (when it is the one chosen); empty for the others, whose memory is not known without a device.
+pub fn cards_idle() -> GpuInventory {
+    #[cfg(feature = "cuda")]
+    if crate::gpu_cuda::selected() && crate::gpu_cuda::device_count() > 0 {
+        return crate::gpu_cuda::cards_info(0, &[]);
+    }
+    GpuInventory { cards: Vec::new(), mode: "idle".into(), peer_p2p: false }
+}
+
 /// Context-free list of visible CUDA cards `(ordinal, name, total_mb)` for Settings choices.
 pub fn cuda_card_choices() -> Vec<(usize, String, u64)> {
     #[cfg(feature = "cuda")]

@@ -359,7 +359,7 @@ impl Jobs {
             if !job.cancel.load(Ordering::SeqCst) {
                 r.stage = "loading".into();
             }
-            r.device = Some(dev_label);
+            r.device = dev_label;
         }
         let mut cmd = Command::new(&self.tools.program);
         cmd.args(&job.work.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -552,9 +552,7 @@ fn listen(mut from: Box<dyn Read + Send>, job: &Job, said: &Mutex<VecDeque<Strin
                 r.stage = stage;
                 r.at = 0;
                 r.of = 0;
-                if !detail.is_empty() {
-                    r.detail = detail;
-                }
+                r.detail = detail;
             }
             return;
         }

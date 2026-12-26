@@ -202,9 +202,7 @@ const studio = (() => {
       : el("span", { class: "opt" }, el("span", {}, t("opt.model")), el("b", { title: `${num(m.bytes / 1e9, 1)} ${t("unit.gb")}` }, m.name));
     const rest = more.length > 0 && el("details", { class: "more", open: fine }, el("summary", {}, t("opt.more")), el("div", { class: "opts" }, ...more.map((f) => control(m, f))));
     if (rest) rest.addEventListener("toggle", () => { fine = rest.open; });
-    const vals = Object.fromEntries(m.fields.map((f) => [f.key, value(m, f)]));
-    const forecast = m.memory && resources ? drawResourceForecast(m, vals) : null;
-    return [el("div", { class: "opts" }, which, ...main.map((f) => control(m, f))), rest || "", forecast || ""];
+    return [el("div", { class: "opts" }, which, ...main.map((f) => control(m, f))), rest || ""];
   }
 
   /** What still has to be given: a place to drop it, choose it or record it. */
@@ -237,10 +235,8 @@ const studio = (() => {
       ...(tabs.length < 2 ? [] : tabs).map((k) => el("button", { type: "button", class: "mode", "aria-pressed": String(k === mode), onclick: () => pick(k) }, icon(k), t(k ? KINDS[k].name : "nav.chat"))),
       installs && el("button", { type: "button", class: "mode", title: get ? t("add.going", { f: get.name, n: percent(get) }) : t("add.title"), "aria-label": t("add.title"), onclick: add }, `+ ${going || (tabs.length < 2 ? t("add.short") : "")}`.trim())].filter(Boolean));
     $("make").hidden = !m;
-    if (m) {
-      const s = set[id(m)] || {};
-      draw("make", [lang, m, of(mode).map((x) => x.file), Boolean(sound), s.ref_text, s.size, s.seconds, s.scale, resources], () => drawOptions(m, sound));
-    }
+    if (m) draw("make", [lang, m, of(mode).map((x) => x.file), Boolean(sound), (set[id(m)] || {}).ref_text], () => drawOptions(m, sound));
+    drawForecast(m);
     const wait = m ? zones(m) : [];
     $("zones").hidden = !wait.length;
     $("zones").replaceChildren(...wait);
@@ -454,11 +450,14 @@ const studio = (() => {
     return { level: "bad", needGb, text: t("make.resOverRam", { need: needGb, free: freeGb }) };
   }
 
-  function drawResourceForecast(m, vals) {
-    const needMb = estimateNeedMb(m.memory, m.kind, vals);
-    const a = assessResources(needMb, resources);
-    if (!a) return null;
-    return el("div", { class: `banner ${a.level} media-res`, role: "status" }, el("b", {}, `${t("make.resTitle")}:`), el("span", {}, a.text));
+  /** The forecast stands beside the form, not in it: its figures move while a person types there. */
+  function drawForecast(m) {
+    const vals = m && Object.fromEntries(m.fields.map((f) => [f.key, value(m, f)]));
+    const a = m && assessResources(estimateNeedMb(m.memory, m.kind, vals), resources);
+    $("forecast").hidden = !a;
+    if (!a) return;
+    $("forecast").className = `banner ${a.level} media-res`;
+    draw("forecast", [lang, a.text], () => [el("b", {}, `${t("make.resTitle")}:`), el("span", {}, a.text)]);
   }
 
   // ── Jobs ─────────────────────────────────────────────────
@@ -467,31 +466,35 @@ const studio = (() => {
   const at = (job, name) => `/v1/cortiq/media/files/${job.id}/${encodeURIComponent(name)}`;
   const ending = (job, end) => (job.files || []).filter((f) => f.name.endsWith(end));
   const following = new Map();
-  const inFlight = new WeakMap();   // job -> AbortController while POST /jobs is in flight
   const cancelling = new WeakMap(); // job -> true after Cancel is pressed
+  const held = new WeakMap();       // job -> the pictures and the recording it was given, until the server has them
 
   /** Ask the server for something: the job, once it has taken it. */
   async function order({ m, prompt, options: o, images, audio }, job = {}) {
-    Object.assign(job, { state: "waiting", kind: m.kind, maker: m.file, name: m.name, order: { prompt, options: o } });
-    const ac = new AbortController();
-    inFlight.set(job, ac);
-    try {
-      const r = await fetch("/v1/cortiq/media/jobs", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        signal: ac.signal,
-        body: JSON.stringify({ maker: m.file, kind: m.kind, prompt, options: o, images, audio: audio || null }),
-      });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
-      Object.assign(job, j);
-      // The server holds what was given: another go needs no upload.
-      const refs = (job.given || []).map((f) => ({ job: job.id, file: f.name }));
-      job.order.images = refs.filter((f) => !f.file.endsWith(".wav"));
-      job.order.audio = refs.find((f) => f.file.endsWith(".wav")) || null;
-      return job;
-    } finally {
-      inFlight.delete(job);
-    }
+    // `gave`: after a reload the page knows that another go would lack something.
+    Object.assign(job, { state: "waiting", kind: m.kind, maker: m.file, name: m.name, order: { prompt, options: o, gave: images.length > 0 || Boolean(audio) } });
+    held.set(job, { images, audio });
+    const r = await fetch("/v1/cortiq/media/jobs", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ maker: m.file, kind: m.kind, prompt, options: o, images, audio: audio || null }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
+    Object.assign(job, j);
+    // The server holds what was given: another go needs no upload.
+    const refs = (job.given || []).map((f) => ({ job: job.id, file: f.name }));
+    job.order.images = refs.filter((f) => !f.file.endsWith(".wav"));
+    job.order.audio = refs.find((f) => f.file.endsWith(".wav")) || null;
+    held.delete(job);
+    return job;
+  }
+
+  /** The server did not take a job: cancelled where a person asked for that, else failed. */
+  function untaken(job, error) {
+    [job.state, job.error] = cancelling.delete(job) ? ["cancelled", null] : ["failed", error];
+    paint(job);
+    saveChat();
+    renderTop();
   }
 
   /** Look after a job until it is over. */
@@ -549,16 +552,8 @@ const studio = (() => {
   async function cancel(job) {
     cancelling.set(job, true);
     paint(job);
-    if (!job.id) {
-      const ac = inFlight.get(job);
-      if (ac) ac.abort();
-      job.state = "cancelled";
-      cancelling.delete(job);
-      paint(job);
-      saveChat();
-      renderTop();
-      return;
-    }
+    // The server may have it already: its answer brings the id, and watchJob cancels by that.
+    if (!job.id) return;
     try {
       const r = await fetch(`/v1/cortiq/media/jobs/${job.id}/cancel`, { method: "POST" });
       if (r.status === 404) {
@@ -581,7 +576,7 @@ const studio = (() => {
   /** Every job of the conversation. */
   const jobs = () => chat.flatMap((m) => [...(m.made || []), ...(m.voice ? [m.voice] : [])]);
   const running = () => jobs().filter(open).length;
-  const stopAll = () => { for (const job of jobs()) if (open(job) && job.id) cancel(job); };
+  const stopAll = () => { for (const job of jobs()) if (open(job)) cancel(job); };
 
   /** Make what the form says. */
   function go(text) {
@@ -623,21 +618,8 @@ const studio = (() => {
         user.sounds = user.sounds.map((s) => (heard ? { ...s, url: at(job, heard.file) } : s));
       }
     } catch (e) {
-      if (e && e.name === "AbortError") {
-        job.state = "cancelled";
-        job.error = null;
-      } else {
-        job.state = "failed";
-        job.error = e instanceof TypeError ? t("chat.lost") : e.message;
-      }
-      cancelling.delete(job);
-      paint(job);
-      saveChat();
-      renderTop();
+      untaken(job, e instanceof TypeError ? t("chat.lost") : e.message);
       return;
-    }
-    if (cancelling.has(job)) {
-      cancel(job);
     }
     saveChat();
     await follow(job);
@@ -647,7 +629,8 @@ const studio = (() => {
   function repeat(job) {
     const m = of(job.kind).find((x) => x.file === job.maker);
     if (!m) { complain(t("make.noMaker", { m: job.name || job.maker })); return; }
-    begin(null, { m, prompt: job.order.prompt, options: job.order.options, images: job.order.images || [], audio: job.order.audio });
+    const own = held.get(job) || {};
+    begin(null, { m, prompt: job.order.prompt, options: job.order.options, images: job.order.images || own.images || [], audio: job.order.audio || own.audio });
   }
 
   // ── Results ──────────────────────────────────────────────
@@ -671,10 +654,14 @@ const studio = (() => {
     if (open(job)) c.move();
   }
 
+  /** The steps of the main work: after the last one only the result is put together. "ar" is not one, the denoising follows it. */
+  const stepping = (job) => job.of > 0 && /step|denoise|tile/i.test(job.stage || "");
+
   function stageText(job) {
     if (cancelling.has(job) || job.stage === "cancelling") return t("make.cancelling");
     if (job.state === "waiting") return job.ahead ? t("make.queue", { n: num(job.ahead) }) : t("make.starting");
     const st = String(job.stage || "").toLowerCase();
+    if (stepping(job) && job.at >= job.of) return t("make.finishing");
     let label = "";
     if (st.includes("loading")) label = t("make.loading");
     else if (st.includes("transcribing")) label = t("make.stageTranscribing");
@@ -689,6 +676,24 @@ const studio = (() => {
     else label = t("make.working");
     if (job.of > 1) return `${label} · ${t("make.step", { a: num(job.at), b: num(job.of) })}`;
     return label;
+  }
+
+  const paces = new WeakMap();   // job → where its stage was first seen and the last step since: [step, second]
+
+  /** Seconds a job still needs: by the last one like it, else by the pace of its steps. 0: nothing to go by yet. */
+  function remaining(job, s) {
+    if (job.usual) return job.usual - s;
+    if (!stepping(job)) return 0;
+    let p = paces.get(job);
+    if (!p || p.stage !== job.stage || p.of !== job.of || job.at < p.last[0]) {
+      const now = [job.at, job.seconds || 0];
+      p = { stage: job.stage, of: job.of, first: now, last: now };
+      paces.set(job, p);
+    }
+    if (job.at > p.last[0]) p.last = [job.at, job.seconds || 0];
+    const [at, sec] = p.last, done = at - p.first[0];
+    // The first step may have been seen halfway: two make a pace.
+    return done < 2 ? 0 : ((sec - p.first[1]) / done) * (job.of - at) - (s - sec);
   }
 
   function progress(job, c) {
@@ -706,9 +711,8 @@ const studio = (() => {
       doing.textContent = share > 0 && !waits ? `${label} (${Math.round(share * 100)}%)` : label;
       bar.parentElement.classList.toggle("unsure", !waits && !share);
       bar.style.width = share || waits ? `${share * 100}%` : "";
-      const estTotal = job.usual || (steps && job.at >= 2 && s >= 1.5 ? s * (job.of / job.at) : 0);
-      const rest = estTotal ? estTotal - s : 0;
-      left.textContent = waits ? "" : [span(s), !isCancelling && rest > 2 ? t("make.left", { s: span(Math.ceil(rest)) }) : !isCancelling && !estTotal && !job.of && s > 10 ? t("make.first") : null].filter(Boolean).join(" · ");
+      const rest = remaining(job, s);
+      left.textContent = waits ? "" : [span(s), !isCancelling && rest > 2 ? t("make.left", { s: span(Math.ceil(rest)) }) : !isCancelling && !job.usual && !job.of && s > 10 ? t("make.first") : null].filter(Boolean).join(" · ");
       meta.textContent = [job.name || job.maker, job.device].filter(Boolean).join(" · ");
       meta.hidden = !meta.textContent;
       cancelBtn.disabled = isCancelling;
@@ -722,7 +726,8 @@ const studio = (() => {
   function result(job, c) {
     const fresh = c.live;
     c.live = false;
-    const redo = job.order && of(job.kind).some((x) => x.file === job.maker) && el("button", { type: "button", class: "copy", onclick: () => repeat(job) }, t("make.again"));
+    const whole = job.order && (job.order.images || !job.order.gave || held.has(job));
+    const redo = whole && of(job.kind).some((x) => x.file === job.maker) && el("button", { type: "button", class: "copy", onclick: () => repeat(job) }, t("make.again"));
     if (job.state === "failed") {
       const need = /espeak-ng not found[^`]*`([^`]+)`/.exec(job.error || "");
       if (need) return [el("p", { class: "err" }, t("make.espeak")),
@@ -850,7 +855,11 @@ const studio = (() => {
       await follow(job);
       const c = cards.get(job), player = c && c.box.querySelector("audio");
       if (player) player.play().catch(() => { /* a click plays it */ });
-    } catch (e) { job.state = "failed"; job.error = e.message; delete job.order; drawChat(); }
+    } catch (e) {
+      if (!cancelling.has(job)) delete job.order;
+      untaken(job, e.message);
+      drawChat();
+    }
   }
 
   // ── The chat model makes things itself ───────────────────
@@ -901,8 +910,17 @@ const studio = (() => {
         m.made.push(job);
         drawChat();
         toEnd();
-        const image = picture && (input(by, "image").cutout ? picture.clear || await cutout.auto(picture.url) : picture.ref || picture.url);
-        try { await order({ m: by, prompt, options: o, images: image ? [image] : [], audio: null }, job); } catch (e) { job.state = "failed"; job.error = e.message; delete job.order; paint(job); throw e; }
+        try {
+          const image = picture && (input(by, "image").cutout ? picture.clear || await cutout.auto(picture.url) : picture.ref || picture.url);
+          // Cancel may have been pressed while the object was cut out.
+          if (cancelling.has(job)) throw new Error("stopped by the user");
+          await order({ m: by, prompt, options: o, images: image ? [image] : [], audio: null }, job);
+        } catch (e) {
+          const wanted = cancelling.has(job);
+          if (!wanted) delete job.order;
+          untaken(job, e.message);
+          throw wanted ? new Error("stopped by the user") : e;
+        }
         const stop = () => cancel(job);
         signal.addEventListener("abort", stop);
         await follow(job);
@@ -923,7 +941,7 @@ const studio = (() => {
   const percent = (f) => Math.floor((100 * f.at) / Math.max(1, f.bytes));
   let shelfTimer = 0;
   let flow = {};           // {file: [[ms, bytes]]}: the last seconds of a download, for its speed
-  let rows = {};           // {file: the parts of its row that move}
+  let rows = {};           // {file: the parts of its row that change with each look}
   let asking = "";         // the file whose deletion is asked about
   let stays = {};          // {file: why it could not be deleted}
 
@@ -980,10 +998,10 @@ const studio = (() => {
     if (!$("add").open || !shelf) return;
     const own = !shelf.refused;
     $("add-folder").textContent = own ? [t("add.folder", { d: shelf.folder }), shelf.free != null && t("add.free", { n: gb(shelf.free) })].filter(Boolean).join(" · ") : t("add.remote");
-    draw("add-list", [lang, own, asking, stays, shelf.resources, shelf.files.map((f) => [f.file, f.state, f.fault, f.path])], () => {
+    draw("add-list", [lang, own, asking, stays, shelf.files.map((f) => [f.file, f.state, f.fault, f.path])], () => {
       rows = {};
       return shelf.files.map((f) => {
-        const button = (key, what, cls = "btn small") => el("button", { type: "button", class: cls, "aria-label": `${t(key)}: ${f.name}`, onclick: (e) => { e.currentTarget.disabled = true; act(f, what); } }, t(key));
+        const button = (key, what, cls = "btn small") => el("button", { type: "button", class: cls, "aria-label": `${t(key)}: ${f.name}`, onclick: (e) => { const b = e.currentTarget; b.disabled = true; act(f, what).finally(() => { b.disabled = false; }); } }, t(key));
         const open = () => { $("add").close(); chosen[f.kind] = f.file; remember(); pick(f.kind); };
         const ask = (file) => () => { [asking, stays] = [file, {}]; drawShelf(); $("add-list").querySelector(file ? "[data-no]" : "button").focus(); };
         const sure = f.state === "have" && f.path && asking === f.file;
@@ -993,15 +1011,12 @@ const studio = (() => {
           : f.state === "stopped" ? [button("add.drop", "discard", "link"), button("add.resume", "install", "btn small get")]
           : f.state === "failed" ? [f.at > 0 && button("add.drop", "discard", "link"), button("add.again", "install", "btn small get")]
           : [button("add.get", "install", "btn small get")];
-        const bar = el("i", {}), text = el("small", { class: "muted" });
+        const bar = el("i", {}), text = el("small", { class: "muted" }), badge = el("span", { hidden: true });
         const shows = moving(f) || f.state === "stopped";
-        if (shows) rows[f.file] = { bar, text };
-        const fit = f.memory && shelf.resources ? assessResources(estimateNeedMb(f.memory, f.kind, {}), shelf.resources) : null;
-        const fitKey = fit && (fit.level === "good" ? "add.fitGood" : fit.level === "warn" ? "add.fitTight" : "add.fitOver");
-        const fitBadge = fit && el("span", { class: `shelf-fit ${fit.level}`, title: fit.text }, t(fitKey, { need: fit.needGb }));
+        rows[f.file] = { badge, bar: shows && bar, text };
         const why = stays[f.file] || f.state === "failed" && f.fault && t(FAULTS[f.fault.code], { a: gb(f.fault.need || 0), b: gb(f.fault.free || 0), e: f.fault.text || "" });
         return el("div", { class: "shelf" }, icon(f.kind),
-          el("div", {}, el("b", {}, t(KINDS[f.kind].name)), el("small", { class: "muted" }, el("a", { href: f.page, target: "_blank", rel: "noopener" }, f.name), ` · ${gb(f.bytes)} ${t("unit.gb")}`), fitBadge || ""),
+          el("div", {}, el("b", {}, t(KINDS[f.kind].name)), el("small", { class: "muted" }, el("a", { href: f.page, target: "_blank", rel: "noopener" }, f.name), ` · ${gb(f.bytes)} ${t("unit.gb")}`), badge),
           el("div", { class: "shelf-do" }, ...buttons),
           shows && el("div", { class: "shelf-way" }, el("div", { class: "bar tall" }, bar), text),
           sure && el("p", { class: "shelf-way" }, t("add.sure", { n: gb(f.bytes) }), el("small", { class: "muted" }, f.path)),
@@ -1011,6 +1026,14 @@ const studio = (() => {
     for (const f of shelf.files) {
       const r = rows[f.file];
       if (!r) continue;
+      const fit = assessResources(estimateNeedMb(f.memory, f.kind), shelf.resources);
+      r.badge.hidden = !fit;
+      if (fit) {
+        r.badge.className = `shelf-fit ${fit.level}`;
+        r.badge.title = fit.text;
+        r.badge.textContent = t(fit.level === "good" ? "add.fitGood" : fit.level === "warn" ? "add.fitTight" : "add.fitOver", { need: fit.needGb });
+      }
+      if (!r.bar) continue;
       r.bar.style.width = `${(100 * f.at) / Math.max(1, f.bytes)}%`;
       r.text.textContent = news(f);
     }
