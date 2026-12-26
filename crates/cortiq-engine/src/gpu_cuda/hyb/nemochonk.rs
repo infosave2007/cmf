@@ -330,20 +330,26 @@ fn slots_by_size(need: &[Vec<usize>], used: Option<&[Vec<u64>]>, room: &[usize],
     out
 }
 
-fn save_nc_profile(path: &std::path::Path, layers: &[LayerD]) -> std::io::Result<()> {
+// Copy only counters while holding the cache locks. Serializing 18k entries
+// and replacing the file must not stall the next token or a cache promotion.
+type Profile = Vec<(usize, Vec<u64>)>;
+
+fn snapshot(layers: &[LayerD]) -> Profile {
+    layers.iter().enumerate().filter_map(|(li, ld)| {
+        let FfnD::Moe(m) = &ld.ffn else { return None };
+        Some((li, m.cache.as_ref()?.lock().unwrap().prof_counts.clone()))
+    }).collect()
+}
+
+fn save_nc_profile(path: &std::path::Path, profile: &Profile) -> std::io::Result<()> {
     use std::fmt::Write as _;
     let mut out = String::from("# nc_profile v1\n");
     let mut total = 0u64;
-    for (li, ld) in layers.iter().enumerate() {
-        if let FfnD::Moe(m) = &ld.ffn
-            && let Some(cmtx) = &m.cache
-        {
-            let cache = cmtx.lock().unwrap();
-            for (e, &cnt) in cache.prof_counts.iter().enumerate() {
-                if cnt > 0 {
-                    let _ = writeln!(out, "{li}\t{e}\t{cnt}");
-                    total = total.saturating_add(cnt);
-                }
+    for (li, counts) in profile {
+        for (e, &cnt) in counts.iter().enumerate() {
+            if cnt > 0 {
+                let _ = writeln!(out, "{li}\t{e}\t{cnt}");
+                total = total.saturating_add(cnt);
             }
         }
     }
@@ -1633,6 +1639,7 @@ struct Dev {
     vocab: usize,
     graphs: HashMap<(usize, usize, usize), GraphRec>,
     prof_step: u64,
+    profile_writer: Option<ProfileWriter>,
 }
 unsafe impl Send for Dev {}
 
@@ -2677,8 +2684,10 @@ impl Drop for Dev {
         self.keeper = None;
         self.promoter = None;
         release_experts(self.model.uid());
+        // No older checkpoint can race with the final synchronous write.
+        drop(self.profile_writer.take());
         if let Some(save_path) = nc_profile_save_path() {
-            let _ = save_nc_profile(&save_path, &self.layers);
+            let _ = save_nc_profile(&save_path, &snapshot(&self.layers));
         }
         if let Some(c) = super::super::ctx() {
             let _ = c.current();
@@ -3960,6 +3969,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         vocab,
         graphs: HashMap::new(),
         prof_step: 0,
+        profile_writer: nc_profile_save_path().and_then(ProfileWriter::new),
     };
     if span::span_rows() > 0 && dev.big.is_some() {
         let mut pools = std::mem::take(&mut dev.pools);
@@ -6593,15 +6603,16 @@ unsafe fn launch_moe_route_decode(
             kargs!(m.gate.ptr, e_i, dim_i, d.sc_x.ptr, d.lg.ptr, one_f, n_i),
         )?;
         run_mmaset_nc(c, hfx, f, ln.down(li, m), sc_planes, dim, n)?;
-        let tot = (n * lat_dim) as u64;
-        c.launch(
-            f.to_planes,
-            (tot.div_ceil(256) as u32, 1),
-            256,
-            0,
-            kargs!(ln.lat_f, ln.lat_p[0], ln.lat_p[1], nul, tot),
-        )?;
+        // Grouped experts on every card consume lat_f directly.
         let (w1_act_ptr, w2_act_ptr, qp0_ptr, qp1_ptr, y2_ptr) = if n == 1 {
+            let tot = (n * lat_dim) as u64;
+            c.launch(
+                f.to_planes,
+                (tot.div_ceil(256) as u32, 1),
+                256,
+                0,
+                kargs!(ln.lat_f, ln.lat_p[0], ln.lat_p[1], nul, tot),
+            )?;
             (d.w1_act.ptr, d.w2_act.ptr, d.qp[0].ptr, d.qp[1].ptr, ln.y2.ptr)
         } else {
             (nul, nul, nul, nul, nul)
@@ -6905,6 +6916,7 @@ unsafe fn launch_grouped_experts(
     };
     let volta = wmma_on() && c.is_volta() && kd == (Some(0), Some(0));
     if volta && exp_dim % 32 == 0 {
+        debug_assert!(n <= 16); // four source token ids packed in each W1 job
         // Volta's tensor cores over FP16 planes; an expert picked by more than four rows is two jobs.
         // V100, 4 experts of 7168 x 1536 and back, us: 48 + 55, the FP32 sums 65 + 65
         let (xsc, qsc) = (b.xg[1].ptr + (nk * lat_dim * 2) as u64, b.qp[1].ptr + (nk * exp_dim * 2) as u64);
@@ -6914,21 +6926,21 @@ unsafe fn launch_grouped_experts(
             group(4, qsc, bpj1, bpj2)?;
             c.launch(
                 fx.moe_gather_h2,
-                ((nk * lat_dim / 32).div_ceil(8) as u32, 1),
+                ((n * lat_dim / 32).div_ceil(8) as u32, 1),
                 256,
                 0,
-                kargs!(lat_f, b.src.ptr, b.xg[0].ptr, b.xg[1].ptr, xsc, nk_i, lat_i),
+                kargs!(lat_f, b.xg[0].ptr, b.xg[1].ptr, xsc, n as i32, lat_i),
             )?;
             c.launch(
                 fx.q4_wmma[0],
-                ((nk * bpj1) as u32, 1),
+                (bpj1 as u32, nk as u32),
                 128,
                 0,
                 kargs!(b.act[0].ptr, nk_i, b.xg[0].ptr, b.xg[1].ptr, xsc, lat_i, rmax, lat_i),
             )?;
             return c.launch(
                 fx.q4_wmma[1],
-                ((nk * bpj2) as u32, 1),
+                (bpj2 as u32, nk as u32),
                 128,
                 0,
                 kargs!(b.act[1].ptr, nk_i, b.qp[0].ptr, b.qp[1].ptr, qsc, exp_i, rmax, exp_i),
@@ -8977,15 +8989,16 @@ unsafe fn run_mtp_step(
             kargs!(m.gate.ptr, e_i, dim_i, d.sc_x.ptr, d.lg.ptr, one_f, n_i),
         )?;
         run_mmaset_nc(c, hfx, f, &m.down, &sc_pl, dim, n)?;
-        let ltot = (n * lat_dim) as u64;
-        c.launch(
-            f.to_planes,
-            (ltot.div_ceil(256) as u32, 1),
-            256,
-            0,
-            kargs!(d.lat_f.ptr, d.lat_p[0].ptr, d.lat_p[1].ptr, nul, ltot),
-        )?;
+        // Grouped experts on every card consume lat_f directly.
         let (w1_act_ptr, w2_act_ptr, qp0_ptr, qp1_ptr, y2_ptr) = if n == 1 {
+            let ltot = (n * lat_dim) as u64;
+            c.launch(
+                f.to_planes,
+                (ltot.div_ceil(256) as u32, 1),
+                256,
+                0,
+                kargs!(d.lat_f.ptr, d.lat_p[0].ptr, d.lat_p[1].ptr, nul, ltot),
+            )?;
             (d.w1_act.ptr, d.w2_act.ptr, d.qp[0].ptr, d.qp[1].ptr, d.y2.ptr)
         } else {
             (nul, nul, nul, nul, nul)
@@ -9723,10 +9736,8 @@ impl Stack for Dev {
             run_mtp_step(c, d, mtp, m.cfg, &segs, h_in, mtp.emb_mtp.ptr, true)?;
             let vocab = d.vocab as i32;
             c.launch(d.fx.argmax_rows, (n as u32, 1), 1024, 0, kargs!(d.logits.ptr, d.argmax_ids.ptr, n as i32, vocab))?;
-            for i in 0..n {
-                let (row, id) = (d.logits.ptr + (i * d.vocab * 4) as u64, d.argmax_ids.ptr + (i * 4) as u64);
-                c.launch(d.fx.pick_chance, (1, 1), 1024, 0, kargs!(row, id, id + (n * 4) as u64, vocab))?;
-            }
+            let probs = d.argmax_ids.ptr + (n * 4) as u64;
+            c.launch(d.fx.pick_chance, (n as u32, 1), 1024, 0, kargs!(d.logits.ptr, d.argmax_ids.ptr, probs, vocab))?;
             cu::memcpy_dtoh_async(&mut said, d.argmax_ids.ptr, c.stream).map_err(derr)?;
         }
         c.sync()?;
@@ -9953,13 +9964,67 @@ fn logits_to_host(c: &Ctx, d: &mut Dev, n: usize) -> Res<LogitRows> {
     Ok(LogitRows::Held(host.clone(), 0, len))
 }
 
+struct ProfileWriter {
+    tx: Option<std::sync::mpsc::SyncSender<Profile>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProfileWriter {
+    fn new(path: std::path::PathBuf) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let handle = std::thread::Builder::new().name("nc-profile".into()).spawn(move || {
+            while let Ok(profile) = rx.recv() {
+                if let Err(e) = save_nc_profile(&path, &profile) {
+                    tracing::warn!("cannot save routing profile {}: {e}", path.display());
+                }
+            }
+        }).ok()?;
+        Some(Self { tx: Some(tx), thread: Some(handle) })
+    }
+}
+
+impl Drop for ProfileWriter {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 fn maybe_save_profile(d: &mut Dev, n_toks: usize) {
-    let Some(save_path) = nc_profile_save_path() else { return };
     let prev = d.prof_step;
     d.prof_step = d.prof_step.saturating_add(n_toks as u64);
-    if prev == 0 || d.prof_step / 32 > prev / 32 {
-        let _ = save_nc_profile(&save_path, &d.layers);
+    if prev != 0 && d.prof_step / 32 == prev / 32 {
+        return;
     }
+    if let Some(tx) = d.profile_writer.as_ref().and_then(|w| w.tx.as_ref()) {
+        // Counts are cumulative: skip a checkpoint if the disk is behind.
+        if !matches!(tx.try_send(snapshot(&d.layers)), Err(std::sync::mpsc::TrySendError::Disconnected(_))) {
+            return;
+        }
+        d.profile_writer = None;
+    }
+    // No writer thread, or it failed.
+    if let Some(path) = nc_profile_save_path() {
+        let _ = save_nc_profile(&path, &snapshot(&d.layers));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn profile_writer_drains_before_the_final_save() {
+    let dir = std::env::temp_dir().join(format!("cmf-nc-profile-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let p = dir.join("counts.nc_profile");
+    let writer = ProfileWriter::new(p.clone()).unwrap();
+    for i in 1..=3 {
+        writer.tx.as_ref().unwrap().send(vec![(1, vec![0, i, 9])]).unwrap();
+    }
+    drop(writer);
+    assert_eq!(load_nc_profile(&p, 2, 3).unwrap(), [[0, 0, 0], [0, 3, 9]]);
+    std::fs::remove_file(p).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 pub(in crate::gpu_cuda) fn cache_stats() -> (u64, u64, u64, u64) {

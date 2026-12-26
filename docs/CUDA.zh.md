@@ -1103,7 +1103,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_NC_CTX=N` | NemoChonk 的窗口，显卡和服务器共用：否则用 `CMF_MAX_SEQ`，默认 16 384 |
 | `CMF_NC_SPEC=0`、`CMF_NC_MTP=0` | NemoChonk（CUDA 与 Vulkan）不用草稿；只用提示词查找。`CMF_NC_MTP=<路径>` 指定草稿文件 |
 | `CMF_NC_MTP_K=N` | NemoChonk 的 MTP 头每轮给出的草稿数，1 到 7。默认只要该头自身的把握值得一个草稿和一行校验在本机的开销，就继续起草；两项开销都在回答过程中测得 |
-| `CMF_NC_MTP_MAX_K=N` | 按把握决定草稿数时每轮的上限（默认 5） |
+| `CMF_NC_MTP_MAX_K=N` | 按把握决定草稿数时每轮的上限（默认 5）。固定 `CMF_NC_MTP_K` 或保存 `draft_depth` 会关闭自适应。要让深度自动调整且不超过 3，请取消这两项并设置 `CMF_NC_MTP_MAX_K=3`。按本轮参与校验的实际对话数分别统计单对话和多对话的开销，不计空闲槽位。 |
 | `CMF_NC_MTP_CACHE_ONLY=0` | CUDA：NemoChonk 的草稿层对不产生草稿的行（提示词、已被接受的草稿）也计算专家；默认只为这些行填充自己的注意力缓存 |
 | `CMF_NC_ROWS=N` | CUDA：NemoChonk 每次读取提示词的行数，最多 2048：40 GB 及以上的显卡为 512，否则为 128。块越大，留给显卡上专家的空间越少 |
 | `CMF_NC_CPU_EXACT=0\|1` | NemoChonk `q4tp` 未命中时的精确 AVX2+FMA float CPU 解码（在支持 AVX2+FMA 的 x86_64 上默认开启） |

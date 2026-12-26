@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- NemoChonk on CUDA: speed up expert selection, score MTP drafts in a batch, and estimate their cost from the
+  conversations actually being checked. On Volta, grouped Q4 experts reuse each token's input planes. Routing
+  profile checkpoints are written in the background.
+
 ## [0.9.71] — 2026-12-26
 
 ### Added
