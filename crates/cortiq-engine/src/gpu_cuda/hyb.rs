@@ -272,10 +272,13 @@ pub(super) struct HFuncs {
     field_planes: cs::CUfunction,
     field_h1: cs::CUfunction,
     field_h2: cs::CUfunction,
+    field_h2_n: cs::CUfunction,
     /// `hy_i8_wmma1_{1,2}_1_{8,16}` (8-row single-plane FP16) for Volta/Turing.
     i8_wmma1: [[cs::CUfunction; 2]; 2],
     /// `hy_i8_wmma_{1,2,4}_1_{8,16}` (22-bit hi+lo FP16 pair) for Volta/Turing.
     i8_wmma: [[cs::CUfunction; 2]; 3],
+    /// `hy_i8_wmma_n1_1_{8,16}` (specialized single-row UG=4 FP16 pair) for Volta/Turing.
+    i8_wmma_n1: [cs::CUfunction; 2],
     /// Fixed scratch buffers `(o0, o1, sc, elem_cap)` for `hy_field_h2` + `hy_i8_wmma_*` (Volta only).
     wmma_scr: Option<(Buf, Buf, Buf, usize)>,
     /// The integer tiles (`hy_mmi_*` in hyb.cu); None unless `ints_on`.
@@ -313,8 +316,10 @@ pub(super) struct HFuncs {
     mhc_route: cs::CUfunction,
     mhc_logits: cs::CUfunction,
     mhc_merge: cs::CUfunction,
+    mhc_norm_merge: cs::CUfunction,
     mhc_route4: cs::CUfunction,
     mhc_route_ihc: cs::CUfunction,
+    mhc_route_ihc_norm: cs::CUfunction,
     engram: cs::CUfunction,
     hy4_put: cs::CUfunction,
     hy4_pool: cs::CUfunction,
@@ -354,6 +359,7 @@ pub(super) struct HFuncs {
     moe_router: cs::CUfunction,
     moe_select: cs::CUfunction,
     moe_route1: cs::CUfunction,
+    moe_route1_l: cs::CUfunction,
     moe_router4: cs::CUfunction,
     moe_combine: cs::CUfunction,
     moe_compact: cs::CUfunction,
@@ -504,6 +510,7 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
         field_planes: func(module, "hy_field_planes")?,
         field_h1: func(module, "hy_field_h1")?,
         field_h2: func(module, "hy_field_h2")?,
+        field_h2_n: func(module, "hy_field_h2_n")?,
         i8_wmma1: [
             [func(module, "hy_i8_wmma1_1_1_8")?, func(module, "hy_i8_wmma1_1_1_16")?],
             [func(module, "hy_i8_wmma1_2_1_8")?, func(module, "hy_i8_wmma1_2_1_16")?],
@@ -513,6 +520,7 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
             [func(module, "hy_i8_wmma_2_1_8")?, func(module, "hy_i8_wmma_2_1_16")?],
             [func(module, "hy_i8_wmma_4_1_8")?, func(module, "hy_i8_wmma_4_1_16")?],
         ],
+        i8_wmma_n1: [func(module, "hy_i8_wmma_n1_1_8")?, func(module, "hy_i8_wmma_n1_1_16")?],
         wmma_scr: if super::cc_major() == 7 {
             const CAP: usize = 16 * 65536;
             Some((Buf::new(CAP * 2)?, Buf::new(CAP * 2)?, Buf::new((CAP / 32) * 4)?, CAP))
@@ -549,8 +557,10 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
         mhc_route: func(module, "hy_mhc_route")?,
         mhc_logits: func(module, "hy_mhc_logits")?,
         mhc_merge: func(module, "hy_mhc_merge")?,
+        mhc_norm_merge: func(module, "hy_mhc_norm_merge")?,
         mhc_route4: func(module, "hy_mhc_route_v4")?,
         mhc_route_ihc: func(module, "hy_mhc_route_ihc")?,
+        mhc_route_ihc_norm: func(module, "hy_mhc_route_ihc_norm")?,
         engram: func(module, "hy_engram")?,
         hy4_put: func(module, "hy_hy4_put")?,
         hy4_pool: func(module, "hy_hy4_pool")?,
@@ -588,6 +598,7 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
         moe_router: func(module, "hy_moe_router")?,
         moe_select: func(module, "hy_moe_select")?,
         moe_route1: func(module, "hy_moe_route1")?,
+        moe_route1_l: func(module, "hy_moe_route1_l")?,
         moe_router4: func(module, "hy_moe_router4")?,
         moe_combine: func(module, "hy_moe_combine")?,
         moe_compact: func(module, "hy_moe_compact")?,
@@ -1242,14 +1253,23 @@ impl MmaSet {
                     if !under {
                         if let Some(pre) = &self.pre {
                             let (ps_i, n_i, os_i) = (p.stride as i32, n as i32, pre.width as i32);
-                            for &(cf, fields, cols_j, at) in &pre.ents {
-                                let (f_i, c_i, at_i) = (fields as i32, cols_j as i32, at as i32);
-                                let warps = (n * fields.max(1) * (cols_j / 32)) as u32;
+                            let cols0 = pre.ents.first().map_or(0, |e| e.2);
+                            if !fast && pre.regions > 1 && cols0 > 0 && cols0 % 32 == 0 && pre.ents.iter().all(|&(_, _, cj, _)| cj == cols0) {
+                                let (nreg_i, c_i) = (pre.regions as i32, cols0 as i32);
+                                let warps = (n * pre.regions * (cols0 / 32)) as u32;
                                 unsafe {
-                                    if fast {
-                                        c.launch(fx.field_h1, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, cf, f_i, c_i, n_i, o0.ptr, os_i, at_i, sc.ptr))?;
-                                    } else {
-                                        c.launch(fx.field_h2, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, cf, f_i, c_i, n_i, o0.ptr, o1.ptr, os_i, at_i, sc.ptr))?;
+                                    c.launch(fx.field_h2_n, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, pre.tab.ptr, nreg_i, c_i, n_i, o0.ptr, o1.ptr, os_i, sc.ptr))?;
+                                }
+                            } else {
+                                for &(cf, fields, cols_j, at) in &pre.ents {
+                                    let (f_i, c_i, at_i) = (fields as i32, cols_j as i32, at as i32);
+                                    let warps = (n * fields.max(1) * (cols_j / 32)) as u32;
+                                    unsafe {
+                                        if fast {
+                                            c.launch(fx.field_h1, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, cf, f_i, c_i, n_i, o0.ptr, os_i, at_i, sc.ptr))?;
+                                        } else {
+                                            c.launch(fx.field_h2, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, cf, f_i, c_i, n_i, o0.ptr, o1.ptr, os_i, at_i, sc.ptr))?;
+                                        }
                                     }
                                 }
                             }
@@ -1281,6 +1301,8 @@ impl MmaSet {
                     return unsafe {
                         if fast {
                             c.launch(fx.i8_wmma1[(n > 8) as usize][k16 as usize], (self.blocks[0], 1), (32 * ks) as u32, 0, kargs!(self.bufs[0].ptr, nj, o0.ptr, sc.ptr, xs_i, n_i, cols_i))
+                        } else if n == 1 && wmma_n1_on() {
+                            c.launch(fx.i8_wmma_n1[k16 as usize], (self.blocks[0], 1), (32 * ks) as u32, 0, kargs!(self.bufs[0].ptr, nj, o0.ptr, o1.ptr, sc.ptr, cols_i))
                         } else {
                             c.launch(fx.i8_wmma[nt_of(n)][k16 as usize], (self.blocks[0], 1), (32 * ks) as u32, 0, kargs!(self.bufs[0].ptr, nj, o0.ptr, o1.ptr, sc.ptr, xs_i, n_i, cols_i))
                         }
@@ -1336,6 +1358,18 @@ fn wmma_mode() -> u8 {
         Ok("auto") => 4,
         _ => u8::from(super::cc_major() == 7),
     })
+}
+
+/// `CMF_HYB_WMMA_N1=0`: disable the specialized `n == 1` UG=4 Volta WMMA kernel.
+fn wmma_n1_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_HYB_WMMA_N1").as_deref() != Ok("0"))
+}
+
+/// `CMF_HYB_ROUTE1=0`: disable the fused `hy_moe_route1` single-launch MoE router+select.
+fn route1_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_HYB_ROUTE1").as_deref() != Ok("0"))
 }
 
 /// `CMF_HYB_KS=8|16` (a measurement): the warps a tile of a one-codec decode
@@ -5892,6 +5926,8 @@ struct MoeBufs {
     /// row, a call row's compact rows and weights, the compact input planes.
     cmp: Option<(Buf, Buf, Buf, [Buf; 2])>,
     k: usize,
+    /// Self-resetting finished-block counter for `hy_moe_route1` / `hy_moe_route1_l`.
+    route_cnt: Buf,
 }
 
 /// A hybrid stack resolved for the card.
@@ -6718,6 +6754,7 @@ fn build(
                 }
             },
             k: moe_k,
+            route_cnt: Buf::from_slice(&[0u32])?,
         })
     } else {
         None
@@ -9377,17 +9414,17 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
             continue;
         }
         let lb = bk.layers[li];
-        unsafe {
-            // SenseNova-Loop: the attention's input from the mHC streams
-            sub_in(c, fx, plan, pl, false, n)?;
-        }
+        let (set, plain) = match &pl.mix {
+            Mix::Attn(a) => (Some(&a.ms_in), a.vres.is_none() && a.mla.is_none()),
+            _ => (None, false),
+        };
+        let can_fuse = !normed && set.is_none_or(|s| s.folds().filter(|_| plain && !pr).is_none());
+        let did_fuse = unsafe { sub_in_norm(c, fx, plan, pl, false, n, pl.in_norm.ptr, plan.xn.ptr, can_fuse)? };
         let in_under = if std::mem::take(&mut normed) {
             true
+        } else if did_fuse {
+            false
         } else {
-            let (set, plain) = match &pl.mix {
-                Mix::Attn(a) => (Some(&a.ms_in), a.vres.is_none() && a.mla.is_none()),
-                _ => (None, false),
-            };
             match set {
                 Some(set) => norm_into(set, plain, pl.in_norm.ptr, plan.xn.ptr)?,
                 None => {
@@ -9994,8 +10031,15 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
             let nullp = 0u64;
             // a routed FFN also wants the normed rows in f32 (the router's input)
             let xn32 = if pl.moe.is_some() { plan.xn.ptr } else { nullp };
-            sub_in(c, fx, plan, pl, true, n)?;
-            let gu_under = std::mem::take(&mut normed) || norm_into(&pl.ms_gu, pl.moe.is_none(), pl.post_norm.ptr, xn32)?;
+            let can_fuse = !normed && pl.ms_gu.folds().filter(|_| pl.moe.is_none() && !pr).is_none();
+            let did_fuse = sub_in_norm(c, fx, plan, pl, true, n, pl.post_norm.ptr, xn32, can_fuse)?;
+            let gu_under = if std::mem::take(&mut normed) {
+                true
+            } else if did_fuse {
+                false
+            } else {
+                norm_into(&pl.ms_gu, pl.moe.is_none(), pl.post_norm.ptr, xn32)?
+            };
             prism_planes(c, plan, pp0, pp1, plan.pstride, hidden, n)?;
             hst(c, 0, &mut t0)?;
             let mut peer_pending = false;
@@ -10161,12 +10205,13 @@ unsafe fn mhc_out(c: &Ctx, fx: &HFuncs, hidden: usize, m: &MhcL, mp: &MhcPlan, r
     let (ns_i, hid_i) = (mp.ns as i32, hidden as i32);
     let grid = (hidden.div_ceil(256) as u32, n as u32);
     unsafe {
-        // Hy4-flash: the product's sandwich norm before its merge
+        // Hy4-flash: fuse the product's sandwich norm into its merge, spread across blocks
         if let Some((w, eps)) = norm {
-            let (nullp, zero) = (0u64, 0i32);
-            c.launch(fx.rmsnorm, (n as u32, 1), row_threads(n), 0, kargs!(rows.yo, w.ptr, rows.yo, hid_i, eps, zero, zero, nullp, nullp, nullp, zero))?;
+            let mgrid = (hidden.div_ceil(512) as u32, n as u32);
+            c.launch(fx.mhc_norm_merge, mgrid, 256, 0, kargs!(rows.r, rows.yo, w.ptr, rows.coef, ns_i, hid_i, eps))?;
+        } else {
+            c.launch(fx.mhc_merge, grid, 256, 0, kargs!(rows.r, rows.yo, rows.coef, ns_i, hid_i))?;
         }
-        c.launch(fx.mhc_merge, grid, 256, 0, kargs!(rows.r, rows.yo, rows.coef, ns_i, hid_i))?;
         if ffn && m.leave {
             match &m.head {
                 // Hy4-flash's closing fold: its own logits, sigmoid weights
@@ -10199,6 +10244,43 @@ unsafe fn sub_in(c: &Ctx, fx: &HFuncs, plan: &HPlan, pl: &HLayer, ffn: bool, n: 
         unsafe { engram_step(c, fx, plan, e, rows.r, mp.ns, n)? };
     }
     unsafe { mhc_in(c, fx, plan.hidden, m, mp, rows, ffn, n) }
+}
+
+/// Like `sub_in`, fusing `hy_mhc_route_ihc` (head = 0) with the plain
+/// `hy_rmsnorm2` when `fuse` is true and the layer uses iHC routing.
+/// Returns `true` when the norm was fused and written into `xn` / `plan.pp`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn sub_in_norm(c: &Ctx, fx: &HFuncs, plan: &HPlan, pl: &HLayer, ffn: bool, n: usize, norm_w: u64, xn: u64, fuse: bool) -> Res<bool> {
+    if fuse {
+        if let (Some(m), Some(mp)) = (&pl.mhc, &plan.mhc) {
+            if let (Some((sa, sf, ihc_eps)), Some(mag)) = (m.v4, m.ihc) {
+                if !(!ffn && m.enter) {
+                    let rows = MhcRows::small(plan, mp);
+                    if let (false, Some(e)) = (ffn, &pl.engram) {
+                        unsafe { engram_step(c, fx, plan, e, rows.r, mp.ns, n)? };
+                    }
+                    let (ns_i, hid_i) = (mp.ns as i32, plan.hidden as i32);
+                    let (w, b) = if ffn { (&m.fw, &m.fb) } else { (&m.aw, &m.ab) };
+                    let s = if ffn { sf } else { sa };
+                    let (pp0, pp1, pp2, ps_i) = (plan.pp[0].ptr, plan.pp[1].ptr, plan.pp[2].ptr, plan.pstride as i32);
+                    let (norm_eps, gemma_i) = (plan.eps, plan.gemma as i32);
+                    unsafe {
+                        c.launch(fx.mhc_logits, (m.out as u32, n as u32), row_threads(n), 0, kargs!(rows.r, w.ptr, rows.lg, ns_i, hid_i, mp.rms_eps))?;
+                        c.launch(
+                            fx.mhc_route_ihc_norm,
+                            (n as u32, 1),
+                            row_threads_few(n),
+                            0,
+                            kargs!(rows.r, rows.lg, b.ptr, rows.h, rows.coef, norm_w, xn, pp0, pp1, pp2, ps_i, ns_i, hid_i, s[0], s[1], ihc_eps, mag, norm_eps, gemma_i),
+                        )?;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    unsafe { sub_in(c, fx, plan, pl, ffn, n)? };
+    Ok(false)
 }
 
 /// Before an mHC sub-layer: entering the range the streams take the stream's
@@ -10281,18 +10363,42 @@ unsafe fn moe_routed_launch(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &M
     }
     let mut tm = std::time::Instant::now();
     unsafe {
-        c.launch(fx.moe_router, ((m.e + 1).div_ceil(8) as u32, n as u32), 256, 0, kargs!(plan.xn.ptr, m.router.w.ptr, sgw, mb.logits.ptr, mb.sg.ptr, ni, ei, hid_router))?;
-        // a decode row sorts its keys with 512 threads (`hy_moe_select`)
-        c.launch(
-            fx.moe_select,
-            (1, 1),
-            if n == 1 && select512_on() { 512 } else { (32 * n.max(1)) as u32 },
-            0,
-            kargs!(
-                mb.logits.ptr, bias, ni, ei, ki, fl, m.route_scale, m.gu_t.ptr, m.dn_t.ptr, mb.gu_a.ptr, mb.dn_a.ptr, mb.wsel.ptr, si,
-                mb.qq[0].ptr, mb.qq[1].ptr, ps_i, mb.dns.ptr, hi, bg, bd
-            ),
-        )?;
+        let route1 = n == 1
+            && m.sgw.is_none()
+            && m.stream.is_none()
+            && m.e <= 512
+            && m.k <= 32
+            && s_n == m.k
+            && (m.flags & 2) != 0
+            && (m.flags & 64) == 0
+            && hidden % 4 == 0
+            && route1_on();
+        if route1 {
+            c.launch(
+                fx.moe_route1_l,
+                (m.e.div_ceil(8) as u32, 1),
+                256,
+                0,
+                kargs!(
+                    plan.xn.ptr, m.router.w.ptr, mb.logits.ptr, ei, hid_router, hi, bias, ki, fl, m.route_scale,
+                    m.gu_t.ptr, m.dn_t.ptr, mb.gu_a.ptr, mb.dn_a.ptr, mb.wsel.ptr, si,
+                    mb.qq[0].ptr, mb.qq[1].ptr, ps_i, mb.dns.ptr, bg, bd, mb.route_cnt.ptr
+                ),
+            )?;
+        } else {
+            c.launch(fx.moe_router, ((m.e + 1).div_ceil(8) as u32, n as u32), 256, 0, kargs!(plan.xn.ptr, m.router.w.ptr, sgw, mb.logits.ptr, mb.sg.ptr, ni, ei, hid_router))?;
+            // a decode row sorts its keys with 512 threads (`hy_moe_select`)
+            c.launch(
+                fx.moe_select,
+                (1, 1),
+                if n == 1 && select512_on() { 512 } else { (32 * n.max(1)) as u32 },
+                0,
+                kargs!(
+                    mb.logits.ptr, bias, ni, ei, ki, fl, m.route_scale, m.gu_t.ptr, m.dn_t.ptr, mb.gu_a.ptr, mb.dn_a.ptr, mb.wsel.ptr, si,
+                    mb.qq[0].ptr, mb.qq[1].ptr, ps_i, mb.dns.ptr, hi, bg, bd
+                ),
+            )?;
+        }
         // Hy4-flash's prompt chunk: each slot its own rows only (`hy_moe_compact`)
         let compact = match (&mb.cmp, n > 1 && m.latent.is_some() && compact_on()) {
             (Some(cm), true) if m.k <= mb.k => Some(cm),
@@ -10430,9 +10536,17 @@ fn dsa_past(plan: &HPlan, end: usize) -> bool {
 /// Code on an RTX PRO 6000: the logits 25.9 → 13.7 us a launch, the routing
 /// 7.5 → 5.8). The norms sum the warps' partials in f64 by one thread: by every
 /// thread it was 4× the work at 1024 (8.9 → 26.8 us).
-fn row_threads(n: usize) -> u32 {
+fn row1k_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if n == 1 && *ON.get_or_init(|| std::env::var("CMF_HYB_ROW1K").as_deref() != Ok("0")) { 1024 } else { 256 }
+    *ON.get_or_init(|| std::env::var("CMF_HYB_ROW1K").as_deref() != Ok("0"))
+}
+
+fn row_threads(n: usize) -> u32 {
+    if n == 1 && row1k_on() { 1024 } else { 256 }
+}
+
+fn row_threads_few(n: usize) -> u32 {
+    if n <= 4 && row1k_on() { 1024 } else { 256 }
 }
 
 /// `CMF_HYB_SELECT512=0`: a decode row's experts by k warp-wide argmax
