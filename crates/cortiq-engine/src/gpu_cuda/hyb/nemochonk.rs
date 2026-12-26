@@ -3558,7 +3558,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     let _ = placement.non_tp_dense_bytes;
     let _ = placement.tp_per_card_bytes;
     let promoter = if placement.use_exp_cache && async_promo_on() {
-        Some(AsyncPromoter::new(&g.model, &hfx, &remotes, placement.cache_stage_bytes)?)
+        Some(AsyncPromoter::new(&g.model, &fx, &hfx, &remotes, placement.cache_stage_bytes)?)
     } else {
         None
     };
@@ -4834,7 +4834,7 @@ impl Tp4Set {
     }
 }
 
-/// Where the picks, their weights, the latent rows, the host's sums and the word that comes after the rows are in a stage.
+/// Where the picks, weights, latent rows and host's sums start, and where the stage ends.
 fn cpu_stage_offsets(rows: usize, cfg: &Cfg) -> (usize, usize, usize, usize, usize) {
     let nk_bytes = (rows * cfg.top_k * 4).next_multiple_of(256);
     let lat_bytes = (rows * cfg.latent_dim * 4).next_multiple_of(256);
@@ -4847,7 +4847,7 @@ fn cpu_stage_offsets(rows: usize, cfg: &Cfg) -> (usize, usize, usize, usize, usi
 
 /// Bytes of a stage for `rows` rows.
 fn cpu_stage_bytes(rows: usize, cfg: &Cfg) -> usize {
-    cpu_stage_offsets(rows, cfg).4 + 256
+    cpu_stage_offsets(rows, cfg).4
 }
 
 /// One allocation in the host stage's order. The picks own the allocation;
@@ -4860,23 +4860,21 @@ fn route_buffers(rows: usize, cfg: &Cfg) -> Res<(Buf, Buf, Buf)> {
     Ok((pidx, pwt, lat_f))
 }
 
-/// One payload DMA per layer plus the readiness word. The host still
-/// checks the event before using any part of the payload.
+/// Use the last word of the payload as a polling hint instead of scheduling
+/// a second DtoH for four bytes. Only the event proves the copy is finished.
 fn enqueue_cpu_overflow_inputs(c: &Ctx, ln: &Lane, cfg: &Cfg, n: usize) -> Res<bool> {
     if n <= ln.stage_rows
         && let Some(st) = ln.stage
     {
-        let (_, w, lat, _, last_off) = cpu_stage_offsets(ln.stage_rows, cfg);
+        let (_, w, lat, ..) = cpu_stage_offsets(ln.stage_rows, cfg);
         debug_assert_eq!(ln.pidx + w as u64, ln.pwt);
         debug_assert_eq!(ln.pidx + lat as u64, ln.lat_f);
-        unsafe {
-            let bytes = lat + n * cfg.latent_dim * 4;
-            get_async(st.host_mut(0, bytes).ok_or("cpu_stage payload")?, ln.pidx, c.stream)?;
-            // an expert's number takes the place of what is none: see `Lane::arrived`
-            let last = st.host_mut(last_off, 4).ok_or("cpu_stage last")?;
-            last.fill(0xFF);
-            get_async(last, ln.pidx, c.stream)?;
-        }
+        let bytes = lat + n * cfg.latent_dim * 4;
+        let payload = st.host_mut(0, bytes).ok_or("cpu_stage payload")?;
+        let at = bytes.checked_sub(4).ok_or("empty cpu_stage payload")?;
+        payload[at..].fill(0xff);
+        // SAFETY: the lane owns both allocations through the event below.
+        unsafe { get_async(payload, ln.pidx, c.stream)? };
         c.record_event(ln.ev_cpu)?;
         return Ok(true);
     }
@@ -4901,8 +4899,8 @@ fn finish_cpu_overflow_inputs(
         && n <= ln.stage_rows
         && let Some(st) = ln.stage
     {
-        ln.arrived(cfg)?;
         let (pidx_off, pwt_off, lat_off, ..) = cpu_stage_offsets(ln.stage_rows, cfg);
+        ln.arrived(lat_off + n * lat_dim * 4)?;
         let p_buf = st.host_read(pidx_off, nk * 4).ok_or("cpu_stage pidx read")?;
         let w_buf = st.host_read(pwt_off, nk * 4).ok_or("cpu_stage pwt read")?;
         let l_buf = st.host_read(lat_off, n * lat_dim * 4).ok_or("cpu_stage lat read")?;
@@ -4952,8 +4950,8 @@ fn finish_cpu_overflow_decode(
         && 1 <= ln.stage_rows
         && let Some(st) = ln.stage
     {
-        ln.arrived(cfg)?;
         let (pidx_off, pwt_off, lat_off, ..) = cpu_stage_offsets(ln.stage_rows, cfg);
+        ln.arrived(lat_off + lat_dim * 4)?;
         let p_buf = st.host_read(pidx_off, nk * 4).ok_or("cpu_stage pidx read")?;
         unsafe {
             let p_src = std::slice::from_raw_parts(p_buf.as_ptr().cast::<i32>(), nk);
@@ -5155,8 +5153,49 @@ fn eval_cpu_overflow_moe(
             all_q4_or_q2 && crate::qtensor::a8w8_enabled()
         };
 
+        let add_picks = |extra: &mut [f32], outputs: &[f32]| {
+            for (&(_, w), y) in scr.picks_cpu.iter().zip(outputs.chunks_exact(lat_dim)) {
+                for (a, &v) in extra.iter_mut().zip(y) {
+                    *a += w * v;
+                }
+            }
+        };
+
+        // As for verification, let each worker apply clamped_relu2 to the W1 rows it
+        // just wrote. Keep the single-row scalar reference when FMA is off, and
+        // keep the original pick order (including the order of the weighted sum).
+        #[cfg(target_arch = "x86_64")]
+        if exact
+            && !cpu_fused_decode()
+            && crate::qtensor::q4tp_host_fma_enabled(lat_dim)
+            && scr
+                .picks_cpu
+                .iter()
+                .all(|&(e, _)| crate::qtensor::q4tp_host_groups_enabled(width(e)))
+        {
+            scr.active_buf.clear();
+            for (i, &(e, _)) in scr.picks_cpu.iter().enumerate() {
+                scr.active_buf.push((e, i, 1));
+            }
+            if eval_host_split(
+                model,
+                m_cpu,
+                &scr.active_buf,
+                &[],
+                &scr.lat[..lat_dim],
+                cfg,
+                exact,
+                pool,
+                &mut scr.h_e,
+                &mut scr.y_e,
+            ) {
+                add_picks(&mut scr.extra, &scr.y_e);
+                return true;
+            }
+        }
+
         if m == 1 && can_tiledp {
-            let (e, wt) = scr.picks_cpu[0];
+            let e = scr.picks_cpu[0].0;
             let [w1, w2] = &m_cpu.experts[e];
             let inter = w1.rows();
             let dt1 = w1.model_dtype().unwrap();
@@ -5188,9 +5227,7 @@ fn eval_cpu_overflow_moe(
                     Some(pool),
                     exact,
                 ) {
-                    for (a, &v) in scr.extra[..lat_dim].iter_mut().zip(&scr.y_e[..lat_dim]) {
-                        *a += wt * v;
-                    }
+                    add_picks(&mut scr.extra, &scr.y_e);
                     return true;
                 }
             }
@@ -5260,11 +5297,7 @@ fn eval_cpu_overflow_moe(
                 }
             });
             if ok.load(Ordering::Relaxed) {
-                for (&(_, w), y) in scr.picks_cpu.iter().zip(scr.y_e.chunks(lat_dim)) {
-                    for (a, &v) in scr.extra[..lat_dim].iter_mut().zip(y) {
-                        *a += w * v;
-                    }
-                }
+                add_picks(&mut scr.extra, &scr.y_e);
                 return true;
             }
         }
@@ -5321,11 +5354,7 @@ fn eval_cpu_overflow_moe(
                 ok = crate::qtensor::tiledp_rows_host_own(&mut sets, &xs, Some(pool), exact);
             }
             if ok {
-                for (&(_, w), y) in scr.picks_cpu.iter().zip(scr.y_e.chunks(lat_dim)) {
-                    for (a, &v) in scr.extra[..lat_dim].iter_mut().zip(y) {
-                        *a += w * v;
-                    }
-                }
+                add_picks(&mut scr.extra, &scr.y_e);
                 return true;
             }
         }
@@ -5870,9 +5899,10 @@ fn in_background(expert: &[QTensor; 2]) -> bool {
 }
 
 impl AsyncPromoter {
-    fn new(model: &Arc<CmfModel>, hfx0: &Arc<HFuncs>, remotes: &[RemoteNc], stage_bytes: usize) -> Res<Self> {
+    fn new(model: &Arc<CmfModel>, fx: &Fx, hfx0: &Arc<HFuncs>, remotes: &[RemoteNc], stage_bytes: usize) -> Res<Self> {
         let c0 = super::super::ctx().ok_or("async promoter primary ctx missing")?;
-        let cards: Vec<_> = std::iter::once((c0, hfx0.clone())).chain(remotes.iter().map(|rm| (rm.c, rm.hfx.clone()))).collect();
+        let first = movers::Target(c0, hfx0.clone(), fx.span_ladder);
+        let cards: Vec<_> = std::iter::once(first).chain(remotes.iter().map(|rm| movers::Target(rm.c, rm.hfx.clone(), rm.fx.span_ladder))).collect();
         let inflight: Arc<[std::sync::atomic::AtomicUsize]> = cards.iter().map(|_| Default::default()).collect();
         let ready = Arc::new(Mutex::new(Vec::<ReadyPromo>::new()));
         let ready_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));

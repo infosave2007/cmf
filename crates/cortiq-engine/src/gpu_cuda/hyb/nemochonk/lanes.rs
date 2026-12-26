@@ -45,14 +45,19 @@ impl<'a> Lane<'a> {
     /// Waits until the rows of [`enqueue_cpu_overflow_inputs`] are here: for the last word of them in memory, then for the
     /// event behind it. The driver is asked only when there is something to hear, or it would hold up the thread that is at
     /// the launches.
-    pub(super) fn arrived(&self, cfg: &Cfg) -> Res<()> {
-        let at = cpu_stage_offsets(self.stage_rows, cfg).4;
-        let word = self.stage.and_then(|s| s.host_read(at, 4)).ok_or("cpu_stage last word")?;
+    pub(super) fn arrived(&self, bytes: usize) -> Res<()> {
+        let st = self.stage.filter(|s| bytes <= s.len).ok_or("cpu_stage payload")?;
+        let at = bytes.checked_sub(4).ok_or("empty cpu_stage payload")?;
+        // SAFETY: pinned, aligned storage, with a whole final f32. Do not
+        // borrow it as a slice until the DMA has actually completed.
+        debug_assert_eq!(at % 4, 0);
+        let word = unsafe { st.host.cast::<u8>().add(at).cast::<u32>() };
         let mut spins = 0u64;
         loop {
-            // SAFETY: four bytes of the driver's block, on a page of their own row; the card writes them once.
-            let here = unsafe { word.as_ptr().cast::<u32>().read_volatile() } != u32::MAX;
-            // (a card that is gone writes nothing)
+            // SAFETY: the lane keeps this driver's allocation alive. This
+            // is only a hint: the card may write the last word early, or
+            // even write the sentinel (a NaN). Always check the event.
+            let here = unsafe { word.read_volatile() } != u32::MAX;
             if here || spins % (1 << 20) == (1 << 20) - 1 {
                 match unsafe { cs::cuEventQuery(self.ev_cpu) } {
                     cs::cudaError_enum::CUDA_ERROR_NOT_READY => {}
