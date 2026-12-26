@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the row parameters of incoming experts, and the host selects cache victims without rescanning all their scores.
   On several cards under 40 GB the cache can keep compact experts at their natural slot sizes instead of rounding
   them up twice. AVX2 accumulates four independent results together without changing the order of their sums.
+- The NemoChonk topic worker reuses similarities between unchanged topics when it merges two of them.
+
+### Fixed
+- NemoChonk on CUDA reports each round's expert choices with its own row count before the next prompt. Short prompt
+  blocks no longer count as answer steps, and late predictions from the previous answer cannot overwrite the new ones.
 
 ## [0.9.72] — 2026-12-26
 

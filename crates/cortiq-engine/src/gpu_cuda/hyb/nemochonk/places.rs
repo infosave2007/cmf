@@ -55,6 +55,31 @@ pub(super) struct Places {
     last: usize,
 }
 
+impl Places {
+    /// Even queued misses have scores from the previous answer and the
+    /// prompt can bring them in before their turn. Keep the allocations,
+    /// not those candidates or the old cutoffs. No transfers are cancelled.
+    pub(super) fn forget_predictions(&mut self) {
+        self.wants.clear();
+        self.cold.iter_mut().for_each(Vec::clear);
+        self.load.iter_mut().for_each(|cards| cards.fill(0.0));
+        self.ahead = 0;
+    }
+}
+
+#[test]
+fn a_new_prompt_drops_stale_candidates_and_scores() {
+    let mut p = Places::default();
+    for (e, asked) in [false, true, false].into_iter().enumerate() {
+        p.wants.push(Want { li: 0, e, need: 1, score: 1.0, asked });
+    }
+    p.cold.push(vec![2.0]);
+    p.load.push(vec![5.0, 4.0]);
+    p.forget_predictions();
+    assert!(p.wants.is_empty() && p.cold[0].is_empty());
+    assert_eq!(p.load[0], [0.0, 0.0]);
+}
+
 /// The score at zero-based rank UNDER across the sorted layers, exactly
 /// as if we flattened them. First select on the last of every full block:
 /// at least (UNDER / BLOCK + 1) * BLOCK scores cannot exceed that bound.

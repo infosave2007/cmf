@@ -1135,6 +1135,11 @@ fn experts(x: Shared<'_>) -> Res<bool> {
     if let Some(cache) = &mut cache {
         cache.tick += 1;
         let tick = cache.tick;
+        if let Some(t) = &d.topics {
+            t.prompt(li, (0..e_cnt).map(|e| (e, count(e))), n);
+            let cache = &mut **cache;
+            t.tell(li, &mut cache.told, &mut cache.ahead);
+        }
         cache.fade(n as f32 / HEAT_ROWS);
         for e in 0..e_cnt.min(cache.freq.len()) {
             // eight for every 128 tokens at most, as in blocks: a short question says little about the answer
@@ -1155,9 +1160,6 @@ fn experts(x: Shared<'_>) -> Res<bool> {
         while cache.age_ops >= period {
             cache.freq.iter_mut().for_each(|f| *f >>= 1);
             cache.age_ops -= period;
-        }
-        if let Some(t) = &d.topics {
-            t.prompt(li, (0..e_cnt).map(|e| (e, count(e))), n);
         }
         if keeps() {
             for (slot, s) in cache.slots.iter().enumerate() {

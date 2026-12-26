@@ -37,7 +37,12 @@ pub(super) fn path(profile: &std::path::Path) -> std::path::PathBuf {
     p.into()
 }
 
+/// A prompt gets its own publication target. The worker can finish a slow
+/// forecast for the previous answer without making it visible to this one.
+type Forecast = Arc<(AtomicU32, Mutex<Arc<Vec<f32>>>)>;
+
 enum Seen {
+    Begin(Forecast),
     /// The experts a step's rows asked for, as `layer * experts + expert`, and the rows.
     Step(Vec<u32>, usize),
     /// How often a prompt's rows asked for each expert of a layer, and the rows.
@@ -47,9 +52,9 @@ enum Seen {
 /// What the step's thread has of it.
 pub(super) struct Topics {
     tx: Sender<Seen>,
-    step: Mutex<(usize, Vec<u32>)>,
+    picks: Mutex<Vec<u32>>,
     /// The forecast (uses of every expert, layer by layer) and how many there have been.
-    told: Arc<(AtomicU32, Mutex<Arc<Vec<f32>>>)>,
+    told: Forecast,
     experts: usize,
 }
 
@@ -75,24 +80,42 @@ impl Topics {
                 Err(e) => tracing::warn!("mistral_large5: the topics of {} are not used: {e}", p.display()),
             }
         }
-        let told = Arc::new((AtomicU32::new(0), Mutex::new(Arc::new(Vec::new()))));
+        let told = Forecast::default();
         let (tx, rx) = std::sync::mpsc::channel();
         let out = told.clone();
-        std::thread::Builder::new().name("nc-topics".into()).spawn(move || mind.run(&rx, &out)).ok()?;
-        Some(Self { tx, step: Mutex::new((usize::MAX, Vec::new())), told, experts })
+        std::thread::Builder::new().name("nc-topics".into()).spawn(move || mind.run(&rx, out)).ok()?;
+        Some(Self { tx, picks: Mutex::default(), told, experts })
     }
 
-    /// The experts layer `li` was asked for by a step's `n` rows. The layers of a step come in their order.
-    pub(super) fn step(&self, li: usize, picks: &[i32], n: usize) {
-        let mut s = self.step.lock().unwrap();
-        if li <= s.0 && !s.1.is_empty() {
-            let _ = self.tx.send(Seen::Step(std::mem::take(&mut s.1), n));
+    /// Called before any of the prompt's layers, while the keeper is idle.
+    pub(super) fn begin_prompt(&mut self) {
+        self.told = Forecast::default();
+        let _ = self.tx.send(Seen::Begin(self.told.clone()));
+    }
+
+    /// A layer may be counted inline or by the keeper. Layer order is not
+    /// a step boundary; both lanes belong to the same round.
+    pub(super) fn collect(&self, li: usize, picks: &[i32]) {
+        let at = (li * self.experts) as u32;
+        self.picks.lock().unwrap().extend(picks.iter().filter(|&&p| (p as usize) < self.experts).map(|&p| at + p as u32));
+    }
+
+    /// The keeper has finished all layers of this step. Short prompt
+    /// blocks use the decode kernels too, but are not answer evidence.
+    pub(super) fn finish(&self, rows: usize, prompt: bool, complete: bool) {
+        let picks = std::mem::take(&mut *self.picks.lock().unwrap());
+        if !complete || picks.is_empty() {
+            return;
         }
-        s.0 = li;
-        s.1.extend(picks.iter().filter(|&&p| (p as usize) < self.experts).map(|&p| (li * self.experts) as u32 + p as u32));
+        let event = if prompt {
+            Seen::Prompt(picks.into_iter().map(|p| (p, 1)).collect(), rows)
+        } else {
+            Seen::Step(picks, rows)
+        };
+        let _ = self.tx.send(event);
     }
 
-    /// The same of a prompt's `rows` rows: `uses` by expert.
+    /// A large prompt block or span: `uses` by expert for this layer.
     pub(super) fn prompt(&self, li: usize, uses: impl Iterator<Item = (usize, u32)>, rows: usize) {
         let at = (li * self.experts) as u32;
         let _ = self.tx.send(Seen::Prompt(uses.filter(|u| u.1 > 0).map(|(e, n)| (at + e as u32, n)).collect(), rows));
@@ -105,6 +128,10 @@ impl Topics {
             return;
         }
         *had = now;
+        if now == 0 {
+            out.clear();
+            return;
+        }
         let told = self.told.1.lock().unwrap().clone();
         out.clear();
         out.extend_from_slice(told.get(li * self.experts..(li + 1) * self.experts).unwrap_or(&[]));
@@ -123,6 +150,8 @@ struct Mind {
     /// The use by all that was ever asked, by a row.
     usual: Vec<f32>,
     cores: Vec<Core>,
+    /// Lower triangle: a pair changes only when one of its cores is merged.
+    similarity: Vec<Vec<Option<f32>>>,
     /// Logarithms of the cores' rates, the cores of an expert side by side.
     logs: Vec<f32>,
     like: Vec<f32>,
@@ -138,15 +167,31 @@ struct Mind {
 impl Mind {
     fn new(usual: Vec<f32>, layers: usize, experts: usize, to: Option<std::path::PathBuf>) -> Self {
         let now = vec![0.0; usual.len()];
-        Self { layers, experts, usual, cores: Vec::new(), logs: Vec::new(), like: Vec::new(), now, steps: 0, rows: 0.0, width: 2.7, to }
+        Self {
+            layers, experts, usual, cores: Vec::new(), similarity: Vec::new(), logs: Vec::new(), like: Vec::new(),
+            now, steps: 0, rows: 0.0, width: 2.7, to,
+        }
     }
 
-    fn run(mut self, rx: &Receiver<Seen>, out: &(AtomicU32, Mutex<Arc<Vec<f32>>>)) {
+    fn run(mut self, rx: &Receiver<Seen>, mut out: Forecast) {
+        // Revisions stay distinct across prompts. Zero means no forecast yet.
+        let mut revision = 0u32;
+        // Populate a full profile's triangle once during model warm-up.
+        if self.cores.len() == KEEP {
+            self.closest();
+        }
         while let Ok(first) = rx.recv() {
             let (mut all, mut turn) = (vec![first], false);
             all.extend(rx.try_iter());
             for seen in all {
                 match seen {
+                    Seen::Begin(next) => {
+                        out = next;
+                        turn = false;
+                        if self.steps > 0 {
+                            self.keep();
+                        }
+                    }
                     Seen::Step(picks, n) => {
                         self.like.iter_mut().for_each(|l| *l *= FADE);
                         for &i in &picks {
@@ -159,7 +204,7 @@ impl Mind {
                         turn |= self.steps % 4 == 1;
                     }
                     Seen::Prompt(uses, rows) => {
-                        // a prompt after steps: another answer begins
+                        // Another conversation can decode between two layers of a long prompt.
                         if self.steps > 0 {
                             self.keep();
                         }
@@ -171,7 +216,8 @@ impl Mind {
             }
             if turn && !self.cores.is_empty() {
                 *out.1.lock().unwrap() = Arc::new(self.forecast());
-                out.0.fetch_add(1, Ordering::Release);
+                revision = revision.wrapping_add(1).max(1);
+                out.0.store(revision, Ordering::Release);
             }
         }
     }
@@ -219,21 +265,43 @@ impl Mind {
         (self.steps, self.rows) = (0, 0.0);
     }
 
-    /// The two cores most alike become one.
-    fn join(&mut self) {
+    /// Keep the scan order and the first maximum on ties. After warm-up
+    /// only the incoming and last merged cores need new dot products.
+    fn closest(&mut self) -> (usize, usize) {
         let long: Vec<f32> = self.cores.iter().map(|c| c.rate.iter().map(|r| r * r).sum::<f32>().sqrt().max(1e-9)).collect();
         let mut best = (f32::NEG_INFINITY, 0, 1);
-        for b in 1..self.cores.len() {
-            for a in 0..b {
-                let dot: f32 = self.cores[a].rate.iter().zip(&self.cores[b].rate).map(|(x, y)| x * y).sum();
-                let like = dot / (long[a] * long[b]);
+        self.similarity.resize_with(self.cores.len(), Vec::new);
+        for (b, row) in self.similarity.iter_mut().enumerate() {
+            row.resize(b, None);
+            for (a, pair) in row.iter_mut().enumerate() {
+                let like = *pair.get_or_insert_with(|| {
+                    let dot: f32 = self.cores[a].rate.iter().zip(&self.cores[b].rate).map(|(x, y)| x * y).sum();
+                    dot / (long[a] * long[b])
+                });
                 if like > best.0 {
                     best = (like, a, b);
                 }
             }
         }
-        let b = self.cores.remove(best.2);
-        let a = &mut self.cores[best.1];
+        (best.1, best.2)
+    }
+
+    /// The two cores most alike become one.
+    fn join(&mut self) {
+        let (a, b) = self.closest();
+        self.similarity.remove(b);
+        for (i, row) in self.similarity.iter_mut().enumerate() {
+            if i >= b {
+                row.remove(b);
+            }
+            if i == a {
+                row.fill(None);
+            } else if i > a {
+                row[a] = None;
+            }
+        }
+        let b = self.cores.remove(b);
+        let a = &mut self.cores[a];
         let part = b.steps / (a.steps + b.steps);
         a.rate.iter_mut().zip(&b.rate).for_each(|(x, y)| *x += part * (y - *x));
         // an old core still learns from new answers
@@ -274,9 +342,15 @@ impl Mind {
         if !all.starts_with(MAGIC) || (layers as usize, experts as usize) != (self.layers, self.experts) {
             return Err("it is of another model".into());
         }
+        // The on-disk profile never has more than KEEP cores. Bound the
+        // pair table before accepting a profile from outside this process.
+        if n as usize > KEEP {
+            return Err("too many topics".into());
+        }
         if all.len() != 20 + n as usize * size {
             return Err("it is cut short".into());
         }
+        self.similarity.clear();
         self.cores = all[20..]
             .chunks_exact(size)
             .map(|c| Core {
@@ -292,6 +366,85 @@ impl Mind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn recorder() -> (Topics, Receiver<Seen>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Topics { tx, picks: Mutex::default(), told: Forecast::default(), experts: 8 }, rx)
+    }
+
+    #[test]
+    fn each_round_reaches_the_worker_before_the_next_prompt_with_its_own_rows() {
+        let (mut t, rx) = recorder();
+        // A layer counted inline may arrive before an earlier queued one.
+        t.collect(1, &[2, 3, -1, 8]);
+        t.collect(0, &[4, 4]);
+        t.finish(2, false, true);
+        t.collect(0, &[1]);
+        t.finish(1, false, true);
+        t.begin_prompt();
+        t.prompt(1, [(4, 3), (5, 0)].into_iter(), 17);
+        t.finish(17, true, true); // no duplicate event for a large block
+        assert!(matches!(rx.try_recv(), Ok(Seen::Step(p, 2)) if p == [10, 11, 4, 4]));
+        assert!(matches!(rx.try_recv(), Ok(Seen::Step(p, 1)) if p == [1]));
+        assert!(matches!(rx.try_recv(), Ok(Seen::Begin(_))));
+        assert!(matches!(rx.try_recv(), Ok(Seen::Prompt(p, 17)) if p == [(12, 3)]));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn short_prompts_are_not_answer_steps_and_failed_rounds_leave_no_picks() {
+        let (t, rx) = recorder();
+        t.collect(1, &[6]);
+        t.finish(1, false, false);
+        t.collect(0, &[2, 2, 1]);
+        t.finish(3, true, true);
+        assert!(matches!(rx.try_recv(), Ok(Seen::Prompt(p, 3)) if p == [(2, 1), (2, 1), (1, 1)]));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_late_forecast_cannot_replace_the_new_prompts_scores() {
+        let (mut t, rx) = recorder();
+        let old = t.told.clone();
+        let (mut had, mut ahead) = (7, vec![1.0; 8]);
+        // The answer reaches the retention threshold on its very last step.
+        for _ in 0..SHORT {
+            t.collect(0, &[1, 1]);
+            t.finish(2, false, true);
+        }
+        t.begin_prompt();
+        *old.1.lock().unwrap() = Arc::new(vec![9.0; 8]);
+        old.0.store(8, Ordering::Release);
+        t.tell(0, &mut had, &mut ahead);
+        assert!(ahead.is_empty());
+        t.prompt(0, [(1, 1)].into_iter(), 32);
+        let current = t.told.clone();
+        drop(t);
+        Mind::new(vec![1.25; 8], 1, 8, None).run(&rx, old);
+        let rates = current.1.lock().unwrap();
+        assert_eq!(rates.len(), 8);
+        assert!(rates[1] > 0.0 && rates[0] == 0.0);
+    }
+
+    #[test]
+    fn cached_pairs_match_a_full_scan_after_repeated_merges() {
+        let mut m = Mind::new(vec![1.0; 16], 2, 8, None);
+        let mut seed = 37u32;
+        for i in 0..90 {
+            let rate = (0..16).map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if i % 5 == 0 { 0.25 } else { (seed >> 24) as f32 / 255.0 }
+            }).collect();
+            m.cores.push(Core { rate, steps: 1.0 });
+            if m.cores.len() > 9 {
+                let cached = m.closest();
+                let saved = std::mem::take(&mut m.similarity);
+                assert_eq!(cached, m.closest());
+                assert_eq!(saved, m.similarity);
+                m.join();
+            }
+        }
+    }
 
     /// Two layers of eight experts; answers of kind 0 ask for experts 0 and 1, of kind 1 for 6 and 7.
     fn answer(m: &mut Mind, kind: usize, steps: usize) {
