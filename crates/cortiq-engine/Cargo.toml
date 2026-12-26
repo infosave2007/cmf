@@ -13,10 +13,13 @@ categories.workspace = true
 rust-version.workspace = true
 # Test fixtures for the SAM3 parity suites are ~240 MB (a single .f32 dump is
 # 64 MB) while crates.io caps a .crate at 10 MB — the upload 413'd on 0.8.34.
-# They stay in git for CI; consumers of the crate don't run them.
+# They stay in git for CI; consumers of the crate don't run them. The small
+# models of the GLM-5.4 and Ling-3.3-flash tests, 4 MB packed, 413'd 0.9.71.
 exclude = [
     "tests/fixtures/sam3",
     "tests/fixtures/sam3_video",
+    "tests/fixtures/glm_loop/tiny.safetensors",
+    "tests/fixtures/ling3/tiny.safetensors",
 ]
 
 [dependencies]
