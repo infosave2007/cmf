@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Hy4.1-flash on CUDA weighs its drafts by what a round without them takes now that such a round replays a recorded graph: that time is
+  taken anew as the answer goes on, below and past 2,048 positions apart, the first draft of a check pays for leaving the graph, and the
+  drafter is believed as far as its drafts have held in the conversation. Which drafts are accepted is decided as before.
+
 ## [0.9.71] — 2026-12-26
 
 ### Added

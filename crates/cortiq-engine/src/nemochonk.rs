@@ -1914,6 +1914,18 @@ impl DraftCost {
         (share(self.row_ms()), share(self.draft_ms / self.drafts.max(1.0)), self.step_ms() * speed)
     }
 
+    /// In ms: a check of one draft, every draft more, the first row past [`WINDOW`], and the making of a draft. None: too few
+    /// checks so far.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn times(&self) -> Option<[f32; 4]> {
+        if self.rounds < 8.0 {
+            return None;
+        }
+        let row = self.row_ms();
+        let two = (self.ms + row * (2.0 * self.rounds - self.rows)) / self.rounds;
+        Some([two, row, self.step_ms(), self.draft_ms / self.drafts.max(1.0)])
+    }
+
     /// The share of a row as [`Self::shares`] has it, when a check carries a row for each of `others` conversations as well:
     /// the rest of its time is theirs too, and a draft has to be the likelier to hold.
     pub(crate) fn row_beside(&self, others: usize) -> f32 {
@@ -2166,6 +2178,8 @@ mod tests {
         assert!((row - 5.0 * 2.0 / 39.0).abs() < 0.01, "{row}");
         assert!((draft - 2.0 * 2.0 / 39.0).abs() < 0.01, "{draft}");
         assert_eq!(step, 0.0);
+        let [two, more, wide, made] = cost.times().unwrap();
+        assert!((two - 30.0).abs() < 0.3 && (more - 5.0).abs() < 0.2 && wide == 0.0 && (made - 2.0).abs() < 0.05, "{two} {more} {made}");
     }
 
     #[test]
