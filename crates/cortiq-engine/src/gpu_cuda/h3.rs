@@ -208,6 +208,8 @@ pub(super) struct H3State {
     sm_funcs: Option<sam3::SmFuncs>,
     sm: Option<sam3::SmDev>,
     sm_text: Option<sam3::TxDev>,
+    /// The kernels and weights of the SeedVR2 chain (`seedvr2.rs`).
+    pub(super) sv: super::seedvr2::SvState,
 }
 
 impl H3State {
@@ -252,7 +254,7 @@ impl H3State {
     /// The attention kernel that materializes nothing, for this head width:
     /// tensor cores through `mma.sync` (compute 8.0 and up), a width that is
     /// a multiple of 32. `CMF_H3_FLASH=0` keeps the two-GEMM path.
-    fn flash(&mut self, c: &Ctx, hd: usize, causal: bool) -> Option<cs::CUfunction> {
+    pub(super) fn flash(&mut self, c: &Ctx, hd: usize, causal: bool) -> Option<cs::CUfunction> {
         if let Some(f) = self.flash.get(&(hd, causal)) {
             return *f;
         }
@@ -541,7 +543,7 @@ fn host_planes(kind: u8, bytes: &[u8], rows: usize, cols: usize) -> Res<HostPlan
 /// Tensor `idx` as a dense plane at `dst`: f16 (`half`) or f32. A weight that
 /// is resident, or that `keep` makes resident, expands from its own buffers;
 /// any other passes through the stream slot.
-unsafe fn expand(
+pub(super) unsafe fn expand(
     c: &Ctx,
     st: &mut State,
     model: &Arc<CmfModel>,

@@ -14,6 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   latent attention with an index over blocks of four positions, 512 experts a layer chosen by groups, pictures. On the processor, CUDA
   and Vulkan, up to four conversations at a time, with its chat template, reasoning and tool calls in `cortiq serve`.
 - `cortiq glmloop-part` and `cortiq glmloop-join` pack Ling-3.3-flash too, a layer at a time; `--no-mtp`: a file without a draft layer.
+- SeedVR2 (3B and 7B), one-step super-resolution of pictures. `cortiq seedvr2-pack` packs the fp16 files of Comfy-Org/SeedVR2 into one
+  `.cmf`, by default with the bytes of the source (`--quant`, `--vae-quant`: another codec for the matrices); `cortiq upscale` runs it on
+  the processor, CUDA and Vulkan along the picture path of ComfyUI's `SeedVR2VideoUpscaler`: `--resolution`, `--max-resolution`,
+  `--color lab|wavelet|none`, `--alpha original|model|none`, `--noise`, `--seed`, `--check`. `--scale` is 4 by default for SeedVR2.
+- On an RTX PRO 6000 a 2048x2048 picture of the 3B takes 2.8 s through CUDA and 2.7 s through Vulkan, 704x480 0.23 and 0.26 s; from the
+  float32 PyTorch reference 66 to 78 dB PSNR through CUDA, 59 to 70 through Vulkan.
+- SeedVR2 on small cards: transformer blocks without a place on the card pass through it, the picture stays the same; `--tile 1024` runs
+  the autoencoder in the node's tiles. 2048x2048 of the 3B under a limit of 8 GB: 4.2 s through CUDA, 4.8 s through Vulkan;
+  7680x4320 without a limit 23 and 22 s, whole 46 and 123.
+- `cortiq upscale` says so when an option belongs to the other model, before the work when the result's format cannot hold the size, and
+  when a result would be written over one of the run's own pictures.
+- `CMF_SEEDVR2_CUDA=0`, `CMF_SEEDVR2_WGPU=0`: SeedVR2 on the processor; `CMF_SEEDVR2_FLASH=0`: the transformer's attention on CUDA in f32;
+  `CMF_SEEDVR2_VAE_PREC=tf32`: a faster, less exact autoencoder on CUDA.
 
 ### Changed
 - CUDA, GLM-5.4 and Ling-3.3-flash: an expert without a place on the card is computed from the bytes of the file as they come over the
