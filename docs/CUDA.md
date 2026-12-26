@@ -1263,7 +1263,9 @@ among the experts that are on the card and in memory, here 26,504 of them with 9
 | the same, read for the first time | 307 / 881 / 1,235 |
 | 2 / 4 requests at once, tok/s together | 66.0 / 83.4 |
 
-HumanEval so, with 25,297 experts held: 157 of 164. The memory is full some 13 minutes after the start on that disk.
+HumanEval so, with 25,297 experts held: 157 of 164. The memory is full some 13 minutes after the start on that disk. On encyclopedic text the experts that
+are left out show: perplexity over the same 1,022 tokens of Wikipedia is 4.48, and 3.56 for `q2tp` with all of its experts. On a machine like this one take
+`q2tp`; `q4tp` is for more memory.
 
 Do not use `CMF_GLM_KEEP=card` with this model. Cut to the 10,569 most used experts (61 % of the profile's picks), `q2tp` got 6 and `q4tp` 7 of 13
 simple questions wrong; `q4tp` with `fit` and `q2tp` with all of them got none wrong.
