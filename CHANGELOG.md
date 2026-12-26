@@ -8,37 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `cortiq seedvr2-pack`: the SeedVR2 checkpoints (the Comfy-Org fp16 single-file safetensors,
-  DiT + VAE) into one `.cmf`. The default codec `raw` keeps the source dtype bytes untouched —
-  F16 stays F16, the BF16 conditioning stays BF16, no quantization; `--quant`/`--vae-quant` pick
-  a codec for the 2-D weights. The geometry (heads, head_dim, layers, patch, latent channels) is
-  derived from the tensor shapes and checked against them; `dit.config_json`, `vae.config_json`
-  and `seedvr2.config_json` carry the NaDiT, VAE and one-step sampler recipes. The 3B checkpoint packs
-  too (blocks 0–9 `.vid`/`.txt`, 10–31 one shared `.all` copy; SwiGLU MLP; `mm_layers` and `rope_type` in
-  the recipe).
-- `cortiq upscale` runs SeedVR2 containers (`cortiq seedvr2-pack`): the 7B and 3B NaDiT (window attention,
-  3-D RoPE, per-head q/k norms), the 3-D VAE collapsed to a still frame and the picture path of the ComfyUI
-  node — antialias resize to `--resolution` (the short side; `--max-resolution` caps the long one), one step
-  at t = 1000, `--color none|lab|wavelet`, `--alpha original|model|none`, `--noise` (a raw f32 file of the
-  latent noise) and `--seed`; `--scale` defaults to 4 for SeedVR2, 2 for KSR. The production assets pipeline
-  of Lands of Lore (`resolution` = short side × 4, `max_resolution` = long side × 4, `lab`, `original`) is that
-  path. With a supplied noise the host f32 path matches the float32 CPU reference stage by stage
-  (`--check DIR`; `scripts/seedvr2/ref_run.py --dump --hooks --noise-file`): the velocity 5.7e-6 on the 7B and
-  1.2e-5 on the 3B, the decoded picture 4.0e-6 and 7.4e-6; the final LAB picture 5e-3 (histogram matching
-  assigns the reference's sorted values among tied LAB pixels in another order than torch's unstable sort).
-  82–97 s a 704×480 frame with the 7B on a 20-thread CPU (the host path; the node on an RTX 5090 takes 22 s).
-- SeedVR2 runs on the card as well: the NaDiT (f16 weights, own kernels for the norms, Q/K head norms, the
-  window attention and gather/scatter) and the 3-D VAE (NHWC f32 activations, 3×3 convolutions as nine
-  shifted patch GEMMs, group norms, mid attention) are device programs in both backends — Vulkan/wgpu and CUDA
-  — beside the host path, which stays the reference and the `--check` gate. `CMF_SEEDVR2_WGPU=0` and
-  `CMF_SEEDVR2_CUDA=0` turn a backend off; a failed or non-finite GPU pass falls back to the host path.
-  Weights load once and stay on the card (`SvState`; on Vulkan the 15 GB of the 7B are staged in batches so
-  the first submit does not run out of device memory). Against the host path a 704×480 frame with the supplied
-  noise: velocity 7.6e-4 / 1.5e-3 (CUDA / Vulkan) and the final picture 5.1e-3 / 5.5e-3 (PSNR 56.9 dB and 55.6 dB
-  on the 3B, 56.4 and 55.6 on the 7B). One frame on an RTX 5090 against the 20-thread host path: 3B 4.1 s
-  (CUDA, load 1.1 s + encode 0.26 + DiT 3.5 + decode 0.24) and 7.8 s (Vulkan, load 1.5 + DiT 7.2) against 52 s
-  on the host; 7B 20.8 s (CUDA, DiT 20.1) and 13.7 s (Vulkan, DiT 13.1) against 82 s; a second frame on the same
-  resident weights 0.5–0.65 s. Peak device memory 8.4–8.8 GB (3B) and 17.5–18.5 GB (7B).
+- SeedVR2 (3B and 7B), one-step super-resolution of pictures. `cortiq seedvr2-pack` packs the fp16 files of Comfy-Org/SeedVR2 into one
+  `.cmf`, by default with the bytes of the source (`--quant`, `--vae-quant`: another codec for the matrices); `cortiq upscale` runs it on
+  the processor, CUDA and Vulkan along the picture path of ComfyUI's `SeedVR2VideoUpscaler`: `--resolution`, `--max-resolution`,
+  `--color lab|wavelet|none`, `--alpha original|model|none`, `--noise`, `--seed`, `--check`. `--scale` is 4 by default for SeedVR2.
+- On an RTX PRO 6000 a 2048x2048 picture of the 3B takes 2.8 s through CUDA and 2.7 s through Vulkan, 704x480 0.23 and 0.26 s; from the
+  float32 PyTorch reference 66 to 78 dB PSNR through CUDA, 59 to 70 through Vulkan.
+- SeedVR2 on small cards: transformer blocks without a place on the card pass through it, the picture stays the same; `--tile 1024` runs
+  the autoencoder in the node's tiles. 2048x2048 of the 3B under a limit of 8 GB: 4.2 s through CUDA, 4.8 s through Vulkan.
+- `CMF_SEEDVR2_CUDA=0`, `CMF_SEEDVR2_WGPU=0`: SeedVR2 on the processor; `CMF_SEEDVR2_FLASH=0`: the transformer's attention on CUDA in f32;
+  `CMF_SEEDVR2_VAE_PREC=tf32`: a faster, less exact autoencoder on CUDA.
 
 ## [0.9.70] — 2026-12-25
 

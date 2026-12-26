@@ -9,10 +9,10 @@ classes (src/models/dit_7b, dit_3b, video_vae_v3).
       [--prec float32|bfloat16|float16] [--device cuda|cpu]
       [--color lab|wavelet|none] [--seed 42]
       [--noise-file noise.f32] [--dump-noise noise.f32]
-      [--latent-file latent.f32] [--dump DIR]
+      [--latent-file latent.f32 --latent-size HxW] [--tile N] [--dump DIR]
 
 Writes OUTDIR/<name>.png (alpha from the source resized LANCZOS, as
-AssetsImprovementPipelines/SeedVR2/upscale_gfx.py --alpha=original does).
+`cortiq upscale --alpha original` does).
 With --dump: the stages of the picture as raw little-endian float32 files
 (tf, latent, noise, vel, x0, decoded, final) and, with --hooks, the model's
 intermediate activations (h_* for the DiT, e_* / d_* for the VAE).
@@ -53,6 +53,8 @@ def parse():
     ap.add_argument("--noise-file", default="")
     ap.add_argument("--dump-noise", default="")
     ap.add_argument("--latent-file", default="")
+    ap.add_argument("--latent-size", default="", help="HxW of --latent-file in latent pixels")
+    ap.add_argument("--tile", type=int, default=0, help="the VAE in the node's tiles of this many pixels, an eighth shared")
     ap.add_argument("--dump", default="")
     ap.add_argument("--hooks", action="store_true")
     ap.add_argument("--timings", default="")
@@ -124,6 +126,7 @@ def main():
                 m._buffers[name] = torch.zeros(b.shape, dtype=b.dtype, device=dev)
     vae = vae.to(dev).eval()
     vae.set_causal_slicing(**OmegaConf.to_object(cfg.vae.slicing))
+    vae.debug = None  # the tiled paths look for it
     load_s = time.time() - t0
 
     dump_dir = a.dump
@@ -172,6 +175,7 @@ def main():
     rgb = np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0
     h0, w0 = rgb.shape[:2]
 
+    tiles = dict(tiled=True, tile_size=(a.tile, a.tile), tile_overlap=(a.tile // 8, a.tile // 8)) if a.tile else {}
     latent_file = a.latent_file
     if not latent_file:
         res = a.resolution if a.resolution is not None else int(round(min(w0, h0) * a.factor))
@@ -194,7 +198,7 @@ def main():
 
         scale = 0.9152
         with torch.no_grad():
-            z = timed("encode", lambda: vae.encode(tf.to(dev, dtype).unsqueeze(2)).latent)  # [1,16,h,w]
+            z = timed("encode", lambda: vae.encode(tf.to(dev, dtype).unsqueeze(2), **tiles).latent)  # [1,16,h,w]
         latent = (z.unsqueeze(2).permute(0, 2, 3, 4, 1) * scale)[0]  # [1, h, w, 16]
         dumpf("latent.f32", latent)
 
@@ -211,9 +215,9 @@ def main():
         ones = torch.ones((t_, h_, w_, 1), device=dev, dtype=dtype)
         cond = torch.cat([latent, ones], dim=-1)
         vid = torch.cat([noise, cond], dim=-1).reshape(-1, 33)
-        vid_shape = torch.tensor([[t_, h_, w_]], dtype=torch.long)
+        vid_shape = torch.tensor([[t_, h_, w_]], dtype=torch.long).to(dev)
         txt = pos.to(dev, dtype)
-        txt_shape = torch.tensor([[txt.shape[0]]], dtype=torch.long)
+        txt_shape = torch.tensor([[txt.shape[0]]], dtype=torch.long).to(dev)
         ts = torch.tensor([1000.0], device=dev, dtype=dtype)
         with torch.no_grad():
             vel = timed("dit", lambda: dit(vid=vid, txt=txt, vid_shape=vid_shape,
@@ -224,14 +228,15 @@ def main():
         dumpf("x0.f32", x0)
         z_dec = x0
     else:
-        x0 = torch.from_numpy(np.fromfile(latent_file, np.float32)).to(dev, dtype)
-        t_, h_, w_ = x0.shape[:3]
+        h_, w_ = (int(v) for v in a.latent_size.split("x"))
+        t_ = 1
+        x0 = torch.from_numpy(np.fromfile(latent_file, np.float32).reshape(t_, h_, w_, 16)).to(dev, dtype)
         true_h = true_w = 0
         z_dec = x0
 
     scale = 0.9152
     with torch.no_grad():
-        dec = timed("decode", lambda: vae.decode((z_dec / scale).permute(3, 0, 1, 2).unsqueeze(0)).sample)  # [1,3,Hp,Wp]
+        dec = timed("decode", lambda: vae.decode((z_dec / scale).permute(3, 0, 1, 2).unsqueeze(0), **tiles).sample)  # [1,3,Hp,Wp]
     if a.latent_file:
         dumpf("decoded_raw.f32", dec)
         print("decoded shape", tuple(dec.shape), "stage", json.dumps(stage))
@@ -240,7 +245,7 @@ def main():
     dec = dec[:, :, :true_h, :true_w]
     dumpf("decoded.f32", dec)
 
-    style = tf[:, :, :true_h, :true_w]
+    style = tf[:, :, :true_h, :true_w].to(dev)
     if a.color == "lab":
         out = timed("color", lambda: lab_color_transfer(dec, style, DummyDebug(), luminance_weight=0.8))
     elif a.color == "wavelet":

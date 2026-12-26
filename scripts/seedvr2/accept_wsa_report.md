@@ -1,6 +1,6 @@
 # SeedVR2 on ACCEPT.WSA: CPU host, Vulkan/wgpu and CUDA, 3B and 7B
 
-Test report for the `seedvr2-pack` branch (PR #318). Input: the 12 frames of the
+Test report of revision c8471651 (PR #318); the figures of the current code are in the README. Input: the 12 frames of the
 Lands of Lore `ACCEPT.WSA` set (176×120 RGBA, 704×480 after the run). Production
 flags: `--resolution 480 --max-resolution 704 --color lab --alpha original --seed 42`.
 Each run is one `cortiq upscale` process over all 12 frames: the weights load once
@@ -107,6 +107,5 @@ are 704×480 RGBA, alpha channel preserved from the Lanczos-scaled original.
 ## Artifacts
 
 The PNGs (6 runs × 12 frames), per-run `run.log` with the JSON timings, per-frame 4×2
-comparison sheets and a `compare.html` viewer were produced on the test host under
-`/home/vaskes/accept_ab/accept_wsa/` (`wgpu_3b/`, `wgpu_7b/`, `cuda_3b/`, `cuda_7b/`,
-`host_3b/`, `host_7b/`, `sheets/`, `report.txt`) and are not committed to the repository.
+comparison sheets and a `compare.html` viewer were produced on the test host and are not
+committed to the repository.

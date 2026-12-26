@@ -819,31 +819,40 @@ the float32 reference, the release's own bfloat16 mode 35.7 dB (16 scenes, ×4).
 
 ### SeedVR2
 
-`cortiq upscale` also runs [SeedVR2](https://huggingface.co/ByteDance-Seed/SeedVR2) (7B and 3B), the one-step
-super-resolution of the ComfyUI `SeedVR2VideoUpscaler` node, end to end in Rust: the video VAE at one frame (8×
-spatial, 16 latent channels, scale 0.9152), the NaDiT transformer (720p window attention with the text repeated into
-every window, 3-D RoPE, per-head q/k norms; tanh-GELU MLP on the 7B, SwiGLU and the shared `all` blocks on the 3B),
-and the node's picture path — bicubic antialias resize to the short side, pad to 16, encode, one step at
-t = 1000, decode, LAB colour transfer to the resized picture, the source alpha back with Lanczos:
+`cortiq upscale` also runs [SeedVR2](https://huggingface.co/ByteDance-Seed/SeedVR2) (3B and 7B) on pictures: a one-step
+super-resolution model that redraws the detail, end to end in Rust, on the processor, through CUDA and through Vulkan. The path is
+that of ComfyUI's `SeedVR2VideoUpscaler` node. The weights to pack are the fp16 files of
+[Comfy-Org/SeedVR2](https://huggingface.co/Comfy-Org/SeedVR2) (`diffusion_models/` and `vae/`):
 
 ```sh
-cortiq seedvr2-pack --dit seedvr2_7b_fp16.safetensors --vae ema_vae_fp16.safetensors --out seedvr2-7b.cmf
-cortiq upscale --model seedvr2-7b.cmf --input photo.png --output photo_x4.png
-cortiq upscale --model seedvr2-7b.cmf --input a.png b.jpg --output out/ --resolution 480 --max-resolution 704 --color lab --alpha original
+cortiq seedvr2-pack --dit seedvr2_3b_fp16.safetensors --vae ema_vae_fp16.safetensors --out seedvr2-3b.cmf
+cortiq upscale --model seedvr2-3b.cmf --input photo.png --output photo_x4.png
+cortiq upscale --model seedvr2-3b.cmf --input a.png b.jpg --output out/ --resolution 1080 --max-resolution 1920
+cortiq upscale --model seedvr2-3b.cmf --input photo.png --output photo_x4.png --tile 1024   # a small card
 ```
 
-`--scale` is the factor of the short side when `--resolution` is absent (default 4; 2 comes out blurry).
-`--resolution` and `--max-resolution` are the node's fields — the production assets pipeline of Lands of Lore
-passes the short side × 4 and the long side × 4, `--color lab`, `--alpha original`, seed 42. `--color` also takes
-`none` and `wavelet`, `--alpha` `model` and `none`, `--noise` a raw f32 file of the latent noise (`t·h·w·16`) for
-a reproducible run; the generator without it is SplitMix64, not torch's Philox. With a supplied noise the run matches
-the float32 CPU reference stage by stage (`--check DIR` against dumps of `scripts/seedvr2/ref_run.py --dump --hooks
---noise-file`): the velocity 5.7e-6 (7B) and 1.2e-5 (3B), the decoded picture 4.0e-6 and 7.4e-6 relative; the final
-LAB picture 5e-3, its histogram matching giving pixels that share one LAB value the same reference values in another
-order than torch's unstable sort. On the 12 frames of `game/graphics/png/WSA/ACCEPT.WSA` (176×120 → 704×480, ×4, 7B)
-the host path takes 82–97 s a frame on a 20-thread i7-12700K, 1019 s in all against the node's 268 s on an RTX 5090;
-with its own noise and fp16 arithmetic the node's pictures differ in detail (26.4–27.6 dB PSNR from ours) at the same
-size and alpha byte for byte. The host path is what exists today; a device program would live beside it.
+`--scale` multiplies the short side (4 by default); `--resolution` sets the short side in pixels instead and `--max-resolution` caps the
+long one. `--color lab|wavelet|none` takes the colours from the source, `--alpha original|model|none` its transparency, `--seed` picks
+the noise and `--noise FILE` reads it. `seedvr2-pack --quant q8_2f` makes the 3B 3.9 GB instead of 7.3, at 35 and 41 dB from the
+reference.
+
+One picture on an NVIDIA RTX PRO 6000 Blackwell, the model already on the card:
+
+| result | 3B, CUDA | 3B, Vulkan | 7B, CUDA | 7B, Vulkan |
+|---|---|---|---|---|
+| 704×480 | 0.23 s | 0.26 s | 0.25 s | 0.31 s |
+| 1024×768 | 0.48 s | 0.47 s | 0.52 s | 0.55 s |
+| 2048×2048 | 2.79 s | 2.68 s | 2.99 s | 3.01 s |
+
+The first picture of a run also brings the weights over: 3840×2160 with the 3B takes 6.5 s through CUDA (28.7 GB of the card) and 7.6
+s through Vulkan (23.3 GB). The pictures are 66–78 dB PSNR from the float32 PyTorch reference with the same noise through CUDA and
+59–70 dB through Vulkan (two pictures, both models); the processor agrees with it to 1.1e-5 and takes 25 s for 704×480 with the 3B on
+48 threads of an AMD EPYC 9B45.
+
+A card smaller than the model computes the same picture: the blocks that find no place on it pass through it (`CMF_GPU_VRAM_MB` sets a
+limit). When the autoencoder does not fit either, `--tile 1024` runs it in the node's tiles: 2048×2048 with the 3B under a limit of 8 GB
+takes 4.2 s through CUDA and 4.8 s through Vulkan, model loading included. Tiles change fine detail (27.5 dB between the reference's own
+tiled and whole pictures), so they are off by default. `--check DIR` compares every stage with dumps of `scripts/seedvr2/ref_run.py`.
 
 ### GigaAM-v4 (0.9.21)
 
