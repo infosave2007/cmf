@@ -2045,10 +2045,27 @@ fn cuda_slots(model: &CmfModel, most: usize, asked: bool) -> usize {
     let Some(caches) = Caches::of(model) else { return most };
     let (talk, budget) = (caches.cuda(crate::gpu::context_cap(model)), crate::gpu::vram_budget());
     // (a hundredth less than in the file: `gpu::note_packed_codes`)
-    let weights = card_weights(model, &[]) / 100 * 99;
+    let weights_all = card_weights(model, &[]) / 100 * 99;
+    let peer_cards = crate::gpu_cuda::peer_vram_cards();
+    let weights = if peer_cards > 1 {
+        let exp: u64 = model
+            .tensors
+            .iter()
+            .filter(|e| e.name.contains(".experts.") && !["engram.table", "vit.", "embed_tokens"].iter().any(|p| e.name.contains(p)))
+            .map(|e| e.nbytes as u64)
+            .sum::<u64>()
+            / 100
+            * 99;
+        let dense = weights_all.saturating_sub(exp);
+        dense.max(weights_all.div_ceil(peer_cards as u64))
+    } else {
+        weights_all
+    };
     let room = budget.saturating_sub(weights + CUDA_WORK);
     tracing::info!(
-        "{ARCH_NAME}: {:.1} GB of weights, {:.1} GB left for conversations of up to {:.1} GB each",
+        "{ARCH_NAME}: {:.1} GB of weights ({} card(s), {:.1} GB on primary), {:.1} GB left for conversations of up to {:.1} GB each",
+        weights_all as f64 / 1e9,
+        peer_cards,
         weights as f64 / 1e9,
         room as f64 / 1e9,
         talk as f64 / 1e9
@@ -2098,8 +2115,8 @@ fn past_dense(state: &State, cfg: &Cfg, before: usize) {
     let _ = (state, cfg, before);
 }
 
-/// From here on a card takes a prompt in long calls.
-const BIG_CARD: u64 = 32 << 30;
+/// From here on a card takes a prompt in long calls (28 GiB covers 32 GB cards, since `vram_budget()` is `total_mem - 2 GiB ≈ 29.7 GiB`).
+const BIG_CARD: u64 = 28 << 30;
 
 /// Rows of the next call of a prompt with `left` rows to go on CUDA (`room::Room::rows`), `most` at most; None: the request has
 /// been stopped while it waited for room.

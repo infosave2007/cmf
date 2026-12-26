@@ -239,8 +239,19 @@ pub(super) struct HFuncs {
     /// device holds of each
     mmpkg: [cs::CUfunction; 2],
     mmpkg_res: [u32; 2],
+    /// Compact active-count virtual-block kernels: `[nt][tb-1][ks_idx][kd_idx]` (kd 6 -> 0, kd 1 -> 1).
+    mmpkc: [[[[cs::CUfunction; 2]; 2]; 2]; 3],
     /// The grouped experts' launches: `hy_mmp_8_2_8` (32 rows a job), `hy_mmp_16_1_8` (64).
     mmp_g: [cs::CUfunction; 2],
+    /// Volta FP16 Tensor Core grouped MoE + multi-GPU job filter kernels.
+    moe_gather_h1: cs::CUfunction,
+    moe_gather_h1_jobs: cs::CUfunction,
+    f32_to_h1_jobs: cs::CUfunction,
+    moe_filter_jobs: cs::CUfunction,
+    moe_filter_jobs_n: cs::CUfunction,
+    moe_filter_jobs_c: cs::CUfunction,
+    copy_p2p_u16: cs::CUfunction,
+    q24_wmma_g: cs::CUfunction,
 
     split: cs::CUfunction,
     join: cs::CUfunction,
@@ -265,10 +276,15 @@ pub(super) struct HFuncs {
     field_planes: cs::CUfunction,
     field_h1: cs::CUfunction,
     field_h2: cs::CUfunction,
+    field_h2_n: cs::CUfunction,
+    f32_h2: cs::CUfunction,
+    f32_h2_n: cs::CUfunction,
     /// `hy_i8_wmma1_{1,2}_1_{8,16}` (8-row single-plane FP16) for Volta/Turing.
     i8_wmma1: [[cs::CUfunction; 2]; 2],
     /// `hy_i8_wmma_{1,2,4}_1_{8,16}` (22-bit hi+lo FP16 pair) for Volta/Turing.
     i8_wmma: [[cs::CUfunction; 2]; 3],
+    /// `hy_i8_wmma_n1_1_{8,16}` (specialized single-row UG=4 FP16 pair) for Volta/Turing.
+    i8_wmma_n1: [cs::CUfunction; 2],
     /// Fixed scratch buffers `(o0, o1, sc, elem_cap)` for `hy_field_h2` + `hy_i8_wmma_*` (Volta only).
     wmma_scr: Option<(Buf, Buf, Buf, usize)>,
     /// The integer tiles (`hy_mmi_*` in hyb.cu); None unless `ints_on`.
@@ -306,11 +322,15 @@ pub(super) struct HFuncs {
     mhc_route: cs::CUfunction,
     mhc_logits: cs::CUfunction,
     mhc_merge: cs::CUfunction,
+    mhc_norm_merge: cs::CUfunction,
     mhc_route4: cs::CUfunction,
     mhc_route_ihc: cs::CUfunction,
+    mhc_route_ihc_norm: cs::CUfunction,
     engram: cs::CUfunction,
     hy4_put: cs::CUfunction,
+    hy4_put_ci: cs::CUfunction,
     hy4_pool: cs::CUfunction,
+    hy4_pool_ci: cs::CUfunction,
     rope_rows: cs::CUfunction,
     hy4_attn: cs::CUfunction,
     hy4_out: cs::CUfunction,
@@ -347,6 +367,7 @@ pub(super) struct HFuncs {
     moe_router: cs::CUfunction,
     moe_select: cs::CUfunction,
     moe_route1: cs::CUfunction,
+    moe_route1_l: cs::CUfunction,
     moe_router4: cs::CUfunction,
     moe_combine: cs::CUfunction,
     moe_compact: cs::CUfunction,
@@ -452,6 +473,16 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
     }
     let mmpkg = [func(module, "hy_mmpkg_1_1_16_6")?, func(module, "hy_mmpkg_1_1_16_5")?];
     let mmpkg_res = [super::resident_blocks(mmpkg[0], 512), super::resident_blocks(mmpkg[1], 512)];
+    let mut mmpkc = [[[[std::ptr::null_mut(); 2]; 2]; 2]; 3];
+    for (ni, nt) in [1usize, 2, 4].into_iter().enumerate() {
+        for tb in 1..=2usize {
+            for (ki, ks) in [8usize, 16].into_iter().enumerate() {
+                for (di, kd) in [6i32, 1].into_iter().enumerate() {
+                    mmpkc[ni][tb - 1][ki][di] = func(module, &format!("hy_mmpkc_{nt}_{tb}_{ks}_{kd}"))?;
+                }
+            }
+        }
+    }
     let mmpk32 = [func(module, "hy_mmpkp_1_1_32_6")?, func(module, "hy_mmpk_1_1_32_6")?, func(module, "hy_mmpk_2_1_32_6")?, func(module, "hy_mmpk_4_1_32_6")?];
     Ok(HFuncs {
         pf: reads.filter(|_| std::env::var_os("CMF_HYB_PF").is_none()).map_or_else(pf_on, |r| r.ahead),
@@ -461,7 +492,16 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
         mmpk32,
         mmpkg,
         mmpkg_res,
+        mmpkc,
         mmp_g: [func(module, "hy_mmp_8_2_8")?, func(module, "hy_mmp_16_1_8")?],
+        moe_gather_h1: func(module, "hy_moe_gather_h1")?,
+        moe_gather_h1_jobs: func(module, "hy_moe_gather_h1_jobs")?,
+        f32_to_h1_jobs: func(module, "hy_f32_to_h1_jobs")?,
+        moe_filter_jobs: func(module, "hy_moe_filter_jobs")?,
+        moe_filter_jobs_n: func(module, "hy_moe_filter_jobs_n")?,
+        moe_filter_jobs_c: func(module, "hy_moe_filter_jobs_c")?,
+        copy_p2p_u16: func(module, "hy_copy_p2p_u16")?,
+        q24_wmma_g: func(module, "hy_q24_wmma_g_4_8")?,
 
         moe_topk: func(module, "hy_moe_topk")?,
         moe_group: func(module, "hy_moe_group")?,
@@ -491,6 +531,9 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
         field_planes: func(module, "hy_field_planes")?,
         field_h1: func(module, "hy_field_h1")?,
         field_h2: func(module, "hy_field_h2")?,
+        field_h2_n: func(module, "hy_field_h2_n")?,
+        f32_h2: func(module, "hy_f32_h2")?,
+        f32_h2_n: func(module, "hy_f32_h2_n")?,
         i8_wmma1: [
             [func(module, "hy_i8_wmma1_1_1_8")?, func(module, "hy_i8_wmma1_1_1_16")?],
             [func(module, "hy_i8_wmma1_2_1_8")?, func(module, "hy_i8_wmma1_2_1_16")?],
@@ -500,6 +543,7 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
             [func(module, "hy_i8_wmma_2_1_8")?, func(module, "hy_i8_wmma_2_1_16")?],
             [func(module, "hy_i8_wmma_4_1_8")?, func(module, "hy_i8_wmma_4_1_16")?],
         ],
+        i8_wmma_n1: [func(module, "hy_i8_wmma_n1_1_8")?, func(module, "hy_i8_wmma_n1_1_16")?],
         wmma_scr: if super::cc_major() == 7 {
             const CAP: usize = 16 * 65536;
             Some((Buf::new(CAP * 2)?, Buf::new(CAP * 2)?, Buf::new((CAP / 32) * 4)?, CAP))
@@ -536,11 +580,15 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
         mhc_route: func(module, "hy_mhc_route")?,
         mhc_logits: func(module, "hy_mhc_logits")?,
         mhc_merge: func(module, "hy_mhc_merge")?,
+        mhc_norm_merge: func(module, "hy_mhc_norm_merge")?,
         mhc_route4: func(module, "hy_mhc_route_v4")?,
         mhc_route_ihc: func(module, "hy_mhc_route_ihc")?,
+        mhc_route_ihc_norm: func(module, "hy_mhc_route_ihc_norm")?,
         engram: func(module, "hy_engram")?,
         hy4_put: func(module, "hy_hy4_put")?,
+        hy4_put_ci: func(module, "hy_hy4_put_ci")?,
         hy4_pool: func(module, "hy_hy4_pool")?,
+        hy4_pool_ci: func(module, "hy_hy4_pool_ci")?,
         rope_rows: func(module, "hy_rope_rows")?,
         hy4_attn: func(module, "hy_hy4_attn")?,
         hy4_out: func(module, "hy_hy4_out")?,
@@ -575,6 +623,7 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
         moe_router: func(module, "hy_moe_router")?,
         moe_select: func(module, "hy_moe_select")?,
         moe_route1: func(module, "hy_moe_route1")?,
+        moe_route1_l: func(module, "hy_moe_route1_l")?,
         moe_router4: func(module, "hy_moe_router4")?,
         moe_combine: func(module, "hy_moe_combine")?,
         moe_compact: func(module, "hy_moe_compact")?,
@@ -1152,6 +1201,64 @@ impl MmaSet {
         unsafe { self.run_at(c, fx, p, cols, n, wmma_mode()) }
     }
 
+    /// Direct f32 -> Volta exact FP16-pair WMMA path (skips `hy_split` round-trip when eligible).
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_f32(&self, c: &Ctx, fx: &HFuncs, x_f32: u64, xstride: usize, cols: usize, n: usize, fallback: &Planes) -> Res<()> {
+        let wm = wmma_mode();
+        let wm_hit = wm == 4 || wm == 1 || (wm == 3 && n >= 2);
+        let fast = wm == 4 && n >= 5;
+        if self.n > 0 && self.blr.is_none() && wm_hit && !fast && self.kd == Some(1) && n <= 16 {
+            if let Some((o0, o1, sc, cap)) = &fx.wmma_scr {
+                let width = self.pre.as_ref().map_or(xstride, |pr| pr.width);
+                if width % 32 == 0 && n * width <= *cap {
+                    let k16 = match decode_ks() {
+                        Some(k) if n <= NMAX => k == 16,
+                        _ => self.ks16,
+                    };
+                    let ks = if k16 { 16 } else { 8 };
+                    let (xs_i, n_i) = (xstride as i32, n as i32);
+                    if let Some(pre) = &self.pre {
+                        let os_i = pre.width as i32;
+                        let cols0 = pre.ents.first().map_or(0, |e| e.2);
+                        if pre.regions > 1 && cols0 > 0 && cols0 % 32 == 0 && pre.ents.iter().all(|&(_, _, cj, _)| cj == cols0) {
+                            let (nreg_i, c_i) = (pre.regions as i32, cols0 as i32);
+                            let warps = (n * pre.regions * (cols0 / 32)) as u32;
+                            unsafe {
+                                c.launch(fx.f32_h2_n, (warps.div_ceil(8), 1), 256, 0, kargs!(x_f32, xs_i, pre.tab.ptr, nreg_i, c_i, n_i, o0.ptr, o1.ptr, os_i, sc.ptr))?;
+                            }
+                        } else {
+                            for &(cf, fields, cols_j, at) in &pre.ents {
+                                let (f_i, c_i, at_i) = (fields as i32, cols_j as i32, at as i32);
+                                let warps = (n * fields.max(1) * (cols_j / 32)) as u32;
+                                unsafe {
+                                    c.launch(fx.f32_h2, (warps.div_ceil(8), 1), 256, 0, kargs!(x_f32, xs_i, cf, f_i, c_i, n_i, o0.ptr, o1.ptr, os_i, at_i, sc.ptr))?;
+                                }
+                            }
+                        }
+                    } else {
+                        let (w_i, z_i, nul) = (width as i32, 0i32, 0u64);
+                        let warps = (n * (width / 32)) as u32;
+                        unsafe {
+                            c.launch(fx.f32_h2, (warps.div_ceil(8), 1), 256, 0, kargs!(x_f32, xs_i, nul, z_i, w_i, n_i, o0.ptr, o1.ptr, w_i, z_i, sc.ptr))?;
+                        }
+                    }
+                    let (nj, w_i, cols_i) = (self.n, width as i32, cols as i32);
+                    return unsafe {
+                        if n == 1 && wmma_n1_on() {
+                            c.launch(fx.i8_wmma_n1[k16 as usize], (self.blocks[0], 1), (32 * ks) as u32, 0, kargs!(self.bufs[0].ptr, nj, o0.ptr, o1.ptr, sc.ptr, cols_i))
+                        } else {
+                            c.launch(fx.i8_wmma[nt_of(n)][k16 as usize], (self.blocks[0], 1), (32 * ks) as u32, 0, kargs!(self.bufs[0].ptr, nj, o0.ptr, o1.ptr, sc.ptr, w_i, n_i, cols_i))
+                        }
+                    };
+                }
+            }
+        }
+        unsafe {
+            split(c, fx, fallback, x_f32, xstride, cols, n)?;
+            self.run(c, fx, fallback, cols, n)
+        }
+    }
+
     /// [`Self::run`] with Volta's int8 kernels chosen by the caller (`wm` as in [`wmma_mode`], 0: none).
     unsafe fn run_at(&self, c: &Ctx, fx: &HFuncs, p: &Planes, cols: usize, n: usize, wm: u8) -> Res<()> {
         if self.n > 0 {
@@ -1229,14 +1336,23 @@ impl MmaSet {
                     if !under {
                         if let Some(pre) = &self.pre {
                             let (ps_i, n_i, os_i) = (p.stride as i32, n as i32, pre.width as i32);
-                            for &(cf, fields, cols_j, at) in &pre.ents {
-                                let (f_i, c_i, at_i) = (fields as i32, cols_j as i32, at as i32);
-                                let warps = (n * fields.max(1) * (cols_j / 32)) as u32;
+                            let cols0 = pre.ents.first().map_or(0, |e| e.2);
+                            if !fast && pre.regions > 1 && cols0 > 0 && cols0 % 32 == 0 && pre.ents.iter().all(|&(_, _, cj, _)| cj == cols0) {
+                                let (nreg_i, c_i) = (pre.regions as i32, cols0 as i32);
+                                let warps = (n * pre.regions * (cols0 / 32)) as u32;
                                 unsafe {
-                                    if fast {
-                                        c.launch(fx.field_h1, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, cf, f_i, c_i, n_i, o0.ptr, os_i, at_i, sc.ptr))?;
-                                    } else {
-                                        c.launch(fx.field_h2, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, cf, f_i, c_i, n_i, o0.ptr, o1.ptr, os_i, at_i, sc.ptr))?;
+                                    c.launch(fx.field_h2_n, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, pre.tab.ptr, nreg_i, c_i, n_i, o0.ptr, o1.ptr, os_i, sc.ptr))?;
+                                }
+                            } else {
+                                for &(cf, fields, cols_j, at) in &pre.ents {
+                                    let (f_i, c_i, at_i) = (fields as i32, cols_j as i32, at as i32);
+                                    let warps = (n * fields.max(1) * (cols_j / 32)) as u32;
+                                    unsafe {
+                                        if fast {
+                                            c.launch(fx.field_h1, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, cf, f_i, c_i, n_i, o0.ptr, os_i, at_i, sc.ptr))?;
+                                        } else {
+                                            c.launch(fx.field_h2, (warps.div_ceil(8), 1), 256, 0, kargs!(p.p0, p.p1, ps_i, cf, f_i, c_i, n_i, o0.ptr, o1.ptr, os_i, at_i, sc.ptr))?;
+                                        }
                                     }
                                 }
                             }
@@ -1268,6 +1384,8 @@ impl MmaSet {
                     return unsafe {
                         if fast {
                             c.launch(fx.i8_wmma1[(n > 8) as usize][k16 as usize], (self.blocks[0], 1), (32 * ks) as u32, 0, kargs!(self.bufs[0].ptr, nj, o0.ptr, sc.ptr, xs_i, n_i, cols_i))
+                        } else if n == 1 && wmma_n1_on() {
+                            c.launch(fx.i8_wmma_n1[k16 as usize], (self.blocks[0], 1), (32 * ks) as u32, 0, kargs!(self.bufs[0].ptr, nj, o0.ptr, o1.ptr, sc.ptr, cols_i))
                         } else {
                             c.launch(fx.i8_wmma[nt_of(n)][k16 as usize], (self.blocks[0], 1), (32 * ks) as u32, 0, kargs!(self.bufs[0].ptr, nj, o0.ptr, o1.ptr, sc.ptr, xs_i, n_i, cols_i))
                         }
@@ -1323,6 +1441,18 @@ fn wmma_mode() -> u8 {
         Ok("auto") => 4,
         _ => u8::from(super::cc_major() == 7),
     })
+}
+
+/// `CMF_HYB_WMMA_N1=0`: disable the specialized `n == 1` UG=4 Volta WMMA kernel.
+fn wmma_n1_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_HYB_WMMA_N1").as_deref() != Ok("0"))
+}
+
+/// `CMF_HYB_ROUTE1=0`: disable the fused `hy_moe_route1` single-launch MoE router+select.
+fn route1_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_HYB_ROUTE1").as_deref() != Ok("0"))
 }
 
 /// `CMF_HYB_KS=8|16` (a measurement): the warps a tile of a one-codec decode
@@ -1575,7 +1705,18 @@ fn repack_from_on_card(c: &Ctx, fx: &HFuncs, srcs: &[&[u8]], src_rows: usize, fr
     }
     // the stored planes are freed on return: the repack must be done
     c.sync()?;
+    stage_reset();
     Ok((t, cc, ld))
+}
+
+/// Reset the active `STAGE` buffer's bump offset to 0 after a repack sync so the next matrix reuses it.
+fn stage_reset() {
+    STAGE.with(|x| {
+        let (p, cap, _) = x.get();
+        if p != 0 {
+            x.set((p, cap, 0));
+        }
+    });
 }
 
 thread_local! {
@@ -1589,8 +1730,16 @@ thread_local! {
     static ARENA_HOST: std::cell::Cell<(u64, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
     /// What the routed experts may still take of the device arena.
     static ARENA_EXP_DEV: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// Initial capacity reserved for routed experts on Card 0 (for proportional striping).
+    static ARENA_EXP_INIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// A routed expert's matrices are being built.
     static EXPERT_MAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Peer-card expert arenas for the active plan build: (base ptr, cap, used).
+    static ARENA_PEERS: std::cell::RefCell<Vec<(u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Logical index of the expert currently being built (for round-robin striping across cards).
+    static EXPERT_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Optional pinned card index (0 = Card 0, 1.. = peer) so an expert's gate/up and down stay on one card.
+    static EXPERT_PIN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// The expert stream's staging block (base, capacity, used): a build's
     /// raw planes land there instead of an allocation each, freed after.
     static STAGE: std::cell::Cell<(u64, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
@@ -2279,10 +2428,64 @@ fn host_kind() -> HostKind {
     })
 }
 
+/// True when `ptr` lies inside one of the active build's peer-card expert arenas.
+fn in_peer_arena(ptr: u64) -> bool {
+    ARENA_PEERS.with(|v| v.borrow().iter().any(|&(p, cap, _)| p != 0 && ptr >= p && ptr < p + cap as u64))
+}
+
+/// Upload an f32 slice synchronously to either the current card (`htod`) or a P2P peer arena (`cuMemcpy`).
+///
+/// # Safety
+/// `dst` must hold `size_of_val(data)` bytes.
+unsafe fn put_f32_sync(dst: u64, data: &[f32]) -> Res<()> {
+    if !in_peer_arena(dst) {
+        return unsafe { super::htod(dst, data) };
+    }
+    let rc = unsafe { cs::cuMemcpy(dst, data.as_ptr() as u64, std::mem::size_of_val(data)) };
+    if rc != cs::cudaError_enum::CUDA_SUCCESS {
+        return Err(format!("copy into peer expert arena: {rc:?}"));
+    }
+    unsafe { cu::stream::synchronize(std::ptr::null_mut()).map_err(derr) }
+}
+
+/// A resident expert arena living on a P2P peer card (accessed over NVLink/PCIe P2P).
+struct PeerArena {
+    c: &'static Ctx,
+    ptr: u64,
+    bytes: usize,
+}
+
+impl PeerArena {
+    fn new(c: &'static Ctx, bytes: usize) -> Res<Self> {
+        let _on = super::CardGuard::enter(c);
+        let b = Buf::new(bytes)?;
+        let ptr = b.ptr;
+        std::mem::forget(b);
+        Ok(Self { c, ptr, bytes })
+    }
+
+    fn holds(&self, w: u64) -> bool {
+        w >= self.ptr && w < self.ptr + self.bytes as u64
+    }
+}
+
+impl Drop for PeerArena {
+    fn drop(&mut self) {
+        let _on = super::CardGuard::enter(self.c);
+        unsafe {
+            let _ = cu::free_sync(self.ptr);
+        }
+    }
+}
+
 /// The card memory a matrix takes: none when it lives in a plan's mapped
-/// host arena (the budget gates count the card).
+/// host arena or on a P2P peer card (the budget gates count the primary card).
 fn card_held(st: &State, w: u64, held: u64) -> u64 {
-    if st.hyb.host_arenas.iter().any(|h| h.holds(w)) { 0 } else { held }
+    if st.hyb.host_arenas.iter().any(|h| h.holds(w)) || st.hyb.peer_arenas.iter().any(|p| p.holds(w)) {
+        0
+    } else {
+        held
+    }
 }
 
 impl Drop for HostArena {
@@ -2353,6 +2556,304 @@ fn laid_bytes(model: &CmfModel, idx: usize, rows: usize, cols: usize, fields: us
     }
 }
 
+/// Active parallel MoE execution state on a P2P peer card.
+struct PeerGrouped {
+    gu_a: u64,
+    dn_a: u64,
+    jmax: usize,
+    xe: u64,
+    xe_bytes: usize,
+    src: u64,
+    src_bytes: usize,
+    xg0: u64,
+    xg_sc: u64,
+    xg_elems: usize,
+    qq0: u64,
+    qq1: u64,
+    qq_bytes: usize,
+    qq_h1: u64,
+    qq_sc: u64,
+    h1_elems: usize,
+}
+
+impl PeerGrouped {
+    fn free_all(&mut self) {
+        for p in [
+            &mut self.gu_a, &mut self.dn_a,
+            &mut self.xe, &mut self.src,
+            &mut self.xg0, &mut self.xg_sc,
+            &mut self.qq0, &mut self.qq1,
+            &mut self.qq_h1, &mut self.qq_sc,
+        ] {
+            if *p != 0 {
+                unsafe { let _ = cu::free_sync(*p); }
+                *p = 0;
+            }
+        }
+        self.jmax = 0;
+        self.xe_bytes = 0;
+        self.src_bytes = 0;
+        self.xg_elems = 0;
+        self.qq_bytes = 0;
+        self.h1_elems = 0;
+    }
+
+    fn ensure(&mut self, jmax: usize, b: usize, nk: usize, ehid: usize, inter: usize, want_wmma: bool) -> Res<()> {
+        let jbytes = jmax * std::mem::size_of::<HyJob>();
+        if jmax > self.jmax {
+            if self.gu_a != 0 { unsafe { let _ = cu::free_sync(self.gu_a); } }
+            if self.dn_a != 0 { unsafe { let _ = cu::free_sync(self.dn_a); } }
+            let ga = Buf::new(jbytes)?;
+            let da = Buf::new(jbytes)?;
+            self.gu_a = ga.ptr;
+            self.dn_a = da.ptr;
+            std::mem::forget(ga);
+            std::mem::forget(da);
+            self.jmax = jmax;
+        }
+        if want_wmma {
+            let xeb = b * ehid * 4;
+            if xeb > self.xe_bytes {
+                if self.xe != 0 { unsafe { let _ = cu::free_sync(self.xe); } }
+                let buf = Buf::new(xeb)?;
+                self.xe = buf.ptr;
+                std::mem::forget(buf);
+                self.xe_bytes = xeb;
+            }
+            let srcb = nk * 4;
+            if srcb > self.src_bytes {
+                if self.src != 0 { unsafe { let _ = cu::free_sync(self.src); } }
+                let buf = Buf::new(srcb)?;
+                self.src = buf.ptr;
+                std::mem::forget(buf);
+                self.src_bytes = srcb;
+            }
+            let xge = nk * ehid;
+            if xge > self.xg_elems {
+                if self.xg0 != 0 { unsafe { let _ = cu::free_sync(self.xg0); } }
+                if self.xg_sc != 0 { unsafe { let _ = cu::free_sync(self.xg_sc); } }
+                let g0 = Buf::new(xge * 2)?;
+                let gs = Buf::new((xge / 32).max(1) * 4)?;
+                self.xg0 = g0.ptr;
+                self.xg_sc = gs.ptr;
+                std::mem::forget(g0);
+                std::mem::forget(gs);
+                self.xg_elems = xge;
+            }
+        }
+        let qbytes = nk * inter * if want_wmma { 4 } else { 2 };
+        if qbytes > self.qq_bytes {
+            if self.qq0 != 0 { unsafe { let _ = cu::free_sync(self.qq0); } }
+            if self.qq1 != 0 { unsafe { let _ = cu::free_sync(self.qq1); } }
+            let q0 = Buf::new(qbytes)?;
+            self.qq0 = q0.ptr;
+            std::mem::forget(q0);
+            if !want_wmma {
+                let q1 = Buf::new(qbytes)?;
+                self.qq1 = q1.ptr;
+                std::mem::forget(q1);
+            } else {
+                self.qq1 = 0;
+            }
+            self.qq_bytes = qbytes;
+        } else if !want_wmma && self.qq1 == 0 {
+            let q1 = Buf::new(self.qq_bytes)?;
+            self.qq1 = q1.ptr;
+            std::mem::forget(q1);
+        }
+        if want_wmma {
+            let elems = nk * inter;
+            if elems > self.h1_elems {
+                if self.qq_h1 != 0 { unsafe { let _ = cu::free_sync(self.qq_h1); } }
+                if self.qq_sc != 0 { unsafe { let _ = cu::free_sync(self.qq_sc); } }
+                let h1 = Buf::new(elems * 2)?;
+                let sc = Buf::new((elems / 32).max(1) * 4)?;
+                self.qq_h1 = h1.ptr;
+                self.qq_sc = sc.ptr;
+                std::mem::forget(h1);
+                std::mem::forget(sc);
+                self.h1_elems = elems;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct PeerExec {
+    pc: &'static Ctx,
+    c0_ctx: cs::CUcontext,
+    arena_lo: u64,
+    arena_hi: u64,
+    fx: Arc<HFuncs>,
+    ev_go: cs::CUevent,
+    ev_done: cs::CUevent,
+    gu_a: u64,
+    dn_a: u64,
+    qq0: u64,
+    qq1: u64,
+    xp0: u64,
+    xp1: u64,
+    xp_bytes: usize,
+    act_cnt: u64,
+    grouped: std::sync::Mutex<PeerGrouped>,
+}
+
+unsafe impl Send for PeerExec {}
+unsafe impl Sync for PeerExec {}
+
+impl PeerExec {
+    fn new(c0: &Ctx, pc: &'static Ctx, arena_lo: u64, arena_hi: u64, hpk: usize, hd: usize, smax: usize, qq_bytes: usize, xp_bytes: usize) -> Res<Self> {
+        let mut ev_go: cs::CUevent = std::ptr::null_mut();
+        let rc = unsafe { cs::cuEventCreate(&mut ev_go, cs::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) };
+        if rc != cs::cudaError_enum::CUDA_SUCCESS {
+            return Err(format!("peer ev_go create: {rc:?}"));
+        }
+        let res = (|| -> Res<(Arc<HFuncs>, cs::CUevent, u64, u64, u64, u64, u64, u64, u64)> {
+            let _on = super::CardGuard::enter(pc);
+            let fx = {
+                let mut pst = pc.st.lock().unwrap();
+                match pst.hyb.funcs.get(&(hpk, hd)) {
+                    Some(f) => f.clone(),
+                    None => {
+                        let f = Arc::new(load_funcs(pc, hpk, hd)?);
+                        pst.hyb.funcs.insert((hpk, hd), f.clone());
+                        f
+                    }
+                }
+            };
+            let mut ev_done: cs::CUevent = std::ptr::null_mut();
+            let rc = unsafe { cs::cuEventCreate(&mut ev_done, cs::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) };
+            if rc != cs::cudaError_enum::CUDA_SUCCESS {
+                return Err(format!("peer ev_done create: {rc:?}"));
+            }
+            let jbytes = smax * std::mem::size_of::<HyJob>();
+            let gu = Buf::new(jbytes)?;
+            let dn = Buf::new(jbytes)?;
+            let q0 = Buf::new(qq_bytes)?;
+            let q1 = Buf::new(qq_bytes)?;
+            let x0 = Buf::new(xp_bytes)?;
+            let x1 = Buf::new(xp_bytes)?;
+            let ac = Buf::new(4)?;
+            let (gu_p, dn_p, q0_p, q1_p, x0_p, x1_p, ac_p) = (gu.ptr, dn.ptr, q0.ptr, q1.ptr, x0.ptr, x1.ptr, ac.ptr);
+            std::mem::forget(gu);
+            std::mem::forget(dn);
+            std::mem::forget(q0);
+            std::mem::forget(q1);
+            std::mem::forget(x0);
+            std::mem::forget(x1);
+            std::mem::forget(ac);
+            Ok((fx, ev_done, gu_p, dn_p, q0_p, q1_p, x0_p, x1_p, ac_p))
+        })();
+        let (fx, ev_done, gu_a, dn_a, qq0, qq1, xp0, xp1, act_cnt) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe { let _ = cs::cuEventDestroy_v2(ev_go); }
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            pc,
+            c0_ctx: c0.cuctx,
+            arena_lo,
+            arena_hi,
+            fx,
+            ev_go,
+            ev_done,
+            gu_a,
+            dn_a,
+            qq0,
+            qq1,
+            xp0,
+            xp1,
+            xp_bytes,
+            act_cnt,
+            grouped: std::sync::Mutex::new(PeerGrouped {
+                gu_a: 0,
+                dn_a: 0,
+                jmax: 0,
+                xe: 0,
+                xe_bytes: 0,
+                src: 0,
+                src_bytes: 0,
+                xg0: 0,
+                xg_sc: 0,
+                xg_elems: 0,
+                qq0: 0,
+                qq1: 0,
+                qq_bytes: 0,
+                qq_h1: 0,
+                qq_sc: 0,
+                h1_elems: 0,
+            }),
+        })
+    }
+}
+
+impl Drop for PeerExec {
+    fn drop(&mut self) {
+        unsafe {
+            if cu::ctx::set_current(self.c0_ctx).is_ok() {
+                let _ = cs::cuEventDestroy_v2(self.ev_go);
+            }
+        }
+        let _on = super::CardGuard::enter(self.pc);
+        unsafe {
+            let _ = cs::cuEventDestroy_v2(self.ev_done);
+            for p in [self.gu_a, self.dn_a, self.qq0, self.qq1, self.xp0, self.xp1, self.act_cnt] {
+                if p != 0 {
+                    let _ = cu::free_sync(p);
+                }
+            }
+        }
+        if let Ok(mut g) = self.grouped.lock() {
+            g.free_all();
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HyFilterCard {
+    dst_gu: u64,
+    dst_dn: u64,
+    arena_lo: u64,
+    arena_hi: u64,
+    qq0_new: u64,
+    qq1_new: u64,
+    dst_cnt: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HyFilterPack {
+    c: [HyFilterCard; 8],
+}
+
+fn moe_ks() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("CMF_HYB_MOE_KS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&k| k == 8 || k == 16)
+            .unwrap_or(if super::cc_major() == 7 { 8 } else { 16 })
+    })
+}
+
+fn peer_exec_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_HYB_PEER_EXEC").as_deref() != Ok("0"))
+}
+
+fn moe_wmma_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("CMF_HYB_MOE_WMMA").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => super::cc_major() == 7,
+    })
+}
+
 /// Closes the build's arenas (their memory stays with `st.hyb`).
 struct ArenaEnd;
 
@@ -2361,7 +2862,12 @@ impl Drop for ArenaEnd {
         ARENA.with(|x| x.set((0, 0, 0)));
         ARENA_HOST.with(|x| x.set((0, 0, 0)));
         ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
+        ARENA_EXP_INIT.with(|x| x.set(0));
         EXPERT_MAT.with(|x| x.set(false));
+        ARENA_PEERS.with(|p| p.borrow_mut().clear());
+        EXPERT_SLOT.with(|x| x.set(0));
+        EXPERT_PIN.with(|x| x.set(None));
+        STAGE.with(|x| x.set((0, 0, 0)));
     }
 }
 
@@ -2441,12 +2947,96 @@ fn arena_open(st: &mut State, bytes: usize) -> Res<ArenaEnd> {
 /// A plan build's arena is open: it was sized against the card's free memory
 /// (the overflow in mapped host memory), so the per-matrix budget gates stand aside.
 fn arena_active() -> bool {
-    ARENA.with(|a| a.get().1 > 0) || ARENA_HOST.with(|a| a.get().1 > 0)
+    ARENA.with(|a| a.get().1 > 0) || ARENA_HOST.with(|a| a.get().1 > 0) || !ARENA_PEERS.with(|p| p.borrow().is_empty())
+}
+
+/// Pick the card (0 = Card 0, 1.. = peer) with the highest remaining expert capacity fraction
+/// that can hold `need` bytes, breaking ties round-robin from `ei % k`.
+fn pick_expert_card(ei: usize, need: usize) -> Option<usize> {
+    let n_peers = ARENA_PEERS.with(|p| p.borrow().len());
+    if n_peers == 0 {
+        return None;
+    }
+    let k = 1 + n_peers;
+    let start = ei % k;
+    let mut best: Option<(usize, usize, usize)> = None; // (idx, rem, cap)
+    for off in 0..k {
+        let idx = (start + off) % k;
+        let (rem, cap) = if idx == 0 {
+            (ARENA_EXP_DEV.with(|x| x.get()), ARENA_EXP_INIT.with(|x| x.get()))
+        } else {
+            ARENA_PEERS.with(|p| {
+                let peers = p.borrow();
+                let (ptr, cap_p, used_p) = peers[idx - 1];
+                if ptr != 0 { (cap_p.saturating_sub(used_p), cap_p) } else { (0, 0) }
+            })
+        };
+        if cap == 0 || rem < need {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((_, best_rem, best_cap)) => (rem as u128) * (best_cap as u128) > (best_rem as u128) * (cap as u128),
+        };
+        if better {
+            best = Some((idx, rem, cap));
+        }
+    }
+    best.map(|(idx, _, _)| idx)
 }
 
 fn arena_view(bytes: usize) -> Option<Buf> {
     let b = bytes.next_multiple_of(256);
     let expert = EXPERT_MAT.with(|e| e.get());
+    if expert {
+        let n_peers = ARENA_PEERS.with(|p| p.borrow().len());
+        if n_peers > 0 {
+            let k = 1 + n_peers;
+            let pin = EXPERT_PIN.with(|x| x.get());
+            let try_card = |idx: usize| -> Option<Buf> {
+                if idx == 0 {
+                    if ARENA_EXP_DEV.with(|x| x.get()) >= b {
+                        if let Some(v) = arena_take(&ARENA, bytes) {
+                            ARENA_EXP_DEV.with(|x| x.set(x.get().saturating_sub(b)));
+                            return Some(v);
+                        }
+                    }
+                    None
+                } else {
+                    ARENA_PEERS.with(|p| {
+                        let mut peers = p.borrow_mut();
+                        let (ptr, cap, used) = &mut peers[idx - 1];
+                        if *ptr != 0 && *used + bytes <= *cap {
+                            let prev = *used;
+                            *used += b;
+                            Some(Buf { ptr: *ptr + prev as u64, bytes, owned: false, slab: None })
+                        } else {
+                            None
+                        }
+                    })
+                }
+            };
+            if let Some(idx) = pin {
+                if let Some(v) = try_card(idx) {
+                    return Some(v);
+                }
+            } else {
+                let slot = EXPERT_SLOT.with(|x| x.get());
+                if let Some(idx) = pick_expert_card(slot, b) {
+                    if let Some(v) = try_card(idx) {
+                        return Some(v);
+                    }
+                }
+                let start = slot % k;
+                for off in 0..k {
+                    if let Some(v) = try_card((start + off) % k) {
+                        return Some(v);
+                    }
+                }
+            }
+            return arena_take(&ARENA_HOST, bytes);
+        }
+    }
     if !expert || ARENA_EXP_DEV.with(|x| x.get()) >= b {
         if let Some(v) = arena_take(&ARENA, bytes) {
             if expert {
@@ -2469,7 +3059,7 @@ fn mat_planes(t_bytes: usize, cc_bytes: usize, lad: &[f32]) -> Res<(Buf, Buf, Bu
         None => Buf::new(lad_at + lad_bytes)?,
     };
     let (cc, ld) = (all.view(cc_at, cc_bytes), all.view(lad_at, lad_bytes));
-    unsafe { super::htod(ld.ptr, lad) }?;
+    unsafe { put_f32_sync(ld.ptr, lad) }?;
     Ok((all, cc, ld))
 }
 
@@ -2548,11 +3138,11 @@ fn repack8_on_card(c: &Ctx, fx: &HFuncs, srcs: &[(&[u8], &[u8], Option<&[u8]>)],
         None => Buf::new(bytes)?,
     };
     let rsb = all.view(rs_at, rows * 4);
-    unsafe { super::htod(rsb.ptr, &rs) }?;
+    unsafe { put_f32_sync(rsb.ptr, &rs) }?;
     let cfb = match &cf {
         Some(v) => {
             let b = all.view(cf_at, v.len() * 4);
-            unsafe { super::htod(b.ptr, v) }?;
+            unsafe { put_f32_sync(b.ptr, v) }?;
             Some(b)
         }
         None => None,
@@ -2565,7 +3155,7 @@ fn repack8_on_card(c: &Ctx, fx: &HFuncs, srcs: &[(&[u8], &[u8], Option<&[u8]>)],
         let n = rows.min((t0 + tiles) * 16) - t0 * 16;
         let part = |b: &[u8]| {
             let (from, all) = (t0 * per * cols, b.len());
-            upload(&b[from.min(all)..((t0 + tiles) * per * cols).min(all)])
+            staged(&b[from.min(all)..((t0 + tiles) * per * cols).min(all)])
         };
         let ba = part(srcs[0].0)?;
         let bb = if pair { Some(part(srcs[1].0)?) } else { None };
@@ -2578,6 +3168,7 @@ fn repack8_on_card(c: &Ctx, fx: &HFuncs, srcs: &[(&[u8], &[u8], Option<&[u8]>)],
         }
         // the piece is freed here
         c.sync()?;
+        stage_reset();
     }
     Ok((all, rsb, cfb))
 }
@@ -2859,6 +3450,7 @@ fn repack2_on_card(c: &Ctx, fx: &HFuncs, srcs: &[&[u8]], src_rows: usize, rows: 
         c.launch(fx.repack2, (threads.div_ceil(256) as u32, 1), 256, 0, kargs!(ca.ptr, ka.ptr, cb_p, kb_p, stride_i, pair_i, t.ptr, cc.ptr, rows_i, cols_i))?;
     }
     c.sync()?;
+    stage_reset();
     Ok((t, cc, ld))
 }
 
@@ -4583,11 +5175,12 @@ impl ExpertStream {
         let (g, u, d) = l.experts[e];
         let gw6 = |idx: usize| GraphW { idx, kind: 6, row_scale: &[], data: &[], prism: crate::gpu::GraphPrismOp::None, affine: false };
         let base = self.pool.ptr + (s * self.slot) as u64;
-        let saved = (ARENA.with(|x| x.get()), ARENA_HOST.with(|x| x.get()), ARENA_EXP_DEV.with(|x| x.get()), EXPERT_MAT.with(|x| x.get()));
+        let saved = (ARENA.with(|x| x.get()), ARENA_HOST.with(|x| x.get()), ARENA_EXP_DEV.with(|x| x.get()), ARENA_EXP_INIT.with(|x| x.get()), EXPERT_MAT.with(|x| x.get()));
         STAGE.with(|x| x.set((self.stage.ptr, self.stage.bytes, 0)));
         ARENA.with(|x| x.set((base, self.slot, 0)));
         ARENA_HOST.with(|x| x.set((0, 0, 0)));
         ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
+        ARENA_EXP_INIT.with(|x| x.set(0));
         EXPERT_MAT.with(|x| x.set(false));
         let r = (|| -> Res<(DevMat, DevMat)> {
             // from the RAM tier's page-locked copy when it holds the expert
@@ -4608,7 +5201,8 @@ impl ExpertStream {
         ARENA.with(|x| x.set(saved.0));
         ARENA_HOST.with(|x| x.set(saved.1));
         ARENA_EXP_DEV.with(|x| x.set(saved.2));
-        EXPERT_MAT.with(|x| x.set(saved.3));
+        ARENA_EXP_INIT.with(|x| x.set(saved.3));
+        EXPERT_MAT.with(|x| x.set(saved.4));
         STAGE.with(|x| x.set((0, 0, 0)));
         let (pm, dm) = r?;
         let inside = |p: u64| p == 0 || (p >= base && p < base + self.slot as u64);
@@ -5420,6 +6014,8 @@ struct MoeBufs {
     /// row, a call row's compact rows and weights, the compact input planes.
     cmp: Option<(Buf, Buf, Buf, [Buf; 2])>,
     k: usize,
+    /// Self-resetting finished-block counter for `hy_moe_route1` / `hy_moe_route1_l`.
+    route_cnt: Buf,
 }
 
 /// A hybrid stack resolved for the card.
@@ -5514,6 +6110,12 @@ pub(super) struct HPlan {
     /// Routed experts streamed through card slots (graphs off: the host
     /// patches the jobs after each layer's router).
     stream: Option<StreamCell>,
+    /// Active parallel MoE execution across P2P peer cards (shared across prompt and token plans).
+    peer_exec: Arc<Vec<PeerExec>>,
+    c0_arena: (u64, u64),
+    c0_gu_a: Option<Buf>,
+    c0_dn_a: Option<Buf>,
+    c0_act_cnt: Option<Buf>,
     /// Hy4-flash's Engram rows: per Engram layer the call's memory rows
     /// (f32, uploaded before a call), their planes, the projections
     /// `[row][(1 + ns)·hidden]` and the rows' on flags; the memory width.
@@ -5598,6 +6200,10 @@ pub(super) struct HState {
     arenas: Vec<Buf>,
     /// Their overflow in mapped host memory.
     host_arenas: Vec<HostArena>,
+    /// Resident expert arenas on P2P peer cards.
+    peer_arenas: Vec<PeerArena>,
+    /// Shared active parallel MoE execution handles keyed by model uid: (c0_arena, peer_exec).
+    peer_execs: HashMap<u64, ((u64, u64), Arc<Vec<PeerExec>>)>,
     /// The dense pairs past the card that take turns in a slot, by model.
     pair_slots: HashMap<u64, Arc<PairSlot>>,
     /// The positions the next plan leaves room for on a card short of it, and those each such model's plan did
@@ -6237,6 +6843,7 @@ fn build(
                 }
             },
             k: moe_k,
+            route_cnt: Buf::from_slice(&[0u32])?,
         })
     } else {
         None
@@ -6399,6 +7006,8 @@ fn build(
     // (slot bytes, the card's reserve, the stream, whether another plan of
     // the model made it) when the experts stream
     let mut stream_plan: Option<(usize, usize, StreamCell, bool)> = None;
+    let mut c0_arena: (u64, u64) = (0, 0);
+    let mut peer_exec_ranges: Vec<(&'static Ctx, u64, u64)> = Vec::new();
     let mut stream_layers: Vec<StreamLayer> = Vec::new();
     let mut stream_keys: Vec<usize> = Vec::new();
     // a streamed layer's share of the host tier (bytes)
@@ -6604,7 +7213,133 @@ fn build(
         let routed_stack = route_mirror_bytes(layers, 1) > 0;
         let spill_n = std::env::var("CMF_HYB_STREAM_SPILL").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(if routed_stack { 32 } else { 8 });
         let big_spill = spill_n > 0 && need_exp > 0 && (need - dev_cap) > need_exp / spill_n;
-        if spill && (host_cap > room / 4 * 3 || (big_spill && std::env::var("CMF_HYB_STREAM").as_deref() != Ok("0"))) {
+        let mut peer_fit = false;
+        if spill && live_stream.is_none() && need_exp > 0 && std::env::var("CMF_HYB_PEER_EXPERTS").as_deref() != Ok("0") {
+            let mut peers: Vec<(&'static Ctx, usize)> = Vec::new();
+            for o in super::device_list() {
+                if o == c.ordinal {
+                    continue;
+                }
+                if let Ok(pc) = super::ctx_at(o) {
+                    if c.peer_with(pc) {
+                        let free_p = super::on_card(pc, super::card_free).saturating_sub(1 << 30);
+                        if free_p > (256 << 20) {
+                            peers.push((pc, free_p));
+                        }
+                    }
+                }
+            }
+            let _ = c.current();
+            let nonexp = need - need_exp;
+            let card0_exp_max = free.saturating_sub(reserve).saturating_sub(nonexp);
+            let slack = 64usize << 20;
+            let n_cards = 1 + peers.len();
+            let total_exp_cap = card0_exp_max + peers.iter().map(|p| p.1).sum::<usize>();
+            if !peers.is_empty() && total_exp_cap >= need_exp + slack * n_cards {
+                let mut caps = Vec::with_capacity(n_cards);
+                caps.push(card0_exp_max.saturating_sub(slack));
+                for &(_, fp) in &peers {
+                    caps.push(fp.saturating_sub(slack));
+                }
+                let mut allocs = vec![0usize; n_cards];
+                let mut rem = need_exp;
+                let c0_pct = std::env::var("CMF_HYB_C0_EXP_PCT").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&p| p <= 100);
+                if let Some(pct) = c0_pct {
+                    let peer_cap_sum: usize = caps[1..].iter().sum();
+                    let want0 = ((need_exp as u128 * pct as u128) / 100) as usize;
+                    allocs[0] = want0.max(need_exp.saturating_sub(peer_cap_sum)).min(caps[0]);
+                    rem -= allocs[0];
+                    loop {
+                        let open: Vec<usize> = (1..n_cards).filter(|&i| allocs[i] < caps[i]).collect();
+                        if rem == 0 || open.is_empty() {
+                            break;
+                        }
+                        let share = rem.div_ceil(open.len());
+                        let mut moved = 0usize;
+                        for i in open {
+                            let take = share.min(caps[i] - allocs[i]).min(rem);
+                            allocs[i] += take;
+                            rem -= take;
+                            moved += take;
+                        }
+                        if moved == 0 {
+                            break;
+                        }
+                    }
+                } else {
+                    // Equalize total VRAM across all cards, with 2 GiB headroom bias on Card 0
+                    // for lm_head, KV caches, and prompt chunks.
+                    let mut base = vec![0usize; n_cards];
+                    base[0] = nonexp + (2usize << 30);
+                    loop {
+                        let open: Vec<usize> = (0..n_cards).filter(|&i| allocs[i] < caps[i]).collect();
+                        if rem == 0 || open.is_empty() {
+                            break;
+                        }
+                        let min_lvl = open.iter().map(|&i| base[i] + allocs[i]).min().unwrap();
+                        let low: Vec<usize> = open.iter().copied().filter(|&i| base[i] + allocs[i] == min_lvl).collect();
+                        let next_lvl = open.iter().map(|&i| base[i] + allocs[i]).filter(|&l| l > min_lvl).min().unwrap_or(usize::MAX);
+                        let step = next_lvl.saturating_sub(min_lvl).min(rem.div_ceil(low.len()));
+                        let mut moved = 0usize;
+                        for i in low {
+                            let take = step.min(caps[i] - allocs[i]).min(rem);
+                            allocs[i] += take;
+                            rem -= take;
+                            moved += take;
+                        }
+                        if moved == 0 {
+                            break;
+                        }
+                    }
+                }
+                if rem == 0 {
+                    let c0_exp = if allocs[0] == 0 { 0 } else { (allocs[0] + slack).min(card0_exp_max) };
+                    if nonexp + c0_exp > 0 {
+                        let a = Buf::new(nonexp + c0_exp)?;
+                        if c0_exp > 0 {
+                            c0_arena = (a.ptr, a.ptr + (nonexp + c0_exp) as u64);
+                        }
+                        ARENA.with(|x| x.set((a.ptr, nonexp + c0_exp, 0)));
+                        st.hyb.arenas.push(a);
+                    }
+                    ARENA_EXP_DEV.with(|x| x.set(c0_exp));
+                    ARENA_EXP_INIT.with(|x| x.set(c0_exp));
+                    let mut peer_total = 0usize;
+                    let mut peer_ords = Vec::with_capacity(peers.len());
+                    let mut peer_state = Vec::with_capacity(peers.len());
+                    for (pi, &(pc, fp)) in peers.iter().enumerate() {
+                        if allocs[pi + 1] == 0 {
+                            continue;
+                        }
+                        let pa_bytes = (allocs[pi + 1] + slack).min(fp);
+                        if pa_bytes == 0 {
+                            continue;
+                        }
+                        let pa = PeerArena::new(pc, pa_bytes)?;
+                        peer_total += pa_bytes;
+                        peer_ords.push(pc.ordinal);
+                        peer_state.push((pa.ptr, pa.bytes, 0));
+                        peer_exec_ranges.push((pc, pa.ptr, pa.ptr + pa.bytes as u64));
+                        st.hyb.peer_arenas.push(pa);
+                    }
+                    let _ = c.current();
+                    ARENA_PEERS.with(|p| *p.borrow_mut() = peer_state);
+                    tracing::info!(
+                        "cuda hybrid: {:.1} GB dense + {:.1} GB experts on card {}, {:.1} GB experts across {} P2P peer card(s) {:?} (proportional NVLink, 0 streamed)",
+                        nonexp as f64 / 1e9,
+                        c0_exp as f64 / 1e9,
+                        c.ordinal,
+                        peer_total as f64 / 1e9,
+                        peer_ords.len(),
+                        peer_ords
+                    );
+                    peer_fit = true;
+                }
+            }
+        }
+        if peer_fit {
+            // Experts are striped across Card 0 and P2P peer arenas; no streaming or host tier needed.
+        } else if spill && (host_cap > room / 4 * 3 || (big_spill && std::env::var("CMF_HYB_STREAM").as_deref() != Ok("0"))) {
             // past the card and the host's room both: the dense part on the
             // card, the routed experts through card slots (`ExpertStream`)
             let nonexp = need - need_exp;
@@ -6692,6 +7427,14 @@ fn build(
         }
     }
     let _arena_end = ArenaEnd;
+    // Reuse a single 16 MiB staging buffer across every matrix repack in this plan build.
+    let _stage_buf = if STAGE.with(|x| x.get().1 == 0) {
+        let sb = Buf::new(16 << 20)?;
+        STAGE.with(|x| x.set((sb.ptr, sb.bytes, 0)));
+        Some(sb)
+    } else {
+        None
+    };
     let mut out_turns = false;
     if let Some((slot, list)) = turned {
         pairs_to_host(c, st, model, layers, hidden, slot, &list)?;
@@ -6753,15 +7496,22 @@ fn build(
                 }
                 EXPERT_MAT.with(|x| x.set(true));
                 let built = (|| -> Res<()> {
-                    for &(g, u, d) in experts[..e].iter().filter(|_| !streamed) {
+                    for (ei, &(g, u, d)) in experts[..e].iter().enumerate().filter(|(_, _)| !streamed) {
                         // an absent expert: an empty job, never picked
                         if g == usize::MAX {
                             gu_t.push(job_zero());
                             dn_t.push(job_zero());
                             continue;
                         }
+                        EXPERT_SLOT.with(|x| x.set(ei));
+                        let n_peers = ARENA_PEERS.with(|p| p.borrow().len());
+                        if n_peers > 0 {
+                            let need_pair = card_bytes(model, g, 2 * inter, ehid) + card_bytes(model, d, ehid, inter) + 4096;
+                            EXPERT_PIN.with(|x| x.set(pick_expert_card(ei, need_pair)));
+                        }
                         let pm = hmat_pair(c, st, model, &gw6(g), &gw6(u), inter, ehid)?;
                         let dmx = hmat(c, st, model, &gw6(d), ehid, inter)?;
+                        EXPERT_PIN.with(|x| x.set(None));
                         gu_t.push(HyJob { lim: oai_lim, ..job(&pm, 2 * inter, pm.kind as i32 | 0x100 | oai_bit) });
                         dn_t.push(job(&dmx, ehid, dmx.kind as i32));
                         mats.push(pm);
@@ -7658,6 +8408,46 @@ fn build(
         })
         .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
     let has_vres = out.iter().any(|l| matches!(&l.mix, Mix::Attn(a) if a.vres.is_some()));
+    let (peer_exec, c0_arena, c0_gu_a, c0_dn_a, c0_act_cnt) = if peer_exec_on() && moe_bufs.is_some() {
+        let mb = moe_bufs.as_ref().unwrap();
+        let jbytes = mb.smax * std::mem::size_of::<HyJob>();
+        if !peer_exec_ranges.is_empty() {
+            let mut pex = Vec::with_capacity(peer_exec_ranges.len());
+            let mut ords = Vec::with_capacity(peer_exec_ranges.len());
+            let mut ok_all = true;
+            let xp_bytes = mb.cmp.as_ref().map_or(NMAX * pstride * 2, |(_, _, _, cp)| cp[0].bytes.max(NMAX * pstride * 2));
+            for &(pc, lo, hi) in &peer_exec_ranges {
+                match PeerExec::new(c, pc, lo, hi, hpk, hd, mb.smax, mb.qq[0].bytes, xp_bytes) {
+                    Ok(p) => {
+                        ords.push(pc.ordinal);
+                        pex.push(p);
+                    }
+                    Err(e) => {
+                        tracing::warn!("cuda hybrid: peer exec on card {} disabled ({e}); falling back to Card 0 NVLink reads", pc.ordinal);
+                        ok_all = false;
+                        break;
+                    }
+                }
+            }
+            let _ = c.current();
+            if ok_all && !pex.is_empty() {
+                let pex = Arc::new(pex);
+                st.hyb.peer_execs.insert(uid, (c0_arena, pex.clone()));
+                tracing::info!("cuda hybrid: active parallel MoE enabled across card {} and peer(s) {:?}", c.ordinal, ords);
+                (pex, c0_arena, Some(Buf::new(jbytes)?), Some(Buf::new(jbytes)?), Some(Buf::new(4)?))
+            } else {
+                (Arc::new(Vec::new()), c0_arena, None, None, None)
+            }
+        } else if let Some(&(saved_c0, ref saved_pex)) = st.hyb.peer_execs.get(&uid) {
+            tracing::info!("cuda hybrid: active parallel MoE attached (reused) across card {} and {} peer(s)", c.ordinal, saved_pex.len());
+            (saved_pex.clone(), saved_c0, Some(Buf::new(jbytes)?), Some(Buf::new(jbytes)?), Some(Buf::new(4)?))
+        } else {
+            (Arc::new(Vec::new()), c0_arena, None, None, None)
+        }
+    } else {
+        (Arc::new(Vec::new()), c0_arena, None, None, None)
+    };
+    drop(_stage_buf);
     Ok(HPlan {
         turns: st.hyb.pair_slots.get(&uid).cloned().filter(|_| out_turns),
         norm_spread: few_rows(model, "CMF_HYB_NORM_SPREAD"),
@@ -7751,6 +8541,11 @@ fn build(
         yo,
         hgv,
         stream,
+        peer_exec,
+        c0_arena,
+        c0_gu_a,
+        c0_dn_a,
+        c0_act_cnt,
         engram: eng_bufs,
     })
 }
@@ -8709,17 +9504,17 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
             continue;
         }
         let lb = bk.layers[li];
-        unsafe {
-            // SenseNova-Loop: the attention's input from the mHC streams
-            sub_in(c, fx, plan, pl, false, n)?;
-        }
+        let (set, plain) = match &pl.mix {
+            Mix::Attn(a) => (Some(&a.ms_in), a.vres.is_none() && a.mla.is_none()),
+            _ => (None, false),
+        };
+        let can_fuse = !normed && set.is_none_or(|s| s.folds().filter(|_| plain && !pr).is_none());
+        let did_fuse = unsafe { sub_in_norm(c, fx, plan, pl, false, n, pl.in_norm.ptr, plan.xn.ptr, can_fuse)? };
         let in_under = if std::mem::take(&mut normed) {
             true
+        } else if did_fuse {
+            false
         } else {
-            let (set, plain) = match &pl.mix {
-                Mix::Attn(a) => (Some(&a.ms_in), a.vres.is_none() && a.mla.is_none()),
-                _ => (None, false),
-            };
             match set {
                 Some(set) => norm_into(set, plain, pl.in_norm.ptr, plan.xn.ptr)?,
                 None => {
@@ -8970,7 +9765,16 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                             }
                             let (xs_i, id_i, pos_i) = (db.xstride as i32, ds.id as i32, dc.pos0 as i32);
                             if let Some(hx) = &ds.hy {
-                                hy4_rows::keys(c, fx, (ml, ds, hx), &dc, mb.kva.ptr, db.xk.ptr, db.xstride, tabl, eps, n)?;
+                                let cip_g = if hy4_graph_on()
+                                    && !dc.mode
+                                    && bk.ci.get((ai - 1) * 8).is_some_and(|&p| p as usize == dc.pos0)
+                                    && crate::hy4::picture_turns(&plan.invf, dc.pos0..dc.pos0 + n).is_none()
+                                {
+                                    Some(cib + ((ai - 1) * 8 * 4) as u64)
+                                } else {
+                                    None
+                                };
+                                hy4_rows::keys(c, fx, (ml, ds, hx), &dc, mb.kva.ptr, db.xk.ptr, db.xstride, tabl, eps, n, cip_g)?;
                             } else {
                             c.launch(
                                 fx.dsa_put,
@@ -9326,12 +10130,20 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
             let nullp = 0u64;
             // a routed FFN also wants the normed rows in f32 (the router's input)
             let xn32 = if pl.moe.is_some() { plan.xn.ptr } else { nullp };
-            sub_in(c, fx, plan, pl, true, n)?;
-            let gu_under = std::mem::take(&mut normed) || norm_into(&pl.ms_gu, pl.moe.is_none(), pl.post_norm.ptr, xn32)?;
+            let can_fuse = !normed && pl.ms_gu.folds().filter(|_| pl.moe.is_none() && !pr).is_none();
+            let did_fuse = sub_in_norm(c, fx, plan, pl, true, n, pl.post_norm.ptr, xn32, can_fuse)?;
+            let gu_under = if std::mem::take(&mut normed) {
+                true
+            } else if did_fuse {
+                false
+            } else {
+                norm_into(&pl.ms_gu, pl.moe.is_none(), pl.post_norm.ptr, xn32)?
+            };
             prism_planes(c, plan, pp0, pp1, plan.pstride, hidden, n)?;
             hst(c, 0, &mut t0)?;
+            let mut peer_pending = false;
             if let (Some(m), Some(mb)) = (&pl.moe, &plan.moe) {
-                moe_routed(c, fx, plan, m, mb, n)?;
+                peer_pending = moe_routed_launch(c, fx, plan, m, mb, n)?;
                 if hy4_cap_armed() {
                     let k = plan.layers[..li].iter().filter(|l| l.moe.is_some()).count();
                     hy4_cap_put(c, k, m, mb, n)?;
@@ -9339,7 +10151,7 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
             }
             // gate/up with silu(gate) * up made in its epilogue, into the
             // middle's planes; down reads them (a routed FFN: its shared expert,
-            // when it has one)
+            // when it has one — overlaps Peers 1..3 routed MoE on Card 0!)
             let dense_pair = pl.moe.as_ref().is_none_or(|m| m.shared);
             if dense_pair {
                 match pl.turn.zip(plan.turns.as_deref()) {
@@ -9373,6 +10185,9 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                     pl.ms_dn.run(c, fx, &mid, pl.inter, n)?;
                 }
             }
+            if peer_pending {
+                moe_routed_wait(c, plan)?;
+            }
             // under mHC a routed FFN's mixture is the product the merge takes:
             // into a zeroed `yo` first, the stream's own rows untouched
             let moe_into = if pl.mhc.is_some() { plan.yo.ptr } else { plan.h.ptr };
@@ -9404,11 +10219,10 @@ unsafe fn launch(c: &Ctx, plan: &HPlan, bk: &Book, n: usize, tape: bool, cib: u6
                             )?,
                         }
                         let lpl = Planes { p0: lap[0].ptr, p1: lap[1].ptr, p2: lap[1].ptr, stride: lt.dim };
-                        split(c, fx, &lpl, lacc.ptr, lt.dim, lt.dim, n)?;
                         if !m.shared {
                             cu::memset_d8_async(mb.dsh.ptr, 0, n * hidden * 4, c.stream).map_err(derr)?;
                         }
-                        lt.ms_up.run(c, fx, &lpl, lt.dim, n)?;
+                        lt.ms_up.run_f32(c, fx, lacc.ptr, lt.dim, lt.dim, n, &lpl)?;
                         return Ok(());
                     }
                     if moe_into != plan.h.ptr {
@@ -9489,12 +10303,13 @@ unsafe fn mhc_out(c: &Ctx, fx: &HFuncs, hidden: usize, m: &MhcL, mp: &MhcPlan, r
     let (ns_i, hid_i) = (mp.ns as i32, hidden as i32);
     let grid = (hidden.div_ceil(256) as u32, n as u32);
     unsafe {
-        // Hy4-flash: the product's sandwich norm before its merge
+        // Hy4-flash: fuse the product's sandwich norm into its merge, spread across 256-col blocks
         if let Some((w, eps)) = norm {
-            let (nullp, zero) = (0u64, 0i32);
-            c.launch(fx.rmsnorm, (n as u32, 1), row_threads(n), 0, kargs!(rows.yo, w.ptr, rows.yo, hid_i, eps, zero, zero, nullp, nullp, nullp, zero))?;
+            let mgrid = (hidden.div_ceil(256) as u32, n as u32);
+            c.launch(fx.mhc_norm_merge, mgrid, 256, 0, kargs!(rows.r, rows.yo, w.ptr, rows.coef, ns_i, hid_i, eps))?;
+        } else {
+            c.launch(fx.mhc_merge, grid, 256, 0, kargs!(rows.r, rows.yo, rows.coef, ns_i, hid_i))?;
         }
-        c.launch(fx.mhc_merge, grid, 256, 0, kargs!(rows.r, rows.yo, rows.coef, ns_i, hid_i))?;
         if ffn && m.leave {
             match &m.head {
                 // Hy4-flash's closing fold: its own logits, sigmoid weights
@@ -9527,6 +10342,43 @@ unsafe fn sub_in(c: &Ctx, fx: &HFuncs, plan: &HPlan, pl: &HLayer, ffn: bool, n: 
         unsafe { engram_step(c, fx, plan, e, rows.r, mp.ns, n)? };
     }
     unsafe { mhc_in(c, fx, plan.hidden, m, mp, rows, ffn, n) }
+}
+
+/// Like `sub_in`, fusing `hy_mhc_route_ihc` (head = 0) with the plain
+/// `hy_rmsnorm2` when `fuse` is true and the layer uses iHC routing.
+/// Returns `true` when the norm was fused and written into `xn` / `plan.pp`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn sub_in_norm(c: &Ctx, fx: &HFuncs, plan: &HPlan, pl: &HLayer, ffn: bool, n: usize, norm_w: u64, xn: u64, fuse: bool) -> Res<bool> {
+    if fuse {
+        if let (Some(m), Some(mp)) = (&pl.mhc, &plan.mhc) {
+            if let (Some((sa, sf, ihc_eps)), Some(mag)) = (m.v4, m.ihc) {
+                if !(!ffn && m.enter) {
+                    let rows = MhcRows::small(plan, mp);
+                    if let (false, Some(e)) = (ffn, &pl.engram) {
+                        unsafe { engram_step(c, fx, plan, e, rows.r, mp.ns, n)? };
+                    }
+                    let (ns_i, hid_i) = (mp.ns as i32, plan.hidden as i32);
+                    let (w, b) = if ffn { (&m.fw, &m.fb) } else { (&m.aw, &m.ab) };
+                    let s = if ffn { sf } else { sa };
+                    let (pp0, pp1, pp2, ps_i) = (plan.pp[0].ptr, plan.pp[1].ptr, plan.pp[2].ptr, plan.pstride as i32);
+                    let (norm_eps, gemma_i) = (plan.eps, plan.gemma as i32);
+                    unsafe {
+                        c.launch(fx.mhc_logits, (m.out as u32, n as u32), row_threads(n), 0, kargs!(rows.r, w.ptr, rows.lg, ns_i, hid_i, mp.rms_eps))?;
+                        c.launch(
+                            fx.mhc_route_ihc_norm,
+                            (n as u32, 1),
+                            row_threads_few(n),
+                            0,
+                            kargs!(rows.r, rows.lg, b.ptr, rows.h, rows.coef, norm_w, xn, pp0, pp1, pp2, ps_i, ns_i, hid_i, s[0], s[1], ihc_eps, mag, norm_eps, gemma_i),
+                        )?;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    unsafe { sub_in(c, fx, plan, pl, ffn, n)? };
+    Ok(false)
 }
 
 /// Before an mHC sub-layer: entering the range the streams take the stream's
@@ -9565,10 +10417,18 @@ unsafe fn sandwich_add(c: &Ctx, fx: &HFuncs, plan: &HPlan, w: Option<&Buf>, n: u
     unsafe { c.launch(fx.norm_add, (n as u32, 1), 256, 0, kargs!(plan.h.ptr, plan.yo.ptr, w.ptr, hi, plan.eps, gi)) }
 }
 
+unsafe fn moe_routed_wait(c: &Ctx, plan: &HPlan) -> Res<()> {
+    for pe in plan.peer_exec.iter() {
+        c.wait_event(pe.ev_done)?;
+    }
+    Ok(())
+}
+
 /// A routed FFN's experts for the call's `n` rows: the router's logits (and
 /// the shared gate), the picks and their union as slots, every slot's gate/up
-/// and down on the tensor cores. The mixture is added by `hy_moe_combine`.
-unsafe fn moe_routed(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &MoeBufs, n: usize) -> Res<()> {
+/// and down on the tensor cores. Returns `true` when peer card waits remain
+/// pending (caller must call `moe_routed_wait` before reading `mb.dns`).
+unsafe fn moe_routed_launch(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &MoeBufs, n: usize) -> Res<bool> {
     let hidden = plan.hidden;
     let s_n = (n * m.k).min(m.e).min(mb.smax);
     // latent experts (Hy4-flash) read the latent rows' planes and write rows of their width
@@ -9601,18 +10461,42 @@ unsafe fn moe_routed(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &MoeBufs,
     }
     let mut tm = std::time::Instant::now();
     unsafe {
-        c.launch(fx.moe_router, ((m.e + 1).div_ceil(8) as u32, n as u32), 256, 0, kargs!(plan.xn.ptr, m.router.w.ptr, sgw, mb.logits.ptr, mb.sg.ptr, ni, ei, hid_router))?;
-        // a decode row sorts its keys with 512 threads (`hy_moe_select`)
-        c.launch(
-            fx.moe_select,
-            (1, 1),
-            if n == 1 && select512_on() { 512 } else { (32 * n.max(1)) as u32 },
-            0,
-            kargs!(
-                mb.logits.ptr, bias, ni, ei, ki, fl, m.route_scale, m.gu_t.ptr, m.dn_t.ptr, mb.gu_a.ptr, mb.dn_a.ptr, mb.wsel.ptr, si,
-                mb.qq[0].ptr, mb.qq[1].ptr, ps_i, mb.dns.ptr, hi, bg, bd
-            ),
-        )?;
+        let route1 = n == 1
+            && m.sgw.is_none()
+            && m.stream.is_none()
+            && m.e <= 512
+            && m.k <= 32
+            && s_n == m.k
+            && (m.flags & 2) != 0
+            && (m.flags & 64) == 0
+            && hidden % 4 == 0
+            && route1_on();
+        if route1 {
+            c.launch(
+                fx.moe_route1_l,
+                (m.e.div_ceil(8) as u32, 1),
+                256,
+                0,
+                kargs!(
+                    plan.xn.ptr, m.router.w.ptr, mb.logits.ptr, ei, hid_router, hi, bias, ki, fl, m.route_scale,
+                    m.gu_t.ptr, m.dn_t.ptr, mb.gu_a.ptr, mb.dn_a.ptr, mb.wsel.ptr, si,
+                    mb.qq[0].ptr, mb.qq[1].ptr, ps_i, mb.dns.ptr, bg, bd, mb.route_cnt.ptr
+                ),
+            )?;
+        } else {
+            c.launch(fx.moe_router, ((m.e + 1).div_ceil(8) as u32, n as u32), 256, 0, kargs!(plan.xn.ptr, m.router.w.ptr, sgw, mb.logits.ptr, mb.sg.ptr, ni, ei, hid_router))?;
+            // a decode row sorts its keys with 512 threads (`hy_moe_select`)
+            c.launch(
+                fx.moe_select,
+                (1, 1),
+                if n == 1 && select512_on() { 512 } else { (32 * n.max(1)) as u32 },
+                0,
+                kargs!(
+                    mb.logits.ptr, bias, ni, ei, ki, fl, m.route_scale, m.gu_t.ptr, m.dn_t.ptr, mb.gu_a.ptr, mb.dn_a.ptr, mb.wsel.ptr, si,
+                    mb.qq[0].ptr, mb.qq[1].ptr, ps_i, mb.dns.ptr, hi, bg, bd
+                ),
+            )?;
+        }
         // Hy4-flash's prompt chunk: each slot its own rows only (`hy_moe_compact`)
         let compact = match (&mb.cmp, n > 1 && m.latent.is_some() && compact_on()) {
             (Some(cm), true) if m.k <= mb.k => Some(cm),
@@ -9637,9 +10521,13 @@ unsafe fn moe_routed(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &MoeBufs,
         // experts of one codec: that codec's launch
         // (an L4 under Maxwell's 4-bit experts: 8 warps a tile for either launch, or two
         // tiles a block for a decode row, moved nothing: 53.9–54.6 tok/s against 54.1)
-        let pick = |kd: Option<usize>| match kd {
-            Some(d) => fx.mmpk[nt_of(n)][t][1][d],
-            None => fx.mmp[nt_of(n)][t][1],
+        // every slot's gate/up and down: across Card 0 + P2P peers in parallel when `peer_exec` is active.
+        let ks = moe_ks();
+        let ks_idx = usize::from(ks == 16);
+        let threads = (32 * ks) as u32;
+        let pick = |fx_: &HFuncs, kd: Option<usize>| match kd {
+            Some(d) => fx_.mmpk[nt_of(n)][t][ks_idx][d],
+            None => fx_.mmp[nt_of(n)][t][ks_idx],
         };
         let (xp0, xp1) = match compact {
             Some((srow, _, _, cp)) => {
@@ -9649,15 +10537,104 @@ unsafe fn moe_routed(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &MoeBufs,
             }
             None => (xp0, xp1),
         };
+        let (q0, q1) = (mb.qq[0].ptr, mb.qq[1].ptr);
+        if !plan.peer_exec.is_empty() && m.stream.is_none() && peer_exec_on() {
+            if let (Some(c0_gu), Some(c0_dn)) = (&plan.c0_gu_a, &plan.c0_dn_a) {
+                let (c0_lo, c0_hi) = plan.c0_arena;
+                let (z64, zi) = (0u64, 0i32);
+                let ev_go = plan.peer_exec[0].ev_go;
+                let n_cards = 1 + plan.peer_exec.len();
+                let kd_c = |kd: Option<usize>| match kd {
+                    Some(0) => Some(0usize), // KD = 6 (q4tp)
+                    Some(4) => Some(1usize), // KD = 1 (q2tp)
+                    _ => None,
+                };
+                if let (Some(c0_cnt), Some(k0), Some(k1)) = (&plan.c0_act_cnt, kd_c(m.kd.0), kd_c(m.kd.1)) {
+                    if s_n <= 256 && n_cards <= 8 && moe_compact_c_on() {
+                        let mut pack = HyFilterPack::default();
+                        pack.c[0] = HyFilterCard { dst_gu: c0_gu.ptr, dst_dn: c0_dn.ptr, arena_lo: c0_lo, arena_hi: c0_hi, qq0_new: 0, qq1_new: 0, dst_cnt: c0_cnt.ptr };
+                        for (pi, pe) in plan.peer_exec.iter().enumerate() {
+                            pack.c[pi + 1] = HyFilterCard { dst_gu: pe.gu_a, dst_dn: pe.dn_a, arena_lo: pe.arena_lo, arena_hi: pe.arena_hi, qq0_new: pe.qq0, qq1_new: pe.qq1, dst_cnt: pe.act_cnt };
+                        }
+                        c.launch(fx.moe_filter_jobs_c, (n_cards as u32, 1), 256, 0, kargs!(mb.gu_a.ptr, mb.dn_a.ptr, pack, si, q0, q1, bg, bd))?;
+                        c.record_event(ev_go)?;
+                        let xp_copy = if compact.is_some() { n * m.k * ehid * 2 } else { n * xs * 2 };
+                        let n_u16 = (xp_copy / 2) as i32;
+                        let copy_grid = ((n_u16 as usize).div_ceil(8).div_ceil(256).clamp(1, 32) as u32, 1);
+                        let gu_cap = if n == 1 { 640u32 } else { 1280u32 };
+                        let dn_cap = if n == 1 { 320u32 } else { 640u32 };
+                        let gu_grid = ((s_n as u32 * bpg).min(gu_cap).max(1), 1);
+                        let dn_grid = ((s_n as u32 * bpd).min(dn_cap).max(1), 1);
+                        for pe in plan.peer_exec.iter() {
+                            pe.pc.current()?;
+                            pe.pc.wait_event(ev_go)?;
+                            let (p_xp0, p_xp1) = if xp_copy <= pe.xp_bytes {
+                                pe.pc.launch(pe.fx.copy_p2p_u16, copy_grid, 256, 0, kargs!(xp0, xp1, pe.xp0, pe.xp1, n_u16))?;
+                                (pe.xp0, pe.xp1)
+                            } else {
+                                (xp0, xp1)
+                            };
+                            pe.pc.launch(pe.fx.mmpkc[nt_of(n)][t][ks_idx][k0], gu_grid, threads, 0, kargs!(pe.gu_a, pe.act_cnt, bg, p_xp0, p_xp1, p_xp1, xs_i, ni, hi))?;
+                            pe.pc.launch(pe.fx.mmpkc[nt_of(n)][t][ks_idx][k1], dn_grid, threads, 0, kargs!(pe.dn_a, pe.act_cnt, bd, pe.qq0, pe.qq1, pe.qq1, ps_i, ni, inter_i))?;
+                            pe.pc.record_event(pe.ev_done)?;
+                        }
+                        c.current()?;
+                        if c0_lo < c0_hi {
+                            c.launch(fx.mmpkc[nt_of(n)][t][ks_idx][k0], gu_grid, threads, 0, kargs!(c0_gu.ptr, c0_cnt.ptr, bg, xp0, xp1, xp1, xs_i, ni, hi))?;
+                            moe_t(c, 2, &mut tm)?;
+                            c.launch(fx.mmpkc[nt_of(n)][t][ks_idx][k1], dn_grid, threads, 0, kargs!(c0_dn.ptr, c0_cnt.ptr, bd, q0, q1, q1, ps_i, ni, inter_i))?;
+                            moe_t(c, 3, &mut tm)?;
+                        }
+                        return Ok(true);
+                    }
+                }
+                if n_cards <= 8 {
+                    let mut pack = HyFilterPack::default();
+                    pack.c[0] = HyFilterCard { dst_gu: c0_gu.ptr, dst_dn: c0_dn.ptr, arena_lo: c0_lo, arena_hi: c0_hi, qq0_new: 0, qq1_new: 0, dst_cnt: 0 };
+                    for (pi, pe) in plan.peer_exec.iter().enumerate() {
+                        pack.c[pi + 1] = HyFilterCard { dst_gu: pe.gu_a, dst_dn: pe.dn_a, arena_lo: pe.arena_lo, arena_hi: pe.arena_hi, qq0_new: pe.qq0, qq1_new: pe.qq1, dst_cnt: 0 };
+                    }
+                    c.launch(fx.moe_filter_jobs_n, (n_cards as u32, 1), 256, 0, kargs!(mb.gu_a.ptr, mb.dn_a.ptr, pack, si, q0, q1, zi))?;
+                } else {
+                    c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(mb.gu_a.ptr, mb.dn_a.ptr, c0_gu.ptr, c0_dn.ptr, si, c0_lo, c0_hi, q0, q1, z64, z64, zi))?;
+                    for pe in plan.peer_exec.iter() {
+                        c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(mb.gu_a.ptr, mb.dn_a.ptr, pe.gu_a, pe.dn_a, si, pe.arena_lo, pe.arena_hi, q0, q1, pe.qq0, pe.qq1, zi))?;
+                    }
+                }
+                c.record_event(ev_go)?;
+                let xp_copy = if compact.is_some() { n * m.k * ehid * 2 } else { n * xs * 2 };
+                for pe in plan.peer_exec.iter() {
+                    pe.pc.current()?;
+                    pe.pc.wait_event(ev_go)?;
+                    let (p_xp0, p_xp1) = if xp_copy <= pe.xp_bytes {
+                        pe.pc.copy_from(pe.xp0, c, xp0, xp_copy)?;
+                        pe.pc.copy_from(pe.xp1, c, xp1, xp_copy)?;
+                        (pe.xp0, pe.xp1)
+                    } else {
+                        (xp0, xp1)
+                    };
+                    pe.pc.launch(pick(&pe.fx, m.kd.0), (s_n as u32 * bpg, 1), threads, 0, kargs!(pe.gu_a, si, p_xp0, p_xp1, p_xp1, xs_i, ni, hi))?;
+                    pe.pc.launch(pick(&pe.fx, m.kd.1), (s_n as u32 * bpd, 1), threads, 0, kargs!(pe.dn_a, si, pe.qq0, pe.qq1, pe.qq1, ps_i, ni, inter_i))?;
+                    pe.pc.record_event(pe.ev_done)?;
+                }
+                c.current()?;
+                if c0_lo < c0_hi {
+                    c.launch(pick(fx, m.kd.0), (s_n as u32 * bpg, 1), threads, 0, kargs!(c0_gu.ptr, si, xp0, xp1, xp1, xs_i, ni, hi))?;
+                    moe_t(c, 2, &mut tm)?;
+                    c.launch(pick(fx, m.kd.1), (s_n as u32 * bpd, 1), threads, 0, kargs!(c0_dn.ptr, si, q0, q1, q1, ps_i, ni, inter_i))?;
+                    moe_t(c, 3, &mut tm)?;
+                }
+                return Ok(true);
+            }
+        }
         // every slot's gate/up from the normed rows (or their latent)
-        c.launch(pick(m.kd.0), (s_n as u32 * bpg, 1), 32 * 16, 0, kargs!(mb.gu_a.ptr, si, xp0, xp1, xp1, xs_i, ni, hi))?;
+        c.launch(pick(fx, m.kd.0), (s_n as u32 * bpg, 1), threads, 0, kargs!(mb.gu_a.ptr, si, xp0, xp1, xp1, xs_i, ni, hi))?;
         moe_t(c, 2, &mut tm)?;
         // every slot's down from its own planes (the job's `xoff`)
-        let (q0, q1) = (mb.qq[0].ptr, mb.qq[1].ptr);
-        c.launch(pick(m.kd.1), (s_n as u32 * bpd, 1), 32 * 16, 0, kargs!(mb.dn_a.ptr, si, q0, q1, q1, ps_i, ni, inter_i))?;
+        c.launch(pick(fx, m.kd.1), (s_n as u32 * bpd, 1), threads, 0, kargs!(mb.dn_a.ptr, si, q0, q1, q1, ps_i, ni, inter_i))?;
         moe_t(c, 3, &mut tm)?;
     }
-    Ok(())
+    Ok(false)
 }
 
 /// A layer the prompt path has no kernels for (a routed FFN's sandwich, mHC
@@ -9701,9 +10678,17 @@ fn dsa_past(plan: &HPlan, end: usize) -> bool {
 /// Code on an RTX PRO 6000: the logits 25.9 → 13.7 us a launch, the routing
 /// 7.5 → 5.8). The norms sum the warps' partials in f64 by one thread: by every
 /// thread it was 4× the work at 1024 (8.9 → 26.8 us).
-fn row_threads(n: usize) -> u32 {
+fn row1k_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if n == 1 && *ON.get_or_init(|| std::env::var("CMF_HYB_ROW1K").as_deref() != Ok("0")) { 1024 } else { 256 }
+    *ON.get_or_init(|| std::env::var("CMF_HYB_ROW1K").as_deref() != Ok("0"))
+}
+
+fn row_threads(n: usize) -> u32 {
+    if n == 1 && row1k_on() { 1024 } else { 256 }
+}
+
+fn row_threads_few(n: usize) -> u32 {
+    if n <= 4 && row1k_on() { 1024 } else { 256 }
 }
 
 /// `CMF_HYB_SELECT512=0`: a decode row's experts by k warp-wide argmax
@@ -9745,6 +10730,23 @@ impl Drop for GraphRec {
 fn graphs_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_CUDA_GRAPH").as_deref() != Ok("0")) && !super::prof_on() && !KT_TOKEN.with(|k| k.get())
+}
+
+/// `CMF_HYB_HY4_GRAPH=0|1`: 4-GPU CUDA Graph capture for Hy4.1-flash (DSA + P2P peers).
+/// Default off on Volta (`sm_70`) where eager multi-stream launches beat cross-context graph replay.
+fn hy4_graph_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("CMF_HYB_HY4_GRAPH").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => super::cc_major() >= 8,
+    })
+}
+
+/// `CMF_HYB_MOE_COMPACT_C=0`: disable compact active-count multi-GPU MoE launches (`hy_mmpkc`).
+fn moe_compact_c_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_HYB_MOE_COMPACT_C").as_deref() != Ok("0"))
 }
 
 thread_local! {
@@ -10049,7 +11051,23 @@ unsafe fn run_small_inner(
         // a prompt read through this path a chunk at a time launches directly:
         // capturing a graph per chunk shape cost more than the chunk
         // (a streamed plan's host patches the jobs between the launches)
-        if !graphs_on() || DIRECT.with(|d| d.get()) || plan.stream.is_some() || plan.turns.is_some() || plan.dsa.is_some() || hy4_cap_armed() {
+        static GRAPH_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let try_multi_gpu_graph = plan.dsa.is_some() || !plan.peer_exec.is_empty();
+        let dsa_graph_ok = plan.dsa.is_none()
+            || (hy4_graph_on()
+                && bk.parts.is_empty()
+                && bk.dsa.iter().all(|d| d.is_none_or(|x| !x.mode))
+                && crate::hy4::picture_turns(&plan.invf, pos0..pos0 + n).is_none());
+        let peer_graph_ok = plan.peer_exec.is_empty() || hy4_graph_on();
+        let skip_graph = !graphs_on()
+            || DIRECT.with(|d| d.get())
+            || plan.stream.is_some()
+            || plan.turns.is_some()
+            || hy4_cap_armed()
+            || !dsa_graph_ok
+            || !peer_graph_ok
+            || (try_multi_gpu_graph && GRAPH_FAIL.load(Ordering::Relaxed));
+        if skip_graph {
             launch(c, plan, &bk, n, tape, plan.ci.ptr, plan.tab.ptr, taps)?;
             if head {
                 head_launch(c, plan, n)?;
@@ -10071,6 +11089,10 @@ unsafe fn run_small_inner(
         let mut sig: Vec<u64> = bk.layers.iter().flatten().copied().collect();
         sig.extend(bk.scratch);
         sig.push(bk.grid as u64);
+        sig.push(plan.peer_exec.len() as u64);
+        for dc in bk.dsa.iter().flatten() {
+            sig.extend([dc.lat, dc.ikc, dc.pooled, dc.sel, dc.nsel]);
+        }
         sig.extend(bk.far.iter().map(|&f| f as u64));
         sig.extend(bk.farp.iter().map(|&(m, sc, r)| (m as u64) << 33 | (sc.to_bits() as u64) << 1 | r as u64));
         sig.extend(taps.iter().flat_map(|&(tl, dst)| [tl as u64, dst]));
@@ -10085,13 +11107,27 @@ unsafe fn run_small_inner(
                 };
                 eprintln!("cuda hybrid: recording a graph for {n} rows (tape {tape}, head {head}): {why}");
             }
-            let exec = capture(c, || {
+            let cap_res = capture(c, || {
                 launch(c, plan, &bk, n, tape, plan.ci.ptr, plan.tab.ptr, taps)?;
                 if head {
                     head_launch(c, plan, n)?;
                 }
                 Ok(())
-            })?;
+            });
+            let exec = match cap_res {
+                Ok(ex) => ex,
+                Err(e) if try_multi_gpu_graph => {
+                    tracing::warn!("cuda hybrid graph capture unsupported, falling back to eager: {e}");
+                    GRAPH_FAIL.store(true, Ordering::Relaxed);
+                    let _ = c.current();
+                    launch(c, plan, &bk, n, tape, plan.ci.ptr, plan.tab.ptr, taps)?;
+                    if head {
+                        head_launch(c, plan, n)?;
+                    }
+                    return Ok(if head { rows } else { 0 });
+                }
+                Err(e) => return Err(e),
+            };
             st.hyb.graphs.insert(key, GraphRec { exec, sig });
         }
         let g = &st.hyb.graphs[&key];
@@ -11114,7 +12150,7 @@ pub(super) fn mem_report(c: &Ctx, st: &State, what: &str) {
 /// over its down, the mixture (and `dsh`, the shared expert's rows) added to
 /// `into` (h, or under mHC the zeroed product the merge takes).
 #[allow(clippy::too_many_arguments)]
-unsafe fn moe_grouped(c: &Ctx, st: &mut State, fx: &HFuncs, m: &MoeL, bh: u64, into: u64, dsh: u64, b: usize, hidden: usize, eps: f32, gemma_i: i32, norm: u64, layer: usize, lat: Option<(u64, usize)>) -> Res<()> {
+unsafe fn moe_grouped(c: &Ctx, st: &mut State, plan: &HPlan, fx: &HFuncs, m: &MoeL, bh: u64, into: u64, dsh: u64, b: usize, hidden: usize, eps: f32, gemma_i: i32, norm: u64, layer: usize, lat: Option<(u64, usize)>) -> Res<()> {
     let (e, k, inter) = (m.e, m.k, m.inter);
     if e > 1024 || k > 64 || inter % 32 != 0 {
         return Err(format!("a grouped routed FFN of {e} experts, top {k}, width {inter}"));
@@ -11126,6 +12162,8 @@ unsafe fn moe_grouped(c: &Ctx, st: &mut State, fx: &HFuncs, m: &MoeL, bh: u64, i
     // latent experts (Hy4-flash) read and write rows of their own width
     let ehid = lat.map_or(hidden, |l| l.1);
     let eh_i = ehid as i32;
+    let use_wmma = moe_wmma_on() && c.is_volta() && rmax == 32 && matches!(m.kd.0, Some(0 | 4)) && matches!(m.kd.1, Some(0 | 4));
+    let use_peers = !plan.peer_exec.is_empty() && m.stream.is_none() && peer_exec_on();
     let x32 = st.scr(c, "hb_mx32", b * hidden * 4)?;
     let logits = st.scr(c, "hb_mlog", b * e * 4)?;
     let sg = if m.sgw.is_some() { st.scr(c, "hb_msg", b * 4)? } else { 0 };
@@ -11134,13 +12172,22 @@ unsafe fn moe_grouped(c: &Ctx, st: &mut State, fx: &HFuncs, m: &MoeL, bh: u64, i
     let pos = st.scr(c, "hb_mpos", nk * 4)?;
     let src = st.scr(c, "hb_msrc", nk * 4)?;
     let xg0 = st.scr(c, "hb_mxg0", nk * ehid * 2)?;
-    let xg1 = st.scr(c, "hb_mxg1", nk * ehid * 2)?;
+    let xg1 = if use_wmma { 0 } else { st.scr(c, "hb_mxg1", nk * ehid * 2)? };
+    let xg_sc = if use_wmma { st.scr(c, "hb_mxgsc", (nk * ehid / 32).max(1) * 4)? } else { 0 };
     let qq0 = st.scr(c, "hb_mqq0", nk * inter * 2)?;
     let qq1 = st.scr(c, "hb_mqq1", nk * inter * 2)?;
+    let qq_f32 = if use_wmma { st.scr(c, "hb_mqqf", nk * inter * 4)? } else { 0 };
+    let qq_h1 = if use_wmma { st.scr(c, "hb_mqqh", nk * inter * 2)? } else { 0 };
+    let qq_sc = if use_wmma { st.scr(c, "hb_mqqsc", (nk * inter / 32).max(1) * 4)? } else { 0 };
     let ys = st.scr(c, "hb_mys", nk * ehid * 4)?;
     let gu_a = st.scr(c, "hb_mgua", jmax * std::mem::size_of::<HyJob>())?;
     let dn_a = st.scr(c, "hb_mdna", jmax * std::mem::size_of::<HyJob>())?;
-    let (gi, tb) = if rmax == 64 { (1usize, 1u32) } else { (0, 2) };
+    let (c0_gu_a, c0_dn_a) = if use_wmma || use_peers {
+        (st.scr(c, "hb_mc0gu", jmax * std::mem::size_of::<HyJob>())?, st.scr(c, "hb_mc0dn", jmax * std::mem::size_of::<HyJob>())?)
+    } else {
+        (0, 0)
+    };
+    let (gi, tb) = if use_wmma { (0usize, 1u32) } else if rmax == 64 { (1usize, 1u32) } else { (0, 2) };
     let (bpg, bpd) = (m.bpj_gu.div_ceil(tb), m.bpj_dn.div_ceil(tb));
     let (n_i, e_i, k_i, nk_i, rmax_i, jmax_i, inter_i) = (b as i32, e as i32, k as i32, nk as i32, rmax as i32, jmax as i32, inter as i32);
     let (bg_i, bd_i) = (bpg as i32, bpd as i32);
@@ -11192,12 +12239,90 @@ unsafe fn moe_grouped(c: &Ctx, st: &mut State, fx: &HFuncs, m: &MoeL, bh: u64, i
             0,
             kargs!(pidx, nk_i, k_i, e_i, rmax_i, jmax_i, m.gu_t.ptr, m.dn_t.ptr, gu_a, dn_a, pos, src, qq0, qq1, eh_i, inter_i, ys, bg_i, bd_i),
         )?;
-        let tot = (nk * ehid) as u64;
         let xe = lat.map_or(x32, |l| l.0);
-        c.launch(fx.moe_gather, (tot.div_ceil(256) as u32, 1), 256, 0, kargs!(xe, src, nk_i, eh_i, xg0, xg1, xg1))?;
-        let f = fx.mmp_g[gi];
-        c.launch(f, (jmax as u32 * bpg, 1), 32 * 8, 0, kargs!(gu_a, jmax_i, xg0, xg1, xg1, eh_i, rmax_i, eh_i))?;
-        c.launch(f, (jmax as u32 * bpd, 1), 32 * 8, 0, kargs!(dn_a, jmax_i, qq0, qq1, qq1, inter_i, rmax_i, inter_i))?;
+        if use_wmma && !use_peers {
+            let warps = nk * (ehid / 32);
+            c.launch(fx.moe_gather_h1, (warps.div_ceil(8) as u32, 1), 256, 0, kargs!(xe, src, nk_i, eh_i, xg0, xg_sc))?;
+        } else if !use_wmma {
+            let tot = (nk * ehid) as u64;
+            c.launch(fx.moe_gather, (tot.div_ceil(256) as u32, 1), 256, 0, kargs!(xe, src, nk_i, eh_i, xg0, xg1, xg1))?;
+        }
+        if use_peers {
+            let (c0_lo, c0_hi) = plan.c0_arena;
+            let f32_gu = use_wmma as i32;
+            let (c0_q0, c0_q1) = if use_wmma { (qq_f32, 0u64) } else { (0u64, 0u64) };
+            let ev_go = plan.peer_exec[0].ev_go;
+            // Ensure each peer's grouped scratch is big enough.
+            let mut p_ptrs = Vec::with_capacity(plan.peer_exec.len());
+            for pe in plan.peer_exec.iter() {
+                let mut pg = pe.grouped.lock().unwrap();
+                {
+                    let _on = super::CardGuard::enter(pe.pc);
+                    pg.ensure(jmax, b, nk, ehid, inter, use_wmma)?;
+                }
+                p_ptrs.push((pg.gu_a, pg.dn_a, pg.xe, pg.src, pg.xg0, pg.xg_sc, pg.qq0, pg.qq1, pg.qq_h1, pg.qq_sc));
+                drop(pg);
+            }
+            let n_cards = 1 + plan.peer_exec.len();
+            if n_cards <= 8 {
+                let mut pack = HyFilterPack::default();
+                pack.c[0] = HyFilterCard { dst_gu: c0_gu_a, dst_dn: c0_dn_a, arena_lo: c0_lo, arena_hi: c0_hi, qq0_new: c0_q0, qq1_new: c0_q1, dst_cnt: 0 };
+                for (pi, pe) in plan.peer_exec.iter().enumerate() {
+                    let pt = p_ptrs[pi];
+                    pack.c[pi + 1] = HyFilterCard { dst_gu: pt.0, dst_dn: pt.1, arena_lo: pe.arena_lo, arena_hi: pe.arena_hi, qq0_new: pt.6, qq1_new: pt.7, dst_cnt: 0 };
+                }
+                c.launch(fx.moe_filter_jobs_n, (n_cards as u32, 1), 256, 0, kargs!(gu_a, dn_a, pack, jmax_i, qq0, qq1, f32_gu))?;
+            } else {
+                c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(gu_a, dn_a, c0_gu_a, c0_dn_a, jmax_i, c0_lo, c0_hi, qq0, qq1, c0_q0, c0_q1, f32_gu))?;
+                for (pe, pt) in plan.peer_exec.iter().zip(&p_ptrs) {
+                    c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(gu_a, dn_a, pt.0, pt.1, jmax_i, pe.arena_lo, pe.arena_hi, qq0, qq1, pt.6, pt.7, f32_gu))?;
+                }
+            }
+            c.record_event(ev_go)?;
+            for (pe, &(p_gu, p_dn, p_xe, p_src, p_xg0, p_xgsc, p_q0, p_q1, p_h1, p_sc)) in plan.peer_exec.iter().zip(&p_ptrs) {
+                pe.pc.current()?;
+                pe.pc.wait_event(ev_go)?;
+                if use_wmma {
+                    pe.pc.copy_from(p_xe, c, xe, b * ehid * 4)?;
+                    pe.pc.copy_from(p_src, c, src, nk * 4)?;
+                    pe.pc.launch(pe.fx.moe_gather_h1_jobs, (jmax as u32, 1), 256, 0, kargs!(p_gu, jmax_i, p_xe, p_src, p_xg0, p_xgsc, eh_i))?;
+                    pe.pc.launch(pe.fx.q24_wmma_g, (jmax as u32 * bpg, 1), 256, 0, kargs!(p_gu, jmax_i, p_xg0, p_xgsc, eh_i, rmax_i, eh_i, bg_i))?;
+                    pe.pc.launch(pe.fx.f32_to_h1_jobs, (jmax as u32, 1), 256, 0, kargs!(p_dn, jmax_i, p_q0, p_h1, p_sc, inter_i))?;
+                    pe.pc.launch(pe.fx.q24_wmma_g, (jmax as u32 * bpd, 1), 256, 0, kargs!(p_dn, jmax_i, p_h1, p_sc, inter_i, rmax_i, inter_i, bd_i))?;
+                } else {
+                    let f = pe.fx.mmp_g[gi];
+                    pe.pc.launch(f, (jmax as u32 * bpg, 1), 32 * 8, 0, kargs!(p_gu, jmax_i, xg0, xg1, xg1, eh_i, rmax_i, eh_i))?;
+                    pe.pc.launch(f, (jmax as u32 * bpd, 1), 32 * 8, 0, kargs!(p_dn, jmax_i, p_q0, p_q1, p_q1, inter_i, rmax_i, inter_i))?;
+                }
+                pe.pc.record_event(pe.ev_done)?;
+            }
+            c.current()?;
+            if c0_lo < c0_hi {
+                if use_wmma {
+                    c.launch(fx.moe_gather_h1_jobs, (jmax as u32, 1), 256, 0, kargs!(c0_gu_a, jmax_i, xe, src, xg0, xg_sc, eh_i))?;
+                    c.launch(fx.q24_wmma_g, (jmax as u32 * bpg, 1), 256, 0, kargs!(c0_gu_a, jmax_i, xg0, xg_sc, eh_i, rmax_i, eh_i, bg_i))?;
+                    c.launch(fx.f32_to_h1_jobs, (jmax as u32, 1), 256, 0, kargs!(c0_dn_a, jmax_i, qq_f32, qq_h1, qq_sc, inter_i))?;
+                    c.launch(fx.q24_wmma_g, (jmax as u32 * bpd, 1), 256, 0, kargs!(c0_dn_a, jmax_i, qq_h1, qq_sc, inter_i, rmax_i, inter_i, bd_i))?;
+                } else {
+                    let f = fx.mmp_g[gi];
+                    c.launch(f, (jmax as u32 * bpg, 1), 32 * 8, 0, kargs!(c0_gu_a, jmax_i, xg0, xg1, xg1, eh_i, rmax_i, eh_i))?;
+                    c.launch(f, (jmax as u32 * bpd, 1), 32 * 8, 0, kargs!(c0_dn_a, jmax_i, qq0, qq1, qq1, inter_i, rmax_i, inter_i))?;
+                }
+            }
+            for pe in plan.peer_exec.iter() {
+                c.wait_event(pe.ev_done)?;
+            }
+        } else if use_wmma {
+            let (lo0, hi0, one_i) = (0u64, u64::MAX, 1i32);
+            c.launch(fx.moe_filter_jobs, (1, 1), 256, 0, kargs!(gu_a, dn_a, c0_gu_a, c0_dn_a, jmax_i, lo0, hi0, qq0, qq1, qq_f32, nul, one_i))?;
+            c.launch(fx.q24_wmma_g, (jmax as u32 * bpg, 1), 256, 0, kargs!(c0_gu_a, jmax_i, xg0, xg_sc, eh_i, rmax_i, eh_i, bg_i))?;
+            c.launch(fx.f32_to_h1_jobs, (jmax as u32, 1), 256, 0, kargs!(c0_dn_a, jmax_i, qq_f32, qq_h1, qq_sc, inter_i))?;
+            c.launch(fx.q24_wmma_g, (jmax as u32 * bpd, 1), 256, 0, kargs!(c0_dn_a, jmax_i, qq_h1, qq_sc, inter_i, rmax_i, inter_i, bd_i))?;
+        } else {
+            let f = fx.mmp_g[gi];
+            c.launch(f, (jmax as u32 * bpg, 1), 32 * 8, 0, kargs!(gu_a, jmax_i, xg0, xg1, xg1, eh_i, rmax_i, eh_i))?;
+            c.launch(f, (jmax as u32 * bpd, 1), 32 * 8, 0, kargs!(dn_a, jmax_i, qq0, qq1, qq1, inter_i, rmax_i, inter_i))?;
+        }
         let gated_i = (m.gated && sg != 0) as i32;
         c.launch(fx.moe_gcombine, (ehid.div_ceil(256) as u32, b as u32), 256, 0, kargs!(into, ys, pos, pwt, dsh, sg, gated_i, n_i, k_i, eh_i))?;
     }
@@ -12178,7 +13303,7 @@ unsafe fn big(
             mul(&lt._mats.0, bxn, lx, lt.dim, 1.0, 0.0)?;
             unsafe {
                 cu::memset_d8_async(acc, 0, n * 4, c.stream).map_err(derr)?;
-                moe_grouped(c, st, fx, m, bh, acc, 0, b, hidden, eps, gemma_i, pl.post_norm.ptr, layer_base + li, Some((lx, lt.dim)))?;
+                moe_grouped(c, st, plan, fx, m, bh, acc, 0, b, hidden, eps, gemma_i, pl.post_norm.ptr, layer_base + li, Some((lx, lt.dim)))?;
                 let n64 = n as u64;
                 c.launch(fx.to_half, (n.div_ceil(256) as u32, 1), 256, 0, kargs!(acc, ach, n64))?;
             }
@@ -12195,7 +13320,7 @@ unsafe fn big(
                 }
                 None => bh,
             };
-            unsafe { moe_grouped(c, st, fx, m, bh, into, dsh, b, hidden, eps, gemma_i, pl.post_norm.ptr, layer_base + li, None)? };
+            unsafe { moe_grouped(c, st, plan, fx, m, bh, into, dsh, b, hidden, eps, gemma_i, pl.post_norm.ptr, layer_base + li, None)? };
             if let Some((mm, mp, r)) = mh {
                 unsafe { mhc_out(c, fx, hidden, mm, mp, r, true, b, pl.ffn_out.as_deref().map(|w| (w, eps)))? };
             }
