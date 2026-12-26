@@ -16636,9 +16636,11 @@ fn qwen3_tts_say(
     let frames = match std::env::var("CMF_QTTS_CODES_IN") {
         Ok(f) => serde_json::from_slice::<Vec<Vec<u32>>>(&std::fs::read(&f)?)?,
         Err(_) => {
+            serve_settings::tell_the_stage("loading");
             let mut pipeline = Pipeline::from_model(&model, SamplerConfig::default())?;
             let mut cp = qt::CodePredictor::from_model(&model, &cfg, pool.clone()).map_err(anyhow::Error::msg)?;
             let req = qt::Request { text, language: lang, speaker: &speaker, seed, max_frames: None, temperature };
+            serve_settings::tell_the_stage("generating");
             qt::generate(&mut pipeline, &cfg, &model, &mut cp, &req, pool.as_deref()).map_err(anyhow::Error::msg)?.frames
         }
     };
@@ -16647,9 +16649,11 @@ fn qwen3_tts_say(
         std::fs::write(&f, serde_json::to_vec(&frames)?)?;
     }
     let t1 = std::time::Instant::now();
+    serve_settings::tell_the_stage("decoding");
     let codec = qt::Codec::from_model(&model, &cfg, pool).map_err(anyhow::Error::msg)?;
     let wav = codec.decode(&frames);
     let t_dec = t1.elapsed().as_secs_f64();
+    serve_settings::tell_the_stage("saving");
     cortiq_engine::lfm3_speech::write_wav(std::path::Path::new(out), &wav, qt::SAMPLE_RATE)?;
     let secs = wav.len() as f64 / qt::SAMPLE_RATE as f64;
     println!("✓ wrote {out} ({secs:.2}s, {} Hz, {} frames, speaker {speaker})", qt::SAMPLE_RATE, frames.len());
@@ -16699,6 +16703,7 @@ fn omnivoice_say(model: Arc<CmfModel>, text: &str, o: &OmniSay, out: &str) -> an
         generation.postprocess = false;
     }
     let t0 = std::time::Instant::now();
+    serve_settings::tell_the_stage("loading");
     let codec = ov::Codec::from_model(&model, &cfg, pool.clone()).map_err(anyhow::Error::msg)?;
     let voice = match (o.ref_audio, std::env::var("CMF_OV_REF_CODES").ok()) {
         (_, Some(f)) => {
@@ -16724,6 +16729,7 @@ fn omnivoice_say(model: Arc<CmfModel>, text: &str, o: &OmniSay, out: &str) -> an
         Err(_) => {
             let pipeline = Pipeline::from_model(&model, SamplerConfig::default())?;
             let req = ov::Request { text, language: o.lang, instruct: o.instruct, voice: voice.as_ref(), duration: o.duration, speed: o.speed, generation: generation.clone() };
+            serve_settings::tell_the_stage("generating");
             ov::generate_chunks(&pipeline, &model, &cfg, &req, pool.as_deref()).map_err(anyhow::Error::msg)?
         }
     };
@@ -16732,6 +16738,7 @@ fn omnivoice_say(model: Arc<CmfModel>, text: &str, o: &OmniSay, out: &str) -> an
         std::fs::write(&f, serde_json::to_vec(&chunks[0])?)?;
     }
     let t1 = std::time::Instant::now();
+    serve_settings::tell_the_stage("decoding");
     let pieces: Vec<Vec<f32>> = chunks.iter().map(|c| codec.decode(c)).collect();
     let raw = ov::cross_fade(&pieces, rate);
     let codes: usize = chunks.iter().map(|c| c.first().map_or(0, |b| b.len())).sum();
@@ -16740,6 +16747,7 @@ fn omnivoice_say(model: Arc<CmfModel>, text: &str, o: &OmniSay, out: &str) -> an
     }
     let wav = ov::post_process(&raw, rate, voice.as_ref().map(|v| v.rms), generation.postprocess);
     let t_dec = t1.elapsed().as_secs_f64();
+    serve_settings::tell_the_stage("saving");
     cortiq_engine::lfm3_speech::write_wav(std::path::Path::new(out), &wav, rate as u32)?;
     let secs = wav.len() as f64 / rate as f64;
     println!("✓ wrote {out} ({secs:.2}s, {rate} Hz, {} frames in {} chunk(s), {} steps)", codes, chunks.len(), generation.steps);

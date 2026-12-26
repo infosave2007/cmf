@@ -16,6 +16,7 @@
 pub mod alone;
 pub mod jobs;
 pub mod makers;
+pub mod resources;
 pub mod shelf;
 pub mod splat;
 
@@ -211,11 +212,12 @@ fn describe(studio: &Studio) -> Value {
                 v["file"] = json!(m.file);
                 v["name"] = json!(crate::model_id_of(&m.file));
                 v["bytes"] = json!(m.bytes);
+                v["memory"] = json!(resources::estimate_spec(r.kind, m.bytes));
                 v
             })
         })
         .collect();
-    let mut v = json!({"makers": makers, "running": studio.running()});
+    let mut v = json!({"makers": makers, "running": studio.running(), "resources": resources::snapshot()});
     if let Some(i) = &studio.inner {
         v["player"] = json!(i.jobs.has_ffmpeg());
         v["kept"] = json!(i.config.keep);
@@ -337,9 +339,13 @@ async fn cancel(State(st): State<Arc<Studio>>, headers: HeaderMap, Of(id): Of<St
     if foreign(&headers) {
         return refuse(StatusCode::FORBIDDEN, "a page of another site may not stop jobs here");
     }
-    match st.inner.as_ref().is_some_and(|i| i.jobs.cancel(&id)) {
-        true => Json(json!({"cancelled": id})).into_response(),
-        false => refuse(StatusCode::NOT_FOUND, "no such job"),
+    match st.inner.as_ref().and_then(|i| i.jobs.cancel(&id)) {
+        Some(report) => {
+            let mut v = json!(report);
+            v["cancelled"] = json!(id);
+            Json(v).into_response()
+        }
+        None => refuse(StatusCode::NOT_FOUND, "no such job"),
     }
 }
 

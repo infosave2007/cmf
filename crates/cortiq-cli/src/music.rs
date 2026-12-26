@@ -58,6 +58,7 @@ pub fn cmd_music(
     out: &str,
 ) -> anyhow::Result<()> {
     let t0 = std::time::Instant::now();
+    crate::serve_settings::tell_the_stage("loading");
     // The three stacks are the only work on the card: on CUDA the DiT's
     // planes (9.7 GB) and the depth decoder's stay cached between steps.
     cortiq_engine::gpu::planes_may_grow(true);
@@ -116,6 +117,7 @@ pub fn cmd_music(
     eprintln!();
 
     let t_dn = t0.elapsed().as_secs_f32();
+    crate::serve_settings::tell_the_stage("decoding");
     let dav = Music3Dav::from_cmf(&model).map_err(|e| anyhow!("vocoder: {e}"))?;
     // The vocoder is 30 convolutions over 512x the latent length; giving
     // it the pool is the difference between seconds and minutes.
@@ -145,6 +147,7 @@ pub fn cmd_music(
         planar[i] = c[0];
         planar[samples + i] = c[1];
     }
+    crate::serve_settings::tell_the_stage("saving");
     let wav = crate::avout::wav_bytes(&planar, samples, Music3Dav::SAMPLE_RATE);
     std::fs::write(out, &wav).with_context(|| out.to_string())?;
     let secs = samples as f32 / Music3Dav::SAMPLE_RATE as f32;
