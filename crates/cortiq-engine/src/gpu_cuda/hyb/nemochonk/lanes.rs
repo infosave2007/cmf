@@ -77,6 +77,19 @@ impl<'a> Lane<'a> {
 }
 
 impl Dev {
+    /// Only the last NMAX rows' worth of space before lat_f is needed in a
+    /// check. Keep the DMA short even when the prompt buffers have 2048 rows.
+    /// The down projection always targets the same lat_f address.
+    pub(super) fn check_lane(&self, cfg: &Cfg) -> Lane<'_> {
+        let mut ln = self.lane();
+        let (_, w, lat, ..) = cpu_stage_offsets(NMAX, cfg);
+        debug_assert!(ln.stage_rows >= NMAX && ln.lat_f >= ln.pidx + lat as u64);
+        ln.pidx = ln.lat_f - lat as u64;
+        ln.pwt = ln.pidx + w as u64;
+        ln.stage_rows = NMAX;
+        ln
+    }
+
     /// The lane of a pass by itself, the first of two.
     pub(super) fn lane(&self) -> Lane<'_> {
         Lane {
@@ -136,7 +149,8 @@ impl Second {
         let f4 = |n: usize| Buf::new(n.max(16) * 4);
         let h2 = |n: usize| -> Res<[Buf; 2]> { Ok([Buf::new(n.max(16) * 2 + 64)?, Buf::new(n.max(16) * 2 + 64)?]) };
         let (dim, lat, top_k) = (cfg.dim, cfg.latent_dim, cfg.top_k);
-        let (lat_f, sh_p, sh_out) = (f4(NMAX * lat)?, h2(NMAX * cfg.exp_hidden_dim)?, f4(NMAX * dim)?);
+        let (pidx, pwt, lat_f) = route_buffers(NMAX, cfg)?;
+        let (sh_p, sh_out) = (h2(NMAX * cfg.exp_hidden_dim)?, f4(NMAX * dim)?);
         let mut sets = Vec::with_capacity(d.layers.len());
         for l in &d.layers {
             let FfnD::Moe(m) = &l.ffn else {
@@ -156,8 +170,8 @@ impl Second {
         Ok(Self {
             streams: f4(NMAX * cfg.num_residuals * dim)?,
             xp: h2(NMAX * dim)?,
-            pidx: f4(NMAX * top_k)?,
-            pwt: f4(NMAX * top_k)?,
+            pidx,
+            pwt,
             lat_p: h2(NMAX * lat)?,
             y2: f4(NMAX * top_k * lat)?,
             dec_pos: f4(NMAX * top_k)?,
@@ -349,7 +363,7 @@ pub(super) unsafe fn take_turns(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, s
     let (first, rest) = segs.split_at(cut);
     let row = rest[0].row;
     let rest: Vec<Seg> = rest.iter().map(|s| Seg { row: s.row - row, ..*s }).collect();
-    let lanes = [(Lane { two: true, ..d.lane() }, first), (second.lane(d, row, cut), &rest[..])];
+    let lanes = [(Lane { two: true, ..d.check_lane(cfg) }, first), (second.lane(d, row, cut), &rest[..])];
     let _idle = d.host.as_ref().map(Idle);
     let mut tp = std::time::Instant::now();
     let mut launch = |i: usize, from: usize| {

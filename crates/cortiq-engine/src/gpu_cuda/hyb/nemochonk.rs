@@ -780,6 +780,8 @@ struct Fx {
     span_acc: cs::CUfunction,
     span_norm: cs::CUfunction,
     argmax_rows: cs::CUfunction,
+    argmax_parts: cs::CUfunction,
+    argmax_finish: cs::CUfunction,
     pick_chance: cs::CUfunction,
     copy_rows_2d: cs::CUfunction,
     q4tp_wmma: cs::CUfunction,
@@ -2669,6 +2671,8 @@ fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         span_acc: func(module, "nc_span_acc")?,
         span_norm: func(module, "nc_span_norm")?,
         argmax_rows: func(module, "nc_argmax_rows")?,
+        argmax_parts: func(module, "nc_argmax_parts")?,
+        argmax_finish: func(module, "nc_argmax_finish")?,
         pick_chance: func(module, "nc_pick_chance")?,
         copy_rows_2d: func(module, "nc_copy_rows_2d")?,
         q4tp_wmma: func(module, "nc_q4tp_wmma_8")?,
@@ -3073,13 +3077,11 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     // FFN / MoE scratch
     let dh = f4(rows * max_ffn)?;
     let dh_p = [h2(rows * max_ffn)?, h2(rows * max_ffn)?];
-    let lat_f = f4(rows * lat_dim)?;
+    let (pidx, pwt, lat_f) = route_buffers(rows, cfg)?;
     let lat_p = [h2(rows * lat_dim)?, h2(rows * lat_dim)?];
     let lg = f4(rows * num_experts)?;
     let dec_nk = NMAX * top_k;
     let hj = std::mem::size_of::<HyJob>();
-    let pidx = f4(rows * top_k)?;
-    let pwt = f4(rows * top_k)?;
     let w1_act = Buf::new(dec_nk.max(1) * hj + 64)?;
     let w2_act = Buf::new(dec_nk.max(1) * hj + 64)?;
     let nk_buf = if big_on { span::expert_rows(rows) * top_k } else { dec_nk };
@@ -3095,7 +3097,8 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     let dec_pos = f4(dec_nk)?;
     let dec_src = f4(dec_nk)?;
     let dec_xg = [h2(dec_nk * lat_dim)?, h2(dec_nk * lat_dim + dec_nk * lat_dim / 16)?];
-    let argmax_ids = f4(2 * NMAX)?;
+    // IDs and probabilities first; then one aligned (score, ID) pair per tile and row.
+    let argmax_ids = f4(2 * NMAX * (1 + argmax_parts(vocab)))?;
 
     let fin = f4(rows * dim)?;
     let fin_p = [h2(rows * dim)?, h2(rows * dim)?];
@@ -4847,21 +4850,28 @@ fn cpu_stage_bytes(rows: usize, cfg: &Cfg) -> usize {
     cpu_stage_offsets(rows, cfg).4 + 256
 }
 
-/// Queue async DtoH copies of router picks and latent input into pinned `cpu_stage` and record `ev_cpu`.
+/// One allocation in the host stage's order. The picks own the allocation;
+/// weights and latent rows are views with the same lifetime on each lane.
+fn route_buffers(rows: usize, cfg: &Cfg) -> Res<(Buf, Buf, Buf)> {
+    let (_, weights, lat, end, _) = cpu_stage_offsets(rows, cfg);
+    let pidx = Buf::new(end)?;
+    let pwt = pidx.view(weights, lat - weights);
+    let lat_f = pidx.view(lat, end - lat);
+    Ok((pidx, pwt, lat_f))
+}
+
+/// One payload DMA per layer plus the readiness word. The host still
+/// checks the event before using any part of the payload.
 fn enqueue_cpu_overflow_inputs(c: &Ctx, ln: &Lane, cfg: &Cfg, n: usize) -> Res<bool> {
     if n <= ln.stage_rows
         && let Some(st) = ln.stage
     {
-        let nk = n * cfg.top_k;
-        let lat_dim = cfg.latent_dim;
-        let (pidx_off, pwt_off, lat_off, _, last_off) = cpu_stage_offsets(ln.stage_rows, cfg);
+        let (_, w, lat, _, last_off) = cpu_stage_offsets(ln.stage_rows, cfg);
+        debug_assert_eq!(ln.pidx + w as u64, ln.pwt);
+        debug_assert_eq!(ln.pidx + lat as u64, ln.lat_f);
         unsafe {
-            let p_buf = st.host_mut(pidx_off, nk * 4).ok_or("cpu_stage pidx")?;
-            let w_buf = st.host_mut(pwt_off, nk * 4).ok_or("cpu_stage pwt")?;
-            let l_buf = st.host_mut(lat_off, n * lat_dim * 4).ok_or("cpu_stage lat")?;
-            get_async(p_buf, ln.pidx, c.stream)?;
-            get_async(w_buf, ln.pwt, c.stream)?;
-            get_async(l_buf, ln.lat_f, c.stream)?;
+            let bytes = lat + n * cfg.latent_dim * 4;
+            get_async(st.host_mut(0, bytes).ok_or("cpu_stage payload")?, ln.pidx, c.stream)?;
             // an expert's number takes the place of what is none: see `Lane::arrived`
             let last = st.host_mut(last_off, 4).ok_or("cpu_stage last")?;
             last.fill(0xFF);
@@ -6917,8 +6927,9 @@ unsafe fn launch_grouped_experts(
     let volta = wmma_on() && c.is_volta() && kd == (Some(0), Some(0));
     if volta && exp_dim % 32 == 0 {
         debug_assert!(n <= 16); // four source token ids packed in each W1 job
-        // Volta's tensor cores over FP16 planes; an expert picked by more than four rows is two jobs.
-        // V100, 4 experts of 7168 x 1536 and back, us: 48 + 55, the FP32 sums 65 + 65
+        // For Volta the group kernel stores a local job count in src[0].
+        // Up to 4 W1 and 8 W2 jobs at a time (896 and 768 blocks for 7168 x
+        // 1536); a skewed routing takes more passes without a host round trip.
         let (xsc, qsc) = (b.xg[1].ptr + (nk * lat_dim * 2) as u64, b.qp[1].ptr + (nk * exp_dim * 2) as u64);
         let (bpj1, bpj2) = (exp_dim / 32, lat_dim.div_ceil(16));
         let rmax = 4i32;
@@ -6933,17 +6944,17 @@ unsafe fn launch_grouped_experts(
             )?;
             c.launch(
                 fx.q4_wmma[0],
-                (bpj1 as u32, nk as u32),
+                (bpj1 as u32, nk.min(4) as u32),
                 128,
                 0,
-                kargs!(b.act[0].ptr, nk_i, b.xg[0].ptr, b.xg[1].ptr, xsc, lat_i, rmax, lat_i),
+                kargs!(b.act[0].ptr, b.src.ptr, b.xg[0].ptr, b.xg[1].ptr, xsc, lat_i, rmax, lat_i),
             )?;
             return c.launch(
                 fx.q4_wmma[1],
-                (bpj2 as u32, nk as u32),
+                (bpj2 as u32, nk.min(8) as u32),
                 128,
                 0,
-                kargs!(b.act[1].ptr, nk_i, b.qp[0].ptr, b.qp[1].ptr, qsc, exp_i, rmax, exp_i),
+                kargs!(b.act[1].ptr, b.src.ptr, b.qp[0].ptr, b.qp[1].ptr, qsc, exp_i, rmax, exp_i),
             );
         }
     }
@@ -7749,6 +7760,13 @@ unsafe fn go(
                 let k_dim = cfg.gdp_qk_heads * cfg.gdp_nh * cfg.gdp_qk_hd;
                 let v_dim = cfg.gdp_v_heads * cfg.gdp_nh * cfg.gdp_v_hd;
                 let o_dim = cfg.gdp_v_heads * cfg.gdp_v_hd;
+                // A check writes its replay tape as it goes. The projection covers this whole
+                // lane; the convolution below records each conversation at its own row in it.
+                let tape = g.spec.as_ref().filter(|_| record_tape);
+                let lane = |b: &Buf, width: usize| b.ptr + (ln.row * width * 4) as u64;
+                let (decay, beta) = tape.map_or((d.decay_raw.ptr, d.beta_raw.ptr), |sp| {
+                    (lane(&sp.tape_decay, cfg.gdp_v_heads), lane(&sp.tape_beta, cfg.gdp_v_heads * cfg.gdp_nh))
+                });
                 unsafe {
                     let (vh_i, bnh_i) = (
                         cfg.gdp_v_heads as i32,
@@ -7767,8 +7785,8 @@ unsafe fn go(
                                 bnh_i,
                                 dim_i,
                                 d.x.ptr,
-                                d.decay_raw.ptr,
-                                d.beta_raw.ptr,
+                                decay,
+                                beta,
                                 n_i
                             ),
                         )
@@ -7781,18 +7799,6 @@ unsafe fn go(
                     }
                 }
                 st(c, 1, is_big, tp)?;
-                if record_tape
-                    && let Some(sp) = &g.spec
-                {
-                    let tape = |b: &Buf, width: usize| b.ptr + (ln.row * width * 4) as u64;
-                    unsafe {
-                        cu::memcpy_dtod_async(tape(&sp.tape_q, q_dim), d.q_f.ptr, n * q_dim * 4, c.stream).map_err(derr)?;
-                        cu::memcpy_dtod_async(tape(&sp.tape_k, k_dim), d.k_f.ptr, n * k_dim * 4, c.stream).map_err(derr)?;
-                        cu::memcpy_dtod_async(tape(&sp.tape_v, v_dim), d.v_f.ptr, n * v_dim * 4, c.stream).map_err(derr)?;
-                        cu::memcpy_dtod_async(tape(&sp.tape_decay, cfg.gdp_v_heads), d.decay_raw.ptr, n * cfg.gdp_v_heads * 4, c.stream).map_err(derr)?;
-                        cu::memcpy_dtod_async(tape(&sp.tape_beta, cfg.gdp_v_heads * cfg.gdp_nh), d.beta_raw.ptr, n * cfg.gdp_v_heads * cfg.gdp_nh * 4, c.stream).map_err(derr)?;
-                    }
-                }
                 if !route_first() {
                     ov_state = start_route(c, d, ln, li, &l.ffn, &l_cpu.ffn, cfg, &sc_planes, n, is_big, tp)?;
                 }
@@ -7805,8 +7811,13 @@ unsafe fn go(
                     let (hist, s_len) = (cfg.gdp_conv_k.saturating_sub(1), cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd);
                     for sg in segs {
                     // where the rows of this conversation begin, and its own state
-                    let at = |b: &Buf, width: usize| b.ptr + (sg.row * width * 4) as u64;
+                    let row = |ptr: u64, width: usize| ptr + (sg.row * width * 4) as u64;
+                    let at = |b: &Buf, width: usize| row(b.ptr, width);
                     let own = |b: &Buf, len: usize| b.ptr + (sg.seat * len * 4) as u64;
+                    let (tq, tk, tv) = tape.map_or((nul, nul, nul), |sp| {
+                        let save = |b: &Buf, width: usize| row(lane(b, width), width);
+                        (save(&sp.tape_q, q_dim), save(&sp.tape_k, k_dim), save(&sp.tape_v, v_dim))
+                    });
                     let n_i = sg.n as i32;
                     c.launch(
                         f.gdp_conv_silu_qkv,
@@ -7830,7 +7841,10 @@ unsafe fn go(
                             at(&d.vc_f, v_dim),
                             vd_i,
                             n_i,
-                            ck_i
+                            ck_i,
+                            tq,
+                            tk,
+                            tv
                         ),
                     )?;
 
@@ -7859,8 +7873,8 @@ unsafe fn go(
                             at(&d.kc_f, k_dim),
                             at(&d.vc_f, v_dim),
                             at(&d.gate_f, o_dim),
-                            at(&d.decay_raw, cfg.gdp_v_heads),
-                            at(&d.beta_raw, cfg.gdp_v_heads * cfg.gdp_nh),
+                            row(decay, cfg.gdp_v_heads),
+                            row(beta, cfg.gdp_v_heads * cfg.gdp_nh),
                             g.a_log.ptr,
                             g.dt_bias.ptr,
                             g.o_norm.ptr,
@@ -8633,7 +8647,7 @@ unsafe fn run_step(
     if let Some(cut) = lanes::cut(d, segs).filter(|_| grid.is_none() && want_logits && all_logits) {
         return unsafe { lanes::take_turns(c, d, layers_cpu, cfg, segs, cut, record_tape) };
     }
-    let ln = &d.lane();
+    let ln = &if n <= NMAX { d.check_lane(cfg) } else { d.lane() };
     let _idle = d.host.as_ref().map(lanes::Idle);
     unsafe { go(c, d, ln, layers_cpu, cfg, segs, grid, record_tape, 0, &mut tp)? };
     if want_logits {
@@ -8678,6 +8692,26 @@ unsafe fn last_norm(c: &Ctx, d: &Dev, cfg: &Cfg, streams: u64, row0: usize, out_
         }
     }
     Ok(())
+}
+
+/// Large vocabularies would otherwise leave just one SM busy per row.
+fn argmax_parts(vocab: usize) -> usize {
+    if vocab >= 65536 { vocab.div_ceil(2048) } else { 0 }
+}
+
+/// Greedy picks for the same logits in both the draft and verification paths.
+unsafe fn argmax(c: &Ctx, d: &Dev, n: usize) -> Res<()> {
+    let count = argmax_parts(d.vocab);
+    let ids = d.argmax_ids.ptr;
+    let rows = n as u32;
+    unsafe {
+        if count == 0 {
+            return c.launch(d.fx.argmax_rows, (rows, 1), 1024, 0, kargs!(d.logits.ptr, ids, n as i32, d.vocab as i32));
+        }
+        let parts = ids + (NMAX * 8) as u64;
+        c.launch(d.fx.argmax_parts, (count as u32, rows), 256, 0, kargs!(d.logits.ptr, parts, d.vocab as i32))?;
+        c.launch(d.fx.argmax_finish, (rows, 1), 128, 0, kargs!(parts, ids, count as i32))
+    }
 }
 
 /// `n` rows of [`last_norm`] through the head, into `d.logits`.
@@ -9402,7 +9436,10 @@ unsafe fn restore_gdp_prefix(c: &Ctx, d: &Dev, cfg: &Cfg, sg: &Seg, at: usize, k
                             d.vc_f.ptr,
                             vd_i,
                             keep_i,
-                            ck_i
+                            ck_i,
+                            nul,
+                            nul,
+                            nul
                         ),
                     )?;
                     c.launch(
@@ -9735,7 +9772,7 @@ impl Stack for Dev {
             };
             run_mtp_step(c, d, mtp, m.cfg, &segs, h_in, mtp.emb_mtp.ptr, true)?;
             let vocab = d.vocab as i32;
-            c.launch(d.fx.argmax_rows, (n as u32, 1), 1024, 0, kargs!(d.logits.ptr, d.argmax_ids.ptr, n as i32, vocab))?;
+            argmax(c, d, n)?;
             let probs = d.argmax_ids.ptr + (n * 4) as u64;
             c.launch(d.fx.pick_chance, (n as u32, 1), 1024, 0, kargs!(d.logits.ptr, d.argmax_ids.ptr, probs, vocab))?;
             cu::memcpy_dtoh_async(&mut said, d.argmax_ids.ptr, c.stream).map_err(derr)?;
@@ -9789,7 +9826,7 @@ impl Stack for Dev {
             }
             if greedy {
                 picks.resize(n, 0);
-                c.launch(d.fx.argmax_rows, (n as u32, 1), 1024, 0, kargs!(d.logits.ptr, d.argmax_ids.ptr, n as i32, d.vocab as i32))?;
+                argmax(c, d, n)?;
                 cu::memcpy_dtoh_async(&mut picks, d.argmax_ids.ptr, c.stream).map_err(derr)?;
             } else {
                 let t_copy = stat_each().then(|| c.sync().map(|()| std::time::Instant::now())).transpose()?;

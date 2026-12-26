@@ -1579,7 +1579,10 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
                             d.vc_f.ptr,
                             vd_i,
                             n_i,
-                            ck_i
+                            ck_i,
+                            nul,
+                            nul,
+                            nul
                         ),
                     )?;
                     c.launch(
