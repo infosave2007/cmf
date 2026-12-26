@@ -2574,6 +2574,9 @@ struct PeerExec {
     dn_a: u64,
     qq0: u64,
     qq1: u64,
+    xp0: u64,
+    xp1: u64,
+    xp_bytes: usize,
     grouped: std::sync::Mutex<PeerGrouped>,
 }
 
@@ -2581,13 +2584,13 @@ unsafe impl Send for PeerExec {}
 unsafe impl Sync for PeerExec {}
 
 impl PeerExec {
-    fn new(c0: &Ctx, pc: &'static Ctx, arena_lo: u64, arena_hi: u64, hpk: usize, hd: usize, smax: usize, qq_bytes: usize) -> Res<Self> {
+    fn new(c0: &Ctx, pc: &'static Ctx, arena_lo: u64, arena_hi: u64, hpk: usize, hd: usize, smax: usize, qq_bytes: usize, xp_bytes: usize) -> Res<Self> {
         let mut ev_go: cs::CUevent = std::ptr::null_mut();
         let rc = unsafe { cs::cuEventCreate(&mut ev_go, cs::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) };
         if rc != cs::cudaError_enum::CUDA_SUCCESS {
             return Err(format!("peer ev_go create: {rc:?}"));
         }
-        let res = (|| -> Res<(Arc<HFuncs>, cs::CUevent, u64, u64, u64, u64)> {
+        let res = (|| -> Res<(Arc<HFuncs>, cs::CUevent, u64, u64, u64, u64, u64, u64)> {
             let _on = super::CardGuard::enter(pc);
             let fx = {
                 let mut pst = pc.st.lock().unwrap();
@@ -2610,14 +2613,18 @@ impl PeerExec {
             let dn = Buf::new(jbytes)?;
             let q0 = Buf::new(qq_bytes)?;
             let q1 = Buf::new(qq_bytes)?;
-            let (gu_p, dn_p, q0_p, q1_p) = (gu.ptr, dn.ptr, q0.ptr, q1.ptr);
+            let x0 = Buf::new(xp_bytes)?;
+            let x1 = Buf::new(xp_bytes)?;
+            let (gu_p, dn_p, q0_p, q1_p, x0_p, x1_p) = (gu.ptr, dn.ptr, q0.ptr, q1.ptr, x0.ptr, x1.ptr);
             std::mem::forget(gu);
             std::mem::forget(dn);
             std::mem::forget(q0);
             std::mem::forget(q1);
-            Ok((fx, ev_done, gu_p, dn_p, q0_p, q1_p))
+            std::mem::forget(x0);
+            std::mem::forget(x1);
+            Ok((fx, ev_done, gu_p, dn_p, q0_p, q1_p, x0_p, x1_p))
         })();
-        let (fx, ev_done, gu_a, dn_a, qq0, qq1) = match res {
+        let (fx, ev_done, gu_a, dn_a, qq0, qq1, xp0, xp1) = match res {
             Ok(v) => v,
             Err(e) => {
                 unsafe { let _ = cs::cuEventDestroy_v2(ev_go); }
@@ -2636,6 +2643,9 @@ impl PeerExec {
             dn_a,
             qq0,
             qq1,
+            xp0,
+            xp1,
+            xp_bytes,
             grouped: std::sync::Mutex::new(PeerGrouped {
                 gu_a: 0,
                 dn_a: 0,
@@ -2668,7 +2678,7 @@ impl Drop for PeerExec {
         let _on = super::CardGuard::enter(self.pc);
         unsafe {
             let _ = cs::cuEventDestroy_v2(self.ev_done);
-            for p in [self.gu_a, self.dn_a, self.qq0, self.qq1] {
+            for p in [self.gu_a, self.dn_a, self.qq0, self.qq1, self.xp0, self.xp1] {
                 if p != 0 {
                     let _ = cu::free_sync(p);
                 }
@@ -8279,8 +8289,9 @@ fn build(
             let mut pex = Vec::with_capacity(peer_exec_ranges.len());
             let mut ords = Vec::with_capacity(peer_exec_ranges.len());
             let mut ok_all = true;
+            let xp_bytes = mb.cmp.as_ref().map_or(NMAX * pstride * 2, |(_, _, _, cp)| cp[0].bytes.max(NMAX * pstride * 2));
             for &(pc, lo, hi) in &peer_exec_ranges {
-                match PeerExec::new(c, pc, lo, hi, hpk, hd, mb.smax, mb.qq[0].bytes) {
+                match PeerExec::new(c, pc, lo, hi, hpk, hd, mb.smax, mb.qq[0].bytes, xp_bytes) {
                     Ok(p) => {
                         ords.push(pc.ordinal);
                         pex.push(p);
@@ -10343,10 +10354,18 @@ unsafe fn moe_routed_launch(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &M
                     }
                 }
                 c.record_event(ev_go)?;
+                let xp_copy = if compact.is_some() { n * m.k * ehid * 2 } else { n * xs * 2 };
                 for pe in plan.peer_exec.iter() {
                     pe.pc.current()?;
                     pe.pc.wait_event(ev_go)?;
-                    pe.pc.launch(pick(&pe.fx, m.kd.0), (s_n as u32 * bpg, 1), threads, 0, kargs!(pe.gu_a, si, xp0, xp1, xp1, xs_i, ni, hi))?;
+                    let (p_xp0, p_xp1) = if xp_copy <= pe.xp_bytes {
+                        pe.pc.copy_from(pe.xp0, c, xp0, xp_copy)?;
+                        pe.pc.copy_from(pe.xp1, c, xp1, xp_copy)?;
+                        (pe.xp0, pe.xp1)
+                    } else {
+                        (xp0, xp1)
+                    };
+                    pe.pc.launch(pick(&pe.fx, m.kd.0), (s_n as u32 * bpg, 1), threads, 0, kargs!(pe.gu_a, si, p_xp0, p_xp1, p_xp1, xs_i, ni, hi))?;
                     pe.pc.launch(pick(&pe.fx, m.kd.1), (s_n as u32 * bpd, 1), threads, 0, kargs!(pe.dn_a, si, pe.qq0, pe.qq1, pe.qq1, ps_i, ni, inter_i))?;
                     pe.pc.record_event(pe.ev_done)?;
                 }

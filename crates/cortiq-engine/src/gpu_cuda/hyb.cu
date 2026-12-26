@@ -1448,8 +1448,15 @@ __device__ __forceinline__ void mmp_body(const HyJob* __restrict__ jobs, int njo
                         a10 = a_i8(W[2], 0), a11 = a_i8(W[2], 1), a12 = a_i8(W[3], 0), a13 = a_i8(W[3], 1);
                     }
                 } else {
-                    a00 = a_reg(W[0], 0), a01 = a_reg(W[0], 1), a02 = a_reg(W[0], 2), a03 = a_reg(W[0], 3);
-                    a10 = a_reg(W[1], 0), a11 = a_reg(W[1], 1), a12 = a_reg(W[1], 2), a13 = a_reg(W[1], 3);
+#if MMP_VDOT && MMP_VRAW && __CUDA_ARCH__ < 800
+                    if (vdot) {
+                        a00 = a01 = a02 = a03 = a10 = a11 = a12 = a13 = 0u;
+                    } else
+#endif
+                    {
+                        a00 = a_reg(W[0], 0), a01 = a_reg(W[0], 1), a02 = a_reg(W[0], 2), a03 = a_reg(W[0], 3);
+                        a10 = a_reg(W[1], 0), a11 = a_reg(W[1], 1), a12 = a_reg(W[1], 2), a13 = a_reg(W[1], 3);
+                    }
                 }
 #if MMP_VDOT && __CUDA_ARCH__ < 800
                 if (vdot) {
