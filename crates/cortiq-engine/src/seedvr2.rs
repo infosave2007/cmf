@@ -180,14 +180,28 @@ impl Picture {
         }
     }
 
+    /// Whether the format of `path` takes a picture of `w` x `h`: known before
+    /// the minutes the picture may take.
+    pub fn fits(path: &Path, w: usize, h: usize) -> Result<(), String> {
+        let most = match Self::format_of(path)? {
+            image::ImageFormat::WebP => 16384,
+            image::ImageFormat::Jpeg => 65535,
+            _ => u32::MAX as usize,
+        };
+        if w.max(h) > most {
+            return Err(format!("{}: {w}x{h} is over the {most} pixels a side of this format; name the result .png", path.display()));
+        }
+        Ok(())
+    }
+
     /// Write the picture in the format of its name: PNG and WebP without
     /// loss and with the alpha channel when there is one, JPEG at quality 95
     /// without it.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         use image::{ExtendedColorType, ImageEncoder, ImageFormat};
         let format = Self::format_of(path)?;
-        let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut buf = std::io::BufWriter::new(file);
+        // a file of that name stays as it is until the new one is whole
+        let mut buf = std::io::Cursor::new(Vec::new());
         let rgba: Vec<u8>;
         let (data, kind) = match &self.alpha {
             Some(a) if format != ImageFormat::Jpeg => {
@@ -203,7 +217,7 @@ impl Picture {
             _ => image::codecs::png::PngEncoder::new(&mut buf).write_image(data, w, h, kind),
         }
         .map_err(|e| format!("{}: {e}", path.display()))?;
-        std::io::Write::flush(&mut buf).map_err(|e| format!("{}: {e}", path.display()))
+        std::fs::write(path, buf.into_inner()).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// The picture as f32 planes `[3][h][w]` in 0..1 (rows of `w`).
@@ -1857,8 +1871,12 @@ impl DitCfg {
             vid_out_norm,
         };
         if cfg.patch != [1, 2, 2]
-            || cfg.heads * HEAD_DIM != cfg.dim
-            || cfg.emb_dim != 6 * cfg.dim
+            || cfg.dim == 0
+            || !cfg.dim.is_multiple_of(HEAD_DIM)
+            || cfg.heads != cfg.dim / HEAD_DIM
+            || cfg.dim.checked_mul(6) != Some(cfg.emb_dim)
+            || cfg.layers == 0
+            || cfg.out_ch != 16
             || cfg.mm_layers > cfg.layers
             || cfg.vid_in != 33
         {
@@ -2230,24 +2248,38 @@ impl Dit {
         let txt_in = WMat::load(model, "dit.txt_in.weight")?;
         let vid_in = WMat::load(model, "dit.vid_in.proj.weight")?;
         let vid_out = WMat::load(model, "dit.vid_out.proj.weight")?;
-        if vid_in.cols() != cfg.patch.iter().product::<usize>() * cfg.vid_in || vid_out.rows() != cfg.out_ch * cfg.patch.iter().product::<usize>() {
-            return Err("vid_in/vid_out do not match the patch size".into());
-        }
+        let patch = cfg.patch.iter().product::<usize>();
+        let fits = |name: &str, m: &WMat, rows: usize, cols: usize| -> Result<(), String> {
+            if (m.rows(), m.cols()) == (rows, cols) { Ok(()) } else { Err(format!("dit.{name}: {}×{} for {rows}×{cols}", m.rows(), m.cols())) }
+        };
+        fits("emb_in.proj_in", &emb_in, emb_in.rows(), 256)?;
+        fits("emb_in.proj_hid", &emb_hid, emb_hid.rows(), emb_in.rows())?;
+        fits("emb_in.proj_out", &emb_out, cfg.emb_dim, emb_hid.rows())?;
+        fits("txt_in", &txt_in, cfg.dim, cfg.txt_in)?;
+        fits("vid_in.proj", &vid_in, cfg.dim, patch * cfg.vid_in)?;
+        fits("vid_out.proj", &vid_out, patch * cfg.out_ch, cfg.dim)?;
+        let vec = |name: &str, n: usize| -> Result<Vec<f32>, String> {
+            let v = f(name)?;
+            if v.len() == n { Ok(v) } else { Err(format!("{name}: {} values for {n}", v.len())) }
+        };
         let pos = f("dit.positive_conditioning")?;
         if pos.len() != TXT_LEN * cfg.txt_in {
             return Err(format!("positive_conditioning: {} values for {TXT_LEN}×{}", pos.len(), cfg.txt_in));
         }
         let vid_out_norm = if cfg.vid_out_norm {
-            Some(f("dit.vid_out_norm.weight")?)
+            Some(vec("dit.vid_out_norm.weight", cfg.dim)?)
         } else {
             None
         };
         let out_ada = if cfg.vid_out_norm {
-            Some((f("dit.vid_out_ada.out_shift")?, f("dit.vid_out_ada.out_scale")?))
+            Some((vec("dit.vid_out_ada.out_shift", cfg.dim)?, vec("dit.vid_out_ada.out_scale", cfg.dim)?))
         } else {
             None
         };
         let freqs = f("dit.blocks.0.attn.rope.rope.freqs")?;
+        if freqs.is_empty() || 6 * freqs.len() > HEAD_DIM {
+            return Err(format!("dit.blocks.0.attn.rope.rope.freqs: {} values for a head of {HEAD_DIM}", freqs.len()));
+        }
         let wm = raw["window_method"]
             .as_array()
             .ok_or("dit.config_json: no window_method")?;
@@ -2292,18 +2324,18 @@ impl Dit {
             key: Arc::as_ptr(model) as usize,
             cfg,
             pool,
+            emb_in_b: vec("dit.emb_in.proj_in.bias", emb_in.rows())?,
             emb_in,
-            emb_in_b: f("dit.emb_in.proj_in.bias")?,
+            emb_hid_b: vec("dit.emb_in.proj_hid.bias", emb_hid.rows())?,
             emb_hid,
-            emb_hid_b: f("dit.emb_in.proj_hid.bias")?,
+            emb_out_b: vec("dit.emb_in.proj_out.bias", emb_out.rows())?,
             emb_out,
-            emb_out_b: f("dit.emb_in.proj_out.bias")?,
+            txt_in_b: vec("dit.txt_in.bias", txt_in.rows())?,
             txt_in,
-            txt_in_b: f("dit.txt_in.bias")?,
+            vid_in_b: vec("dit.vid_in.proj.bias", vid_in.rows())?,
             vid_in,
-            vid_in_b: f("dit.vid_in.proj.bias")?,
+            vid_out_b: vec("dit.vid_out.proj.bias", vid_out.rows())?,
             vid_out,
-            vid_out_b: f("dit.vid_out.proj.bias")?,
             pos,
             vid_out_norm,
             out_ada,
@@ -3384,14 +3416,17 @@ impl Upscaler {
     }
 
     /// `cortiq upscale --check DIR`: our stages against the reference dumps
-    /// (`scripts/seedvr2/ref_run.py --dump DIR --hooks --noise-file ...`).
+    /// (`scripts/seedvr2/ref_run.py --dump DIR --hooks`), from the reference's
+    /// own noise when it is there and `p` has none.
     /// `CMF_SEEDVR2_DUMP=DIR` also compares the transformer's activations
     /// when our `h_*.f32` were dumped there (the reference dir's names).
     pub fn check(&self, dir: &Path, pic: &Picture, p: &UpscaleParams) -> Result<(), String> {
         let dump = std::env::var("CMF_SEEDVR2_DUMP").ok();
         let dump_path = dump.as_deref().map(Path::new);
-        let mut st = Stages::default();
-        self.pipeline(pic, p, dump_path, Some(&mut st), &mut |_| {})?;
+        let real = |d: &Path| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
+        if dump_path.is_some_and(|d| real(d) == real(dir)) {
+            return Err(format!("CMF_SEEDVR2_DUMP is the reference's own directory {}: its files would be written over", dir.display()));
+        }
         let read = |d: &Path, n: &str| -> Option<Vec<f32>> {
             let b = std::fs::read(d.join(n)).ok()?;
             if b.len() % 4 != 0 {
@@ -3399,6 +3434,12 @@ impl Upscaler {
             }
             Some(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
         };
+        let mut p = p.clone();
+        if p.noise.is_none() {
+            p.noise = read(dir, "noise.f32");
+        }
+        let mut st = Stages::default();
+        self.pipeline(pic, &p, dump_path, Some(&mut st), &mut |_| {})?;
         let report = |name: &str, ours: &[f32], reference: &[f32]| {
             if reference.len() != ours.len() {
                 println!("{name}: {} values vs reference {}", ours.len(), reference.len());
@@ -3432,7 +3473,7 @@ impl Upscaler {
                 report(name, ours, &r);
             }
         }
-        if let Some(d) = dump_path.filter(|d| *d != dir) {
+        if let Some(d) = dump_path {
             for name in [
                 "h_emb.f32",
                 "h_txt_in.f32",
@@ -3735,7 +3776,10 @@ mod tests {
             router: None,
             segments: Vec::new(),
         };
-        let path = std::env::temp_dir().join(format!("sv2_tiny_{}_{swiglu}_{q8}.cmf", std::process::id()));
+        // tests run side by side: every call has a file of its own
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("sv2_tiny_{}_{n}.cmf", std::process::id()));
         CmfModel::write(&path, &header, &specs, None, None).unwrap();
         let m = Arc::new(CmfModel::open(&path).unwrap());
         (path, m)
@@ -3781,7 +3825,7 @@ mod tests {
     #[test]
     fn a_damaged_file_does_not_load() {
         let (path, m) = tiny(true, false);
-        for name in ["dit.blocks.1.mlp.txt.proj_in_gate.weight", "dit.blocks.2.ada.all.mlp_gate", "vae.encoder.mid_block.attentions.0.to_k.weight", "vae.decoder.up_blocks.1.resnets.0.conv2.weight"] {
+        for name in ["dit.blocks.1.mlp.txt.proj_in_gate.weight", "dit.blocks.2.ada.all.mlp_gate", "vae.encoder.mid_block.attentions.0.to_k.weight", "vae.decoder.up_blocks.1.resnets.0.conv2.weight", "dit.emb_in.proj_out.weight", "dit.vid_in.proj.bias", "dit.vid_out.proj.weight"] {
             let specs: Vec<cortiq_core::format::TensorSpec> = m
                 .tensors
                 .iter()

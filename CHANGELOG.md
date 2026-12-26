@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SeedVR2 on small cards: transformer blocks without a place on the card pass through it, the picture stays the same; `--tile 1024` runs
   the autoencoder in the node's tiles. 2048x2048 of the 3B under a limit of 8 GB: 4.2 s through CUDA, 4.8 s through Vulkan;
   7680x4320 without a limit 23 and 22 s, whole 46 and 123.
+- `cortiq upscale` says so when an option belongs to the other model, before the work when the result's format cannot hold the size, and
+  when a result would be written over one of the run's own pictures.
 - `CMF_SEEDVR2_CUDA=0`, `CMF_SEEDVR2_WGPU=0`: SeedVR2 on the processor; `CMF_SEEDVR2_FLASH=0`: the transformer's attention on CUDA in f32;
   `CMF_SEEDVR2_VAE_PREC=tf32`: a faster, less exact autoencoder on CUDA.
 

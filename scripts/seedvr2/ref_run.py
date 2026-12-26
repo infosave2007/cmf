@@ -81,7 +81,7 @@ def main():
         return r
 
     sys.path.insert(0, a.node_dir)
-    from PIL import Image
+    from PIL import Image, ImageOps
     from omegaconf import OmegaConf
     from safetensors.torch import load_file
     from torchvision.transforms import functional as TVF
@@ -169,15 +169,15 @@ def main():
 
     # ---- input transform (prepare_video_transforms: SideResize, clamp,
     # DivisiblePad(16), Normalize(0.5,0.5), TCHW -> CTHW) ----
-    im = Image.open(a.image)
-    has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
-    alpha0 = im.convert("RGBA").getchannel("A") if has_alpha else None
-    rgb = np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0
-    h0, w0 = rgb.shape[:2]
-
     tiles = dict(tiled=True, tile_size=(a.tile, a.tile), tile_overlap=(a.tile // 8, a.tile // 8)) if a.tile else {}
     latent_file = a.latent_file
     if not latent_file:
+        # upright, as the engine reads a photograph turned by its EXIF
+        im = ImageOps.exif_transpose(Image.open(a.image))
+        has_alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+        alpha0 = im.convert("RGBA").getchannel("A") if has_alpha else None
+        rgb = np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0
+        h0, w0 = rgb.shape[:2]
         res = a.resolution if a.resolution is not None else int(round(min(w0, h0) * a.factor))
         limit = a.max_resolution if a.max_resolution is not None else int(round(max(w0, h0) * a.factor))
         x = torch.from_numpy(rgb).permute(2, 0, 1)[None]

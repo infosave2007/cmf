@@ -619,12 +619,16 @@ fn out_paths(input: &[String], output: &str) -> anyhow::Result<Vec<PathBuf>> {
     }
     std::fs::create_dir_all(dir).with_context(|| format!("{output}: create output dir"))?;
     let mut seen = std::collections::HashSet::new();
+    let read: std::collections::HashSet<PathBuf> = input.iter().filter_map(|i| std::fs::canonicalize(i).ok()).collect();
     input
         .iter()
         .map(|i| {
             let stem = Path::new(i).file_stem().and_then(|s| s.to_str()).unwrap_or("picture");
             let out = dir.join(format!("{stem}_seedvr2.png"));
             ensure!(seen.insert(out.clone()), "{i}: another picture of this run is written to {} already", out.display());
+            // a glob over a folder of earlier results names them as pictures too
+            let taken = std::fs::canonicalize(&out).is_ok_and(|o| read.contains(&o));
+            ensure!(!taken, "{i}: its result {} is one of the pictures of this run; name another --output directory", out.display());
             Ok(out)
         })
         .collect()
@@ -676,6 +680,8 @@ pub(crate) fn upscale_engine(a: EngineArgs) -> anyhow::Result<()> {
             up.check(Path::new(dir), &pic, &params).map_err(anyhow::Error::msg)?;
             continue;
         }
+        let (_, (w, h)) = params.sizes(pic.w, pic.h).map_err(anyhow::Error::msg)?;
+        cortiq_engine::seedvr2::Picture::fits(out_path, w, h).map_err(anyhow::Error::msg)?;
         let (out, tm) = up
             .run(&pic, &params, dump.as_deref(), &mut |stage| eprint!("\rseedvr2: {stage:<8}"))
             .map_err(anyhow::Error::msg)?;

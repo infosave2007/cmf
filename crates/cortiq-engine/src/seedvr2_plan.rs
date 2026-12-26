@@ -80,6 +80,33 @@ pub(crate) struct SvProgram<'a> {
     pub attn_px: usize,
 }
 
+#[cfg_attr(not(all(target_os = "linux", feature = "cuda")), allow(dead_code))]
+impl<'a> SvProgram<'a> {
+    /// Every weight the steps read, with `(oc, ic)` for a 3x3 convolution's.
+    pub(crate) fn weights(&self) -> Vec<(&'a [f32], Option<(usize, usize)>)> {
+        let mut v = Vec::new();
+        for s in &self.steps {
+            let mut flat: Vec<&'a [f32]> = Vec::new();
+            match &s.work {
+                SvWork::Conv(k) => {
+                    v.push((k.w, Some((k.oc, k.ic))));
+                    flat.push(k.b);
+                    flat.extend(k.norm.iter().flat_map(|n| [n.w, n.b]));
+                    flat.extend(k.up.iter().flat_map(|u| [u.0, u.1]));
+                }
+                SvWork::Point { w, b, .. } => flat.extend([*w, *b]),
+                SvWork::Add { via, .. } => flat.extend(via.iter().flat_map(|u| [u.0, u.1])),
+                SvWork::Attn(a) => {
+                    flat.extend([a.norm.w, a.norm.b]);
+                    flat.extend([a.q, a.k, a.v, a.o].iter().flat_map(|u| [u.0, u.1]));
+                }
+            }
+            v.extend(flat.into_iter().map(|w| (w, None)));
+        }
+        v
+    }
+}
+
 fn err<T>(what: &str) -> Result<T, String> {
     Err(what.to_string())
 }
@@ -224,6 +251,10 @@ mod tests {
         assert_eq!(at, [(0, 1), (1, 1), (0, 1), (1, 0)]);
         assert_eq!(p.out, (0, 64, 12, 20));
         assert_eq!(p.arr, [64 * 12 * 20, 64 * 6 * 10]);
+        // and every weight is counted once
+        let all: usize = [&n4, &n8, &c1, &c2, &sc, &up, &uc].iter().map(|w| w.0.len() + w.1.len()).sum();
+        assert_eq!(p.weights().iter().map(|w| w.0.len()).sum::<usize>(), all);
+        assert_eq!(p.weights().iter().filter(|w| w.1.is_some()).count(), 3);
         assert!(plan(&ops, 32, 0, 10).is_err());
     }
 

@@ -102,9 +102,33 @@ impl SvState {
 static SV: Mutex<Option<SvState>> = Mutex::new(None);
 
 pub(crate) fn release() {
-    if let Ok(mut g) = SV.lock() {
-        *g = None;
+    *SV.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// What `run` gives, or `None` and a word on why the host takes over. After a
+/// failure nothing stays on the card: a plane whose memory was refused, or
+/// that nothing was written to, reads as zeros and would pass for a weight in
+/// the next picture. A card the driver has taken away panics inside wgpu's
+/// wait, which no caller of ours sees otherwise.
+fn guarded<T>(c: &Ctx, run: impl FnOnce() -> Result<T, String>) -> Option<T> {
+    if crate::gpu::device_lost() {
+        return None;
     }
+    let e = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(Ok(v)) => return Some(v),
+        Ok(Err(e)) => {
+            release();
+            let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
+            e
+        }
+        Err(_) => {
+            crate::gpu::mark_lost("a SeedVR2 program did not come back");
+            release();
+            "the card was lost".into()
+        }
+    };
+    eprintln!("seedvr2 wgpu: {e}");
+    None
 }
 
 /// Which weights a program is about to read.
@@ -1169,14 +1193,7 @@ pub(crate) fn dit(job: &mut SvDitJob<'_>) -> bool {
     let Some(c) = zi::zctx() else { return false };
     let _op = c.op_gate.enter();
     let _gate = c.mm_gate.lock().unwrap();
-    match run_dit(c, job) {
-        Ok(()) => true,
-        Err(e) => {
-            eprintln!("seedvr2 wgpu: {e}");
-            let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
-            false
-        }
-    }
+    guarded(c, || run_dit(c, job)).is_some()
 }
 
 // ════════════════════════════════════════════════════════════════════
@@ -1926,14 +1943,8 @@ pub(crate) fn vae(ops: &[SvVaeOp<'_>], model: usize, x: &[f32], c: usize, h: usi
     let _op = ctx.op_gate.enter();
     let _gate = ctx.mm_gate.lock().unwrap();
     let mut out: Vec<f32> = Vec::new();
-    match run_vae(ctx, ops, model, x, c, h, w, &mut out) {
-        Ok(dims) => Some((out, dims.0, dims.1, dims.2)),
-        Err(e) => {
-            eprintln!("seedvr2 wgpu: {e}");
-            let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
-            None
-        }
-    }
+    let dims = guarded(ctx, || run_vae(ctx, ops, model, x, c, h, w, &mut out))?;
+    Some((out, dims.0, dims.1, dims.2))
 }
 
 

@@ -4187,12 +4187,12 @@ enum Commands {
         /// 4, the distilled factor; 2 comes out blurry)
         #[arg(long)]
         scale: Option<usize>,
-        /// 0..8: how much the model redraws (KSR only)
-        #[arg(long, default_value_t = 4)]
-        creativity: usize,
-        /// What neighbouring tiles share (KSR only)
-        #[arg(long, default_value_t = 0.25)]
-        overlap: f32,
+        /// 0..8: how much the model redraws (KSR only) [default: 4]
+        #[arg(long)]
+        creativity: Option<usize>,
+        /// What neighbouring tiles share (KSR only) [default: 0.25]
+        #[arg(long)]
+        overlap: Option<f32>,
         /// SeedVR2: the short side of the transformed input, in pixels
         #[arg(long)]
         resolution: Option<usize>,
@@ -4202,22 +4202,22 @@ enum Commands {
         /// SeedVR2: run the autoencoder in tiles of this many pixels a side
         /// (1024 is the ComfyUI node's), for a card too small for the whole
         /// picture; fine detail comes out different from an untiled run. 0: no
-        /// tiles
-        #[arg(long, default_value_t = 0)]
-        tile: usize,
-        /// SeedVR2: colour correction none|lab|wavelet
-        #[arg(long, default_value = "lab")]
-        color: String,
-        /// SeedVR2: the source alpha channel original|model|none
-        #[arg(long, default_value = "original")]
-        alpha: String,
+        /// tiles [default: 0]
+        #[arg(long)]
+        tile: Option<usize>,
+        /// SeedVR2: colour correction none|lab|wavelet [default: lab]
+        #[arg(long)]
+        color: Option<String>,
+        /// SeedVR2: the source alpha channel original|model|none [default: original]
+        #[arg(long)]
+        alpha: Option<String>,
         /// SeedVR2: a raw f32 file of the latent noise (t·h·w·16) for a
         /// reproducible run (the default generator is not torch's)
         #[arg(long)]
         noise: Option<String>,
-        /// SeedVR2: seed of the generated latent noise
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
+        /// SeedVR2: seed of the generated latent noise [default: 42]
+        #[arg(long)]
+        seed: Option<u64>,
         /// Print the stages' seconds as JSON
         #[arg(long, default_value_t = false)]
         timings: bool,
@@ -7534,7 +7534,26 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 .arch
                 .arch_name
                 .clone();
-            if arch == cortiq_engine::seedvr2::ARCH_NAME {
+            // an option of the other model would do nothing: say so before the work
+            let seedvr2 = arch == cortiq_engine::seedvr2::ARCH_NAME;
+            let other: &[(&str, bool)] = if seedvr2 {
+                &[("--creativity", creativity.is_some()), ("--overlap", overlap.is_some())]
+            } else {
+                &[
+                    ("--resolution", resolution.is_some()),
+                    ("--max-resolution", max_resolution.is_some()),
+                    ("--tile", tile.is_some()),
+                    ("--color", color.is_some()),
+                    ("--alpha", alpha.is_some()),
+                    ("--noise", noise.is_some()),
+                    ("--seed", seed.is_some()),
+                ]
+            };
+            if let Some((name, _)) = other.iter().find(|o| o.1) {
+                let (of, this) = if seedvr2 { ("Kandinsky ImageSR", "SeedVR2") } else { ("SeedVR2", "Kandinsky ImageSR") };
+                anyhow::bail!("{name} is an option of {of}; {model} is {this}");
+            }
+            if seedvr2 {
                 seedvr2pack::upscale_engine(seedvr2pack::EngineArgs {
                     model: &model,
                     input: &input,
@@ -7542,11 +7561,11 @@ async fn cortiq_main() -> anyhow::Result<()> {
                     scale: scale.unwrap_or(4),
                     resolution,
                     max_resolution,
-                    tile,
-                    color: &color,
-                    alpha: &alpha,
+                    tile: tile.unwrap_or(0),
+                    color: color.as_deref().unwrap_or("lab"),
+                    alpha: alpha.as_deref().unwrap_or("original"),
                     noise: noise.as_deref(),
-                    seed,
+                    seed: seed.unwrap_or(42),
                     timings,
                     check: check.as_deref(),
                 })
@@ -7558,8 +7577,8 @@ async fn cortiq_main() -> anyhow::Result<()> {
                         input,
                         output,
                         scale: scale.unwrap_or(2),
-                        creativity,
-                        overlap,
+                        creativity: creativity.unwrap_or(4),
+                        overlap: overlap.unwrap_or(0.25),
                         timings,
                     }),
                 }

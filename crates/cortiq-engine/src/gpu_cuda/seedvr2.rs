@@ -137,29 +137,32 @@ impl SvState {
             c.sync()?;
             self.bufs.remove(name);
         }
-        let b = Buf::direct(bytes.max(64).next_multiple_of(2 << 20))?;
+        let b = Buf::direct(buf_bytes(bytes))?;
         let p = b.ptr;
         self.bufs.insert(name, b);
         Ok(p)
     }
 
-    /// Room on the card for the working buffers `wants` and for `flex.0` more
-    /// of one size each, between `flex.1` and `flex.2` bytes: that size. What
-    /// this backend holds but does not need now (another stage's buffers,
-    /// then the other half's weights) gives way before the call is refused.
-    fn make_room(&mut self, c: &Ctx, wants: &[(&'static str, usize)], flex: (&[&'static str], usize, usize), planes: usize) -> Res<usize> {
+    /// Room on the card for the working buffers `wants`, for `coming` bytes
+    /// the call brings itself (`half` says whose weights they are) and for
+    /// `flex.0` more buffers of one size each, between `flex.1` and `flex.2`
+    /// bytes: that size. What this backend holds but does not need now
+    /// (another stage's buffers, then the other half's weights) gives way
+    /// before the call is refused.
+    fn make_room(&mut self, c: &Ctx, wants: &[(&'static str, usize)], flex: (&[&'static str], usize, usize), half: Half, coming: usize) -> Res<usize> {
         let (names, least, most) = flex;
-        let fixed: usize = wants.iter().map(|w| w.1).sum::<usize>() + planes + ROOM_SPARE;
+        let fixed: usize = wants.iter().map(|w| w.1).sum::<usize>() + coming + ROOM_SPARE;
         let held = |s: &Self| s.bufs.values().map(|b| b.bytes).sum::<usize>();
         let mut avail = card_free() + held(self);
         if fixed + names.len() * least > avail {
             // queued work may still read what goes
             c.sync()?;
-            if planes == 0 {
-                self.mats.clear();
-            } else {
-                self.convs.clear();
-                self.vecs.clear();
+            match half {
+                Half::Autoencoder => self.mats.clear(),
+                Half::Transformer => {
+                    self.convs.clear();
+                    self.vecs.clear();
+                }
             }
             avail = card_free() + held(self);
         }
@@ -169,12 +172,33 @@ impl SvState {
         let each = ((avail - fixed) / names.len().max(1)).clamp(least, most.max(least));
         let short = |s: &Self, n: &str, b: usize| s.bufs.get(n).is_none_or(|x| x.bytes < b);
         let grow: usize = wants.iter().copied().chain(names.iter().map(|n| (*n, each))).filter(|(n, b)| short(self, n, *b)).map(|(_, b)| b).sum();
-        if grow + planes + ROOM_SPARE > card_free() {
+        if grow + coming + ROOM_SPARE > card_free() {
             c.sync()?;
-            self.bufs.retain(|n, b| wants.iter().any(|(w, x)| w == n && b.bytes >= *x));
+            // one much larger than this call needs goes as well: what it has
+            // too much is promised to the others
+            self.bufs.retain(|n, b| wants.iter().any(|(w, x)| w == n && b.bytes >= *x && b.bytes <= buf_bytes(*x)));
         }
         Ok(each)
     }
+}
+
+/// Whose weights a call brings to the card.
+#[derive(Clone, Copy)]
+enum Half {
+    Transformer,
+    Autoencoder,
+}
+
+/// What a working buffer of `bytes` takes.
+fn buf_bytes(bytes: usize) -> usize {
+    bytes.max(64).next_multiple_of(2 << 20)
+}
+
+/// What a plane of `values` f32 takes: the driver hands out whole 2 MB pages,
+/// small ones share them.
+fn plane_bytes(values: usize) -> usize {
+    let b = values * 4 + 64;
+    b.next_multiple_of(if b < 1 << 20 { 4096 } else { 2 << 20 })
 }
 
 /// A plane's allocation beyond its values (the driver hands out whole 2 MB pages).
@@ -429,6 +453,11 @@ unsafe fn dit_run(c: &Ctx, st: &mut SvState, rest: &mut State, tensor: Option<cs
     let missing = |st: &SvState| -> Vec<usize> {
         job.blocks.iter().map(|b| b.mats().filter(|m| !st.mats.contains_key(&m.idx)).map(|m| m.rows * m.cols * 2 + PLANE_SPARE).sum()).collect()
     };
+    // the plans' index and rotation tables, which go up for this call
+    let tables: usize = job.plans.iter().map(|p| {
+        let rows = [p.gv_dst.len(), p.gv_src.len(), p.gt_dst.len(), p.gt_src.len(), p.av_src.len(), p.cos.len(), p.sin.len()];
+        rows.into_iter().chain([p.tcos, p.tsin].map(|t| t.map_or(0, |t| t.len()))).map(plane_bytes).sum::<usize>()
+    }).sum();
     let gates = if job.swiglu { ff } else { 0 };
     // every window's v rows rounded up to 16
     let v_rows = job.plans.iter().map(|p| p.cat_rows + 15 * p.vid_len.len()).max().unwrap_or(0);
@@ -453,16 +482,17 @@ unsafe fn dit_run(c: &Ctx, st: &mut SvState, rest: &mut State, tensor: Option<cs
     ];
     // All of them beside the buffers, or, on a card too small for that, one
     // block's at a time.
-    if st.make_room(c, &wants, (&[], 0, 0), missing(st).iter().sum()).is_err() {
+    let all: usize = missing(st).iter().sum();
+    if st.make_room(c, &wants, (&[], 0, 0), Half::Transformer, all + tables).is_err() {
         let slot = job.blocks.iter().map(|b| b.mats().map(|m| m.rows * m.cols * 2 + PLANE_SPARE).sum()).max().unwrap_or(0);
-        if let Err(e) = st.make_room(c, &wants, (&[], 0, 0), slot) {
+        if let Err(e) = st.make_room(c, &wants, (&[], 0, 0), Half::Transformer, slot + tables) {
             // the planes an earlier picture left may be what is in the way
             if st.mats.is_empty() {
                 return Err(e);
             }
             c.sync()?;
             st.mats.clear();
-            st.make_room(c, &wants, (&[], 0, 0), slot)?;
+            st.make_room(c, &wants, (&[], 0, 0), Half::Transformer, slot + tables)?;
         }
     }
     // The plans' index and rotation tables, the modulations, then the buffers.
@@ -919,7 +949,12 @@ unsafe fn vae_run(
         wants.extend(["sv vae att", "sv vae q", "sv vae k", "sv vae v"].map(|n| (n, p.attn * 4)));
         wants.push(("sv vae sc", p.attn_px * ATT_ROWS * 4));
     }
-    let cap = st.make_room(c, &wants, (&["sv vae band", "sv vae out", "sv vae raw"], BAND / 4, BAND), 0)?;
+    // the weights this half has not brought yet go up between its steps
+    let coming = p.weights().into_iter().filter(|(w, conv)| match conv {
+        Some((oc, ic)) => !st.convs.contains_key(&(w.as_ptr() as usize, w.len(), *oc, *ic)),
+        None => !st.vecs.contains_key(&(w.as_ptr() as usize, w.len())),
+    }).map(|(w, _)| plane_bytes(w.len())).sum();
+    let cap = st.make_room(c, &wants, (&["sv vae band", "sv vae out", "sv vae raw"], BAND / 4, BAND), Half::Autoencoder, coming)?;
     let arr = [st.buf(c, "sv vae a", p.arr[0] * 4)?, st.buf(c, "sv vae b", p.arr[1] * 4)?];
     let pin = st.buf(c, "sv vae in", io)?;
     let (n0, c0i, hw0) = (x.len() as i64, c0 as i32, (h0 * w0) as i32);
