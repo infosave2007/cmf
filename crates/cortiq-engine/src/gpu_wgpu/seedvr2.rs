@@ -335,9 +335,11 @@ fn sv_bias16(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
 /// source row's q and k through the per-head RMS norm (weights `nq`/`nk`,
 /// eps 1e-5) and the 3-D rotation at the source row's table row (when
 /// `rope`), v copied; written at the destination row of the attention panel.
+/// `src` holds the stream's rows `s0..s1` and `dst` the panel's `d0..d1`:
+/// the rest is left to the other dispatches.
 const QKG_SRC: &str = r#"
 enable f16;
-struct QP { dim: u32, dmp: u32, pairs: u32, rope: u32, _a: u32, _b: u32, _c: u32, _d: u32 };
+struct QP { dim: u32, dmp: u32, pairs: u32, rope: u32, rows: u32, s0: u32, s1: u32, d0: u32, d1: u32, _a: u32, _b: u32, _c: u32 };
 @group(0) @binding(0) var<storage, read> src: array<vec2<u32>>;
 @group(0) @binding(1) var<storage, read> mdst: array<u32>;
 @group(0) @binding(2) var<storage, read> msrc: array<u32>;
@@ -363,14 +365,19 @@ fn wsum(lane: u32) -> f32 {
 @compute @workgroup_size(32)
 fn sv_qkg(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
   let h = wid.y;
-  let drow = mdst[wid.x];
-  let srow = msrc[wid.x];
+  let row = wid.x + wid.z * 65535u;
+  if (row >= p.rows) { return; }
+  let to = mdst[row];
+  let srow = msrc[row];
+  if (srow < p.s0 || srow >= p.s1 || to < p.d0 || to >= p.d1) { return; }
+  let drow = to - p.d0;
   let ldw = 3u * p.dmp / 4u;
   let dw = p.dim / 4u;
   let cw = h * 32u + lane;
-  let qv = src[srow * ldw + cw];
-  let kv = src[srow * ldw + dw + cw];
-  let vv = src[srow * ldw + 2u * dw + cw];
+  let sat = (srow - p.s0) * ldw + cw;
+  let qv = src[sat];
+  let kv = src[sat + dw];
+  let vv = src[sat + 2u * dw];
   let qa = unpack2x16float(qv.x);
   let qb = unpack2x16float(qv.y);
   var q = array<f32, 4>(qa.x, qa.y, qb.x, qb.y);
@@ -598,6 +605,14 @@ impl<'a> Rec<'a> {
         self.mm(zi::default_cfg(epi), &a, plane, act, (out, 0, 0))
     }
 
+    /// `m` rows of a product, from row `from` of `act` into row `to` of `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_at(&mut self, m: usize, n: usize, k: usize, epi: Epi, plane: &wgpu::Buffer, (act, from): (&wgpu::Buffer, usize), (out, to): (&wgpu::Buffer, usize)) -> Res<()> {
+        let row = (n * if matches!(epi, Epi::F16) { 2 } else { 4 }) as u64;
+        let a = MmArgs { m: m as u32, n: n as u32, k: k as u32, ldo: n as u32, ocol: 0, arow: from as u32, oscale: 1.0, conv: [0; 3] };
+        self.mm(zi::default_cfg(epi), &a, plane, act, (out, to as u64 * row, m as u64 * row))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn conv(&mut self, mode: u32, m: usize, n: usize, k: usize, ldo: usize, conv: [u32; 3], plane: &wgpu::Buffer, act: &wgpu::Buffer, out: &wgpu::Buffer) -> Res<()> {
         let g = MmCfg { conv: mode, ..zi::default_cfg(Epi::F32) };
@@ -718,14 +733,18 @@ fn qkg_k(
     dim: usize,
     pairs: usize,
     heads: usize,
+    (s0, s1): (usize, usize),
+    (d0, d1): (usize, usize),
 ) -> Res<()> {
-    let u = zi::ubuf(rec.c, &[dim as u32, dim as u32, pairs as u32, rope, 0, 0, 0, 0]);
-    rec.k("sv_qkg", QKG_SRC, "sv_qkg", &[src, md, ms, cos, sin, nq, nk, dst, &u], (n as u32, heads as u32, 1))
+    let u = zi::ubuf(rec.c, &[dim as u32, dim as u32, pairs as u32, rope, n as u32, s0 as u32, s1 as u32, d0 as u32, d1 as u32, 0, 0, 0]);
+    rec.k("sv_qkg", QKG_SRC, "sv_qkg", &[src, md, ms, cos, sin, nq, nk, dst, &u], (n.min(65535) as u32, heads as u32, n.div_ceil(65535) as u32))
 }
 
-/// One window's attention (`n` rows of the panel from `r0` on, every head) on
-/// the tensor cores: MiniMax-H3's kernel, which takes any number of rows.
-fn flash_k(rec: &mut Rec, qkv: &wgpu::Buffer, att: &wgpu::Buffer, r0: usize, n: usize, dim: usize, heads: usize) -> Res<()> {
+/// One window's attention (`n` rows from `r0` on, every head; the panel starts
+/// with row `d0`) on the tensor cores: MiniMax-H3's kernel, which takes any
+/// number of rows.
+#[allow(clippy::too_many_arguments)]
+fn flash_k(rec: &mut Rec, qkv: &wgpu::Buffer, att: &wgpu::Buffer, d0: usize, r0: usize, n: usize, dim: usize, heads: usize) -> Res<()> {
     let f = zi::default_flash();
     if super::h3::vit_flash_shared(f, 128) > rec.c.device.limits().max_compute_workgroup_storage_size {
         return err("an attention tile over the workgroup memory");
@@ -736,7 +755,7 @@ fn flash_k(rec: &mut Rec, qkv: &wgpu::Buffer, att: &wgpu::Buffer, r0: usize, n: 
     let d = dim as u32;
     let u = zi::ubuf(rec.c, &[n as u32, n as u32, 3 * d, d, 2 * d, d, scl.to_bits(), 1f32.to_bits()]);
     // a tile of queries reads whole, whatever of it the window fills
-    let (at, len) = ((r0 * 3 * dim * 2) as u64, ((n + 64) * 3 * dim * 2) as u64);
+    let (at, len) = (((r0 - d0) * 3 * dim * 2) as u64, ((n + 64) * 3 * dim * 2) as u64);
     let bg = rec.c.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("sv_flash"),
         layout: &pipe.get_bind_group_layout(0),
@@ -797,7 +816,7 @@ fn gres_k(
 
 /// One stream's MLP: norm+modulation, the input projection (and the gate for
 /// SwiGLU), the activation into its f16 panel, the output projection and the
-/// gated residual.
+/// gated residual. `h`, `g` and `xa` hold `band` rows, taken in turn.
 #[allow(clippy::too_many_arguments)]
 fn mlp_stream(
     rec: &mut Rec,
@@ -814,6 +833,7 @@ fn mlp_stream(
     zero: &wgpu::Buffer,
     rows_real: usize,
     rows_p: usize,
+    band: usize,
     dim: usize,
     ff: usize,
     flags: u32,
@@ -822,21 +842,27 @@ fn mlp_stream(
     let model = job.model;
     norm_k(rec, x, xn, zero, mods, rows_real, rows_p, dim, flags, moff)?;
     let p_in = mat_buf(c, model, &s.mlp_in)?;
-    rec.gemm(rows_p, ff, dim, ff, Epi::F16, &p_in, xn, h)?;
-    if job.swiglu {
-        let pm = s.mlp_gate.as_ref().ok_or("a SwiGLU stream without its gate")?;
-        let p_gate = mat_buf(c, model, pm)?;
-        rec.gemm(rows_p, ff, dim, ff, Epi::F16, &p_gate, xn, g)?;
-    }
+    let p_gate = match s.mlp_gate.as_ref() {
+        Some(m) if job.swiglu => Some(mat_buf(c, model, m)?),
+        None if job.swiglu => return err("a SwiGLU stream without its gate"),
+        _ => None,
+    };
     let b_in = opt_vec(c, model, s.mlp_in_b, ff)?;
     let (bb, hasb) = match &b_in {
         Some(b) => (b.as_ref(), 1u32),
         None => (zero, 0u32),
     };
-    let u = zi::ubuf(rec.c, &[(rows_p * ff) as u32, ff as u32, job.swiglu as u32, hasb, ff as u32, 0, 0, 0]);
-    rec.k("sv_act", ACT_SRC, "sv_act", &[h, g, bb, xa, &u], grid1(rows_p * ff / 4))?;
     let p_out = mat_buf(c, model, &s.mlp_out)?;
-    rec.gemm(rows_p, dim, ff, dim, Epi::F32, &p_out, xa, y)?;
+    for r0 in (0..rows_p).step_by(band) {
+        let m = band.min(rows_p - r0);
+        rec.gemm_at(m, ff, dim, Epi::F16, &p_in, (xn, r0), (h, 0))?;
+        if let Some(p) = &p_gate {
+            rec.gemm_at(m, ff, dim, Epi::F16, p, (xn, r0), (g, 0))?;
+        }
+        let u = zi::ubuf(rec.c, &[(m * ff) as u32, ff as u32, job.swiglu as u32, hasb, ff as u32, 0, 0, 0]);
+        rec.k("sv_act", ACT_SRC, "sv_act", &[h, g, bb, xa, &u], grid1(m * ff / 4))?;
+        rec.gemm_at(m, dim, ff, Epi::F32, &p_out, (xa, 0), (y, r0))?;
+    }
     let b_out = opt_vec(c, model, s.mlp_out_b, dim)?;
     gres_k(rec, x, y, mods, b_out.as_ref(), zero, rows_real, dim, dim, 0, 1, moff + 2 * dim)
 }
@@ -881,11 +907,34 @@ fn run_dit(c: &Ctx, job: &mut SvDitJob<'_>) -> Res<()> {
         Ok(job.blocks.iter().map(|b| b.mats().filter(|m| !have.is_some_and(|st| st.mats.contains_key(&m.idx))).map(plane_bytes).sum()).collect())
     };
     let (w2, f2) = (dim as u64 * 2, ff as u64 * 2);
+    // What one binding cannot hold goes in parts: the video stream's widest
+    // products by bands of rows, the attention's panel by groups of windows.
+    let lim = c.device.limits();
+    let maxb = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size);
+    let part = std::env::var("CMF_SEEDVR2_BAND_MB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(maxb, |v| (v << 20).min(maxb));
+    let band = ((part / (3 * w2).max(f2)) as usize / 128 * 128).clamp(128, nv_p);
+    let mut groups: Vec<Vec<std::ops::Range<usize>>> = Vec::with_capacity(job.plans.len());
+    let mut panel = 0usize;
+    for p in job.plans.iter() {
+        let mut v = Vec::new();
+        let mut at = 0;
+        while at + 1 < p.cu.len() {
+            let rows = |to: usize| (p.cu[to] - p.cu[at]) as usize;
+            let mut to = at + 1;
+            while to + 1 < p.cu.len() && (rows(to + 1) + 64) as u64 * 3 * w2 <= part {
+                to += 1;
+            }
+            panel = panel.max(rows(to));
+            v.push(at..to);
+            at = to;
+        }
+        groups.push(v);
+    }
     let act: u64 = (n_v as u64 * dim as u64 * 4 + n_t as u64 * dim as u64 * 4)
         + (nv_p as u64 * w2 + nt_p as u64 * w2)
-        + (nv_p as u64 * f2 + nt_p as u64 * f2) * (if job.swiglu { 3 } else { 2 })
-        + (nv_p as u64 * 3 * w2 + nt_p as u64 * 3 * w2)
-        + (cat_max as u64 + 64) * 3 * w2
+        + (band as u64 * f2 + nt_p as u64 * f2) * (if job.swiglu { 3 } else { 2 })
+        + (band as u64 * 3 * w2 + nt_p as u64 * 3 * w2)
+        + (panel as u64 + 64) * 3 * w2
         + cat_max as u64 * w2
         + (nv_p as u64 * dim as u64 * 4 + nt_p as u64 * dim as u64 * 4);
     let act = act + (64 << 20);
@@ -907,12 +956,7 @@ fn run_dit(c: &Ctx, job: &mut SvDitJob<'_>) -> Res<()> {
             room -= if *p { 0 } else { n };
         }
     }
-    let lim = c.device.limits();
-    let maxb = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size);
-    if n_v > 65535 || n_t > 65535 {
-        return err("a stream over the dispatch limit");
-    }
-    if (cat_max as u64 + 64) * 3 * w2 > maxb || nv_p as u64 * dim as u64 * 4 > maxb {
+    if (panel as u64 + 64) * 3 * w2 > maxb || nv_p as u64 * dim as u64 * 4 > maxb {
         return err("an activation over the binding limit");
     }
     // The plans' index and rotation tables.
@@ -955,17 +999,17 @@ fn run_dit(c: &Ctx, job: &mut SvDitJob<'_>) -> Res<()> {
     let tb = zi::sbuf(c, (n_t * dim * 4) as u64, "sv_t");
     let xn_v = zi::sbuf(c, (nv_p * dim * 2) as u64, "sv_xn_v");
     let xn_t = zi::sbuf(c, (nt_p * dim * 2) as u64, "sv_xn_t");
-    let xa_v = zi::sbuf(c, (nv_p * ff * 2) as u64, "sv_xa_v");
+    let xa_v = zi::sbuf(c, (band * ff * 2) as u64, "sv_xa_v");
     let xa_t = zi::sbuf(c, (nt_p * ff * 2) as u64, "sv_xa_t");
-    let qkv_v = zi::sbuf(c, (nv_p * 3 * dim * 2) as u64, "sv_qkv_v");
+    let qkv_v = zi::sbuf(c, (band * 3 * dim * 2) as u64, "sv_qkv_v");
     let qkv_t = zi::sbuf(c, (nt_p * 3 * dim * 2) as u64, "sv_qkv_t");
     // the last window's tiles read up to a block of rows past its end
-    let qkv_w = zi::sbuf(c, ((cat_max + 64) * 3 * dim * 2) as u64, "sv_qkv_w");
+    let qkv_w = zi::sbuf(c, ((panel + 64) * 3 * dim * 2) as u64, "sv_qkv_w");
     let att = zi::sbuf(c, (cat_max * dim * 2) as u64, "sv_att");
     let y_v = zi::sbuf(c, (nv_p * dim * 4) as u64, "sv_y_v");
     let y_t = zi::sbuf(c, (nt_p * dim * 4) as u64, "sv_y_t");
-    let h_v = zi::sbuf(c, (nv_p * ff * 2) as u64, "sv_h_v");
-    let g_v = zi::sbuf(c, if job.swiglu { (nv_p * ff * 2) as u64 } else { 64 }, "sv_g_v");
+    let h_v = zi::sbuf(c, (band * ff * 2) as u64, "sv_h_v");
+    let g_v = zi::sbuf(c, if job.swiglu { (band * ff * 2) as u64 } else { 64 }, "sv_g_v");
     let h_t = zi::sbuf(c, (nt_p * ff * 2) as u64, "sv_h_t");
     let g_t = zi::sbuf(c, if job.swiglu { (nt_p * ff * 2) as u64 } else { 64 }, "sv_g_t");
     c.queue.write_buffer(&xb, 0, bytemuck::cast_slice(job.x));
@@ -983,25 +1027,34 @@ fn run_dit(c: &Ctx, job: &mut SvDitJob<'_>) -> Res<()> {
             norm_k(&mut rec, &xb, &xn_v, &zero, &mods, n_v, nv_p, dim, 2, vo)?;
             norm_k(&mut rec, &tb, &xn_t, &zero, &mods, n_t, nt_p, dim, if skip { 0 } else { 2 }, to)?;
             let pq = mat_buf(c, model, &vid.qkv)?;
-            rec.gemm(nv_p, 3 * dim, dim, 3 * dim, Epi::F16, &pq, &xn_v, &qkv_v)?;
             let qb = opt_vec(c, model, vid.qkv_b, 3 * dim)?;
-            bias16_k(&mut rec, &qkv_v, qb.as_ref(), &zero, n_v, 3 * dim, 3 * dim)?;
             let pqt = mat_buf(c, model, &ts.qkv)?;
             rec.gemm(nt_p, 3 * dim, dim, 3 * dim, Epi::F16, &pqt, &xn_t, &qkv_t)?;
             let qbt = opt_vec(c, model, ts.qkv_b, 3 * dim)?;
             bias16_k(&mut rec, &qkv_t, qbt.as_ref(), &zero, n_t, 3 * dim, 3 * dim)?;
             let nq_v = vec_buf(c, model, vid.nq, 128)?;
             let nk_v = vec_buf(c, model, vid.nk, 128)?;
-            qkg_k(&mut rec, &qkv_v, &qkv_w, &pd.gv_dst, &pd.gv_src, pd.gv_len, &pd.cos, &pd.sin, 1, &nq_v, &nk_v, dim, pairs, heads)?;
             let nq_t = vec_buf(c, model, ts.nq, 128)?;
             let nk_t = vec_buf(c, model, ts.nk, 128)?;
             let (tcos, tsin, trope) = match &pd.tcos {
                 Some((a, b)) => (a, b, 1u32),
                 None => (&zero, &zero, 0u32),
             };
-            qkg_k(&mut rec, &qkv_t, &qkv_w, &pd.gt_dst, &pd.gt_src, pd.gt_len, tcos, tsin, trope, &nq_t, &nk_t, dim, pairs, heads)?;
-            for &(r0, n) in &pd.wins {
-                flash_k(&mut rec, &qkv_w, &att, r0, n, dim, heads)?;
+            for (gi, g) in groups[job.block_plan[bi]].iter().enumerate() {
+                let rows = (pd.wins[g.start].0, pd.wins[g.end - 1].0 + pd.wins[g.end - 1].1);
+                for r0 in (0..nv_p).step_by(band) {
+                    let m = band.min(nv_p - r0);
+                    // one band stays in place for every group
+                    if gi == 0 || band < nv_p {
+                        rec.gemm_at(m, 3 * dim, dim, Epi::F16, &pq, (&xn_v, r0), (&qkv_v, 0))?;
+                        bias16_k(&mut rec, &qkv_v, qb.as_ref(), &zero, m, 3 * dim, 3 * dim)?;
+                    }
+                    qkg_k(&mut rec, &qkv_v, &qkv_w, &pd.gv_dst, &pd.gv_src, pd.gv_len, &pd.cos, &pd.sin, 1, &nq_v, &nk_v, dim, pairs, heads, (r0, r0 + m), rows)?;
+                }
+                qkg_k(&mut rec, &qkv_t, &qkv_w, &pd.gt_dst, &pd.gt_src, pd.gt_len, tcos, tsin, trope, &nq_t, &nk_t, dim, pairs, heads, (0, n_t), rows)?;
+                for &(r0, n) in &pd.wins[g.clone()] {
+                    flash_k(&mut rec, &qkv_w, &att, rows.0, r0, n, dim, heads)?;
+                }
             }
             gath_k(&mut rec, &att, &xn_v, &pd.av_src, &pd.cu, &pd.vl, nv_p, n_v, dim, 0, pd.nwin)?;
             gath_k(&mut rec, &att, &xn_t, &zero, &pd.cu, &pd.vl, nt_p, n_t, dim, 1, pd.nwin)?;
@@ -1015,11 +1068,11 @@ fn run_dit(c: &Ctx, job: &mut SvDitJob<'_>) -> Res<()> {
             gres_k(&mut rec, &xb, &y_v, &mods, Some(&ob_v), &zero, n_v, dim, dim, 0, 1, vo + 2 * dim)?;
             gres_k(&mut rec, &tb, &y_t, &mods, Some(&ob_t), &zero, n_t, dim, dim, 0, if skip { 0 } else { 1 }, to + 2 * dim)?;
             // ── the MLPs
-            mlp_stream(&mut rec, c, job, vid, &xb, &xn_v, &xa_v, &h_v, &g_v, &y_v, &mods, &zero, n_v, nv_p, dim, ff, 2, vo + 3 * dim)?;
+            mlp_stream(&mut rec, c, job, vid, &xb, &xn_v, &xa_v, &h_v, &g_v, &y_v, &mods, &zero, n_v, nv_p, band, dim, ff, 2, vo + 3 * dim)?;
             if skip {
                 gres_k(&mut rec, &tb, &zero, &mods, None, &zero, n_t, dim, dim, 1, 0, 0)?;
             } else {
-                mlp_stream(&mut rec, c, job, ts, &tb, &xn_t, &xa_t, &h_t, &g_t, &y_t, &mods, &zero, n_t, nt_p, dim, ff, 2, to + 3 * dim)?;
+                mlp_stream(&mut rec, c, job, ts, &tb, &xn_t, &xa_t, &h_t, &g_t, &y_t, &mods, &zero, n_t, nt_p, nt_p, dim, ff, 2, to + 3 * dim)?;
             }
             if pass[bi] {
                 rec.submit();
