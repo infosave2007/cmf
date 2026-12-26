@@ -403,6 +403,263 @@ extern "C" __global__ void __launch_bounds__(256) q4_gdn_tc(const float* __restr
 #pragma unroll
         for (int q = 0; q < 4; q++) So[((u64)h * 128 + 8 * i + 2 * lid + (q & 1)) * dv + dj + 8 * (q >> 1)] = st[i][q];
 }
+#elif __CUDA_ARCH__ == 700
+// Volta (sm_70) f16 tensor core GDN scan (`m8n8k4`).
+// A warp computes 16 value columns of one head's state S[128][16] (transposed).
+// The 4 quadpairs split the 128 key dimension into 4 slices of 32 keys each,
+// keeping the state in f32 registers across the entire prompt chunk.
+#define GDN70_ROW(lane, i) ((((lane) & 1) | (((lane) >> 4) << 2)) + (((i) & 2) ? 2 : 0))
+#define GDN70_COL(lane, i) (((lane) & 2) + ((i) & 1) + (((i) & 4) ? 4 : 0))
+__device__ __forceinline__ u32 gdn70_f2h2(float lo, float hi) { return (u32)f2h_sat(lo) | ((u32)f2h_sat(hi) << 16); }
+__device__ __forceinline__ void gdn70_mma84(float* c, u32 a0, u32 a1, u32 b0, u32 b1) {
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]),
+          "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+}
+
+extern "C" __global__ void __launch_bounds__(256) q4_gdn_tc(const float* __restrict__ cq, const u16* __restrict__ kqh,
+                                                            const u8* __restrict__ ctl, const float* S, float* So,
+                                                            float* __restrict__ o, int n, int c_dim, int nv, int nk, int dv)
+{
+    __shared__ __align__(16) u16 sh_kq[2 * GDN_B][136];   // [0..15]: K, [16..31]: Q
+    __shared__ __align__(16) u16 sh_mn[2 * GDN_B][24];    // [0..15]: M, [16..31]: N (48 B stride: 16 B aligned)
+    __shared__ __align__(16) float sh_g[2 * GDN_B];       // [0..15]: G, [16..31]: R[B-1]
+    // Shared staging for state fragments and tiny 16x16 intermediates (max 4 warps = 128 threads, or 2 warps = 64).
+    // Layout: [warp][qp][16 val][36 key] (u16) — wait: to fit 4 warps in 48 KB SMEM, stage one vtile (8 val) at a time!
+    // One vtile of 8 val x 32 key per qp per warp: 4 warps x 4 qp x 8 x 36 x 2 B = 9,216 B!
+    // Even for 8 warps (256 threads), 8 x 4 x 8 x 36 x 2 B = 18,432 B -> total ~29 KB (fits easily in 48 KB SMEM).
+    __shared__ __align__(16) u16 sh_st[8][4][8][36];
+    __shared__ __align__(16) u16 sh_d[8][16][20];
+
+    const int tid = threadIdx.x, T = blockDim.x, lane = tid & 31, warp = tid >> 5;
+    const int qp = (lane >> 2) & 3;
+    const int q = (lane & 3) | ((lane >> 4) << 2);
+    const int h = blockIdx.x, ko = h / (nv / nk), runs = (n + GDN_B - 1) / GDN_B;
+    const int dj = blockIdx.y * (T >> 1) + warp * 16;
+    const int k0 = qp * 32;
+    const u64 vo = (u64)2 * nk * 128 + (u64)h * dv + dj;
+
+    // Each quadpair holds 2 value tiles (8 each = 16) x 4 key tiles (8 each = 32) in f32 registers.
+    float st[2][4][8];
+#pragma unroll
+    for (int vt = 0; vt < 2; vt++) {
+#pragma unroll
+        for (int kt = 0; kt < 4; kt++) {
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const int rr = vt * 8 + GDN70_ROW(lane, i);
+                const int kk = k0 + kt * 8 + GDN70_COL(lane, i);
+                st[vt][kt][i] = S[((u64)h * 128 + kk) * dv + dj + rr];
+            }
+        }
+    }
+
+    for (int b = 0; b < runs; b++) {
+        const int t0 = b * GDN_B;
+        // Stage K, Q (f16) and control (M, N f16; G, R f32) into shared memory.
+        for (int i = tid; i < 2 * GDN_B * 16; i += T) {
+            const int row = i >> 4, c = (i & 15) * 8;
+            const u16* from = kqh + ((u64)(t0 + (row & 15)) * nk + ko) * 256 + (row < 16 ? 0 : 128) + c;
+            *(uint4*)&sh_kq[row][c] = *(const uint4*)from;
+        }
+        const u8* cf = ctl + ((u64)b * nv + h) * GDN_CTLH;
+        for (int i = tid; i < 2 * GDN_B * 2; i += T) {
+            const int row = i >> 1, c = (i & 1) * 8;
+            *(uint4*)&sh_mn[row][c] = *(const uint4*)(cf + (row * 16 + c) * 2);
+        }
+        if (tid < 2 * GDN_B) {
+            sh_g[tid] = ((const float*)(cf + 2 * GDN_B * GDN_B * 2))[tid];
+        }
+        __syncthreads();
+
+        // Step 1: X = S^T K^T, Y = S^T Q^T (split K=128 across 4 quadpairs -> 32 keys each).
+        float x[2][2][8], y[2][2][8];
+#pragma unroll
+        for (int vt = 0; vt < 2; vt++) {
+            // Stage this vtile's f16 state slice for the quadpair (no warp barrier needed: same warp!).
+#pragma unroll
+            for (int kt = 0; kt < 4; kt++) {
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    sh_st[warp][qp][GDN70_ROW(lane, i)][kt * 8 + GDN70_COL(lane, i)] = f2h_sat(st[vt][kt][i]);
+                }
+            }
+            __syncwarp();
+#pragma unroll
+            for (int tt = 0; tt < 2; tt++) {
+#pragma unroll
+                for (int i = 0; i < 8; i++) { x[vt][tt][i] = 0.0f; y[vt][tt][i] = 0.0f; }
+            }
+#pragma unroll
+            for (int ks = 0; ks < 8; ks++) {
+                const uint2 av = *(const uint2*)&sh_st[warp][qp][q][ks * 4];
+                const u32 a0 = av.x, a1 = av.y;
+#pragma unroll
+                for (int tt = 0; tt < 2; tt++) {
+                    const uint2 kv = *(const uint2*)&sh_kq[tt * 8 + q][k0 + ks * 4];
+                    const uint2 qv = *(const uint2*)&sh_kq[16 + tt * 8 + q][k0 + ks * 4];
+                    gdn70_mma84(x[vt][tt], a0, a1, kv.x, kv.y);
+                    gdn70_mma84(y[vt][tt], a0, a1, qv.x, qv.y);
+                }
+            }
+            __syncwarp();
+        }
+        // Reduce X and Y across quadpairs (lanes separated by 4 and 8).
+#pragma unroll
+        for (int vt = 0; vt < 2; vt++) {
+#pragma unroll
+            for (int tt = 0; tt < 2; tt++) {
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    float xv = x[vt][tt][i], yv = y[vt][tt][i];
+                    xv += __shfl_xor_sync(0xffffffffu, xv, 4);
+                    xv += __shfl_xor_sync(0xffffffffu, xv, 8);
+                    yv += __shfl_xor_sync(0xffffffffu, yv, 4);
+                    yv += __shfl_xor_sync(0xffffffffu, yv, 8);
+                    x[vt][tt][i] = xv;
+                    y[vt][tt][i] = yv;
+                }
+            }
+        }
+
+        // Step 2: sh_d = f16(V^T - X * diag(G)), Y *= diag(G).
+        if (qp == 0) {
+#pragma unroll
+            for (int vt = 0; vt < 2; vt++) {
+#pragma unroll
+                for (int tt = 0; tt < 2; tt++) {
+#pragma unroll
+                    for (int i = 0; i < 8; i++) {
+                        const int rr = vt * 8 + GDN70_ROW(lane, i);
+                        const int tc = tt * 8 + GDN70_COL(lane, i);
+                        const float g = sh_g[tc];
+                        const float vv = (t0 + tc < n) ? cq[(u64)(t0 + tc) * c_dim + vo + rr] : 0.0f;
+                        sh_d[warp][rr][tc] = f2h_sat(vv - g * x[vt][tt][i]);
+                        y[vt][tt][i] *= g;
+                    }
+                }
+            }
+        }
+        __syncwarp();
+
+        // Step 3: D^T = (V^T - X G) M^T (4 quadpairs split K=16 -> 1 mma step per quadpair!).
+        float d[2][2][8];
+#pragma unroll
+        for (int vt = 0; vt < 2; vt++) {
+            const uint2 av = *(const uint2*)&sh_d[warp][vt * 8 + q][qp * 4];
+#pragma unroll
+            for (int tt = 0; tt < 2; tt++) {
+#pragma unroll
+                for (int i = 0; i < 8; i++) d[vt][tt][i] = 0.0f;
+                const uint2 mv = *(const uint2*)&sh_mn[tt * 8 + q][qp * 4];
+                gdn70_mma84(d[vt][tt], av.x, av.y, mv.x, mv.y);
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    float dv0 = d[vt][tt][i];
+                    dv0 += __shfl_xor_sync(0xffffffffu, dv0, 4);
+                    dv0 += __shfl_xor_sync(0xffffffffu, dv0, 8);
+                    d[vt][tt][i] = dv0;
+                }
+            }
+        }
+        __syncwarp();
+        // Store f16(D^T) for O^T = Y G + D^T N^T.
+        if (qp == 0) {
+#pragma unroll
+            for (int vt = 0; vt < 2; vt++) {
+#pragma unroll
+                for (int tt = 0; tt < 2; tt++) {
+#pragma unroll
+                    for (int i = 0; i < 8; i++) {
+                        sh_d[warp][vt * 8 + GDN70_ROW(lane, i)][tt * 8 + GDN70_COL(lane, i)] = f2h_sat(d[vt][tt][i]);
+                    }
+                }
+            }
+        }
+        __syncwarp();
+
+        // Step 4: O^T = Y G + D^T N^T (1 mma step per quadpair + shuffle reduce).
+#pragma unroll
+        for (int vt = 0; vt < 2; vt++) {
+            const uint2 av = *(const uint2*)&sh_d[warp][vt * 8 + q][qp * 4];
+#pragma unroll
+            for (int tt = 0; tt < 2; tt++) {
+                float ot[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                const uint2 nv_w = *(const uint2*)&sh_mn[16 + tt * 8 + q][qp * 4];
+                gdn70_mma84(ot, av.x, av.y, nv_w.x, nv_w.y);
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    float ov = ot[i];
+                    ov += __shfl_xor_sync(0xffffffffu, ov, 4);
+                    ov += __shfl_xor_sync(0xffffffffu, ov, 8);
+                    if (qp == 0) {
+                        const int rr = vt * 8 + GDN70_ROW(lane, i);
+                        const int tc = tt * 8 + GDN70_COL(lane, i);
+                        if (t0 + tc < n) o[((u64)(t0 + tc) * nv + h) * dv + dj + rr] = y[vt][tt][i] + ov;
+                    }
+                }
+            }
+        }
+        __syncwarp();
+
+        // Step 5: Store f16(D^T * diag(R[B-1])) and update S^T = g_last * S^T + (D^T diag(R)) K.
+        if (qp == 0) {
+#pragma unroll
+            for (int vt = 0; vt < 2; vt++) {
+#pragma unroll
+                for (int tt = 0; tt < 2; tt++) {
+#pragma unroll
+                    for (int i = 0; i < 8; i++) {
+                        const int rr = vt * 8 + GDN70_ROW(lane, i);
+                        const int tc = tt * 8 + GDN70_COL(lane, i);
+                        sh_d[warp][rr][tc] = f2h_sat(d[vt][tt][i] * sh_g[GDN_B + tc]);
+                    }
+                }
+            }
+        }
+        __syncwarp();
+        const float gl = sh_g[GDN_B - 1];
+#pragma unroll
+        for (int vt = 0; vt < 2; vt++) {
+#pragma unroll
+            for (int kt = 0; kt < 4; kt++) {
+#pragma unroll
+                for (int i = 0; i < 8; i++) st[vt][kt][i] *= gl;
+            }
+        }
+#pragma unroll
+        for (int tk = 0; tk < 4; tk++) {
+            const uint2 a0 = *(const uint2*)&sh_d[warp][q][tk * 4];
+            const uint2 a1 = *(const uint2*)&sh_d[warp][8 + q][tk * 4];
+#pragma unroll
+            for (int kt = 0; kt < 4; kt++) {
+                const int kk = k0 + kt * 8 + q;
+                const u32 b0 = (u32)sh_kq[tk * 4 + 0][kk] | ((u32)sh_kq[tk * 4 + 1][kk] << 16);
+                const u32 b1 = (u32)sh_kq[tk * 4 + 2][kk] | ((u32)sh_kq[tk * 4 + 3][kk] << 16);
+                gdn70_mma84(st[0][kt], a0.x, a0.y, b0, b1);
+                gdn70_mma84(st[1][kt], a1.x, a1.y, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Store final f32 state back to global memory.
+#pragma unroll
+    for (int vt = 0; vt < 2; vt++) {
+#pragma unroll
+        for (int kt = 0; kt < 4; kt++) {
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const int rr = vt * 8 + GDN70_ROW(lane, i);
+                const int kk = k0 + kt * 8 + GDN70_COL(lane, i);
+                So[((u64)h * 128 + kk) * dv + dj + rr] = st[vt][kt][i];
+            }
+        }
+    }
+}
 #else
 extern "C" __global__ void q4_gdn_tc() {}
 #endif

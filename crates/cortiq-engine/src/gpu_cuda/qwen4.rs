@@ -1224,6 +1224,18 @@ fn tube_dp4a_on() -> bool {
     *V.get_or_init(|| prec().0 == Gemm::Half && env_default_on("CMF_QWEN_TUBE_DP4A"))
 }
 
+/// `CMF_QWEN_PROMPT_DP4A_MAX=<n>`: in prompt chunks, experts routed to at most `n` tokens run straight through
+/// the `__dp4a` int8 kernels without expanding 3 MB weights to 6 MB FP16 for cuBLAS (0 = off).
+fn prompt_dp4a_max() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CMF_QWEN_PROMPT_DP4A_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(24)
+    })
+}
+
 fn qsa_ks() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
     *V.get_or_init(|| {
@@ -1422,11 +1434,16 @@ fn scan(c: &Ctx, q: &QFuncs, d: &Dims, mix: u64, gb: u64, st: u64, st2: u64, out
         // the state as tensor-core accumulators (`q4_gdn_tc`), fast precision, compute capability 8.0 and later;
         // `CMF_QWEN_SCAN_TC=0`: the f32 kernel. Two to eight warps a block (`=2|4|8`)
         static TC: OnceLock<usize> = OnceLock::new();
-        let warps = *TC.get_or_init(|| std::env::var("CMF_QWEN_SCAN_TC").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4));
+        let warps = *TC.get_or_init(|| {
+            std::env::var("CMF_QWEN_SCAN_TC")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(4)
+        });
         let kq = (runs * d.nv * GDN_CTLH).next_multiple_of(256);
         if matches!(warps, 2 | 4 | 8)
             && prec().0 == Gemm::Half
-            && arch_num(c) >= 80
+            && (arch_num(c) >= 80 || c.is_volta())
             && d.dv.is_multiple_of(16 * warps)
             && kq + runs * GDN_B * d.nk * 512 <= ctl.1
         {
@@ -5128,9 +5145,10 @@ impl Seg {
             let need_arena = force || tube_bytes + (8 << 30) > cap;
             if need_arena {
                 eprintln!(
-                    "qwen4 cuda: 8-bit routed experts ({:.1} GiB) exceed card budget ({:.1} GiB); using GB_Q8 Arena + ZeroCopy",
+                    "qwen4 cuda: 8-bit routed experts ({:.1} GiB) exceed card budget ({:.1} GiB); using GB_Q8 Arena{}",
                     tube_bytes as f64 / (1u64 << 30) as f64,
-                    cap as f64 / (1u64 << 30) as f64
+                    cap as f64 / (1u64 << 30) as f64,
+                    if zero_copy() { " + ZeroCopy" } else { "" }
                 );
             }
             need_arena
@@ -5424,7 +5442,7 @@ impl Seg {
             wts: b.buf(n * topk * 4)?,
             rowtok: b.buf(xr * 4)?,
             tokrow: b.buf(n * topk * 4)?,
-            slots: b.buf((xb * 8).max(tape.max(SMALL_ROWS) * (topk + 1) * (unit_words() + 1) * 4).max((lean_units * unit_words() + SMALL_ROWS * (topk + 1)) * 4))?,
+            slots: b.buf((xb * 8).max(512 * unit_words() * 4).max(tape.max(SMALL_ROWS) * (topk + 1) * (unit_words() + 1) * 4).max((lean_units * unit_words() + SMALL_ROWS * (topk + 1)) * 4))?,
             units_meta: b.zeroed(16)?,
             xg: b.buf(if lean_nv { 16 } else { xr * d.h * es })?,
             g: b.buf((if lean_nv { 0 } else { xr * d.inter * es }).max(n.max(tape.max(SMALL_ROWS) * (topk + 1) * unit_rows()).max(lean_units * unit_rows()) * d.inter * 4))?,
@@ -6538,8 +6556,23 @@ impl Seg {
         // the free slots only: the MTP head's experts already hold theirs, and an admission past the room
         // would evict a hotter expert of an earlier layer
         let room = arena.n.saturating_sub(arena.used);
-        for &(l, e) in ranked.iter().filter(|&&(l, e)| l < layers.len() && e < d.ne && is_arena_exp(&layers[l].moe.experts[e], d)).take(room) {
-            by_layer[l].push(e);
+        if ranked.is_empty() && room > 0 && !arena.holds_main() {
+            let mut left = room;
+            'fill: for e in 0..d.ne {
+                for (li, l) in layers.iter().enumerate() {
+                    if left == 0 {
+                        break 'fill;
+                    }
+                    if e < l.moe.experts.len() && is_arena_exp(&l.moe.experts[e], d) {
+                        by_layer[li].push(e);
+                        left -= 1;
+                    }
+                }
+            }
+        } else {
+            for &(l, e) in ranked.iter().filter(|&&(l, e)| l < layers.len() && e < d.ne && is_arena_exp(&layers[l].moe.experts[e], d)).take(room) {
+                by_layer[l].push(e);
+            }
         }
         let mut slot_of = vec![0u64; d.ne];
         let mut n = 0;
@@ -6568,13 +6601,14 @@ impl Seg {
         if reg.as_deref() != Some("0") && arena.stage.is_some() && arena.pins.is_none() {
             let budget = std::env::var("CMF_QWEN_CUDA_REG_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(usize::MAX, |mb| mb << 20);
             let mut sel: Vec<Vec<bool>> = vec![vec![true; d.ne]; layers.len()];
-            // `CMF_QWEN_CUDA_REG_ALL=1`: the arena's own experts too (default on for lean cards)
-            let reg_all = match std::env::var("CMF_QWEN_CUDA_REG_ALL").ok().as_deref().map(str::trim) {
+            // `CMF_QWEN_CUDA_REG_ALL=1`: the arena's own experts too (default on for lean cards when RAM fits)
+            let reg_all_env = std::env::var("CMF_QWEN_CUDA_REG_ALL").ok().map(|v| v.trim().to_string());
+            let mut reg_all = match reg_all_env.as_deref() {
                 Some("1") => true,
                 Some("0") => false,
                 _ => lean_card(),
             };
-            if !reg_all {
+            let exclude_arena = |sel: &mut [Vec<bool>]| {
                 // the experts the arena holds now, not the profile's head: these two differ by what did not fit
                 for &key in arena.map.keys() {
                     let (l, e) = ((key >> 16) as usize, (key & 0xffff) as usize);
@@ -6582,6 +6616,20 @@ impl Seg {
                         sel[l][e] = false;
                     }
                 }
+            };
+            if reg_all && reg_all_env.is_none() {
+                let (avail, table) = (crate::qwen4_exp::mem_available(), crate::qwen4_exp::ple_table_bytes(layers));
+                let all_arena: usize = layers
+                    .iter()
+                    .flat_map(|l| l.moe.experts.iter())
+                    .filter(|f| is_arena_exp(f, d))
+                    .count();
+                if all_arena * slot_bytes(d) + table + (8 << 30) > avail {
+                    reg_all = false;
+                }
+            }
+            if !reg_all {
+                exclude_arena(&mut sel);
                 // zero copy: `CMF_QWEN_ZC_SPARE=<n>` pins up to n of the arena's coldest experts too, as far as the
                 // RAM holds them beside the n-gram table with 8 GB to spare, so a refill (`CMF_QWEN_SELF_PACK=1`)
                 // may trade them for what a request routes to. Off by default: the refill from the prompt's
@@ -6720,6 +6768,13 @@ impl Seg {
         Ok(n)
     }
 
+    /// Whether this segment has arena-backed experts outside VRAM without pinned host pages.
+    fn has_unpinned_spill(&self) -> bool {
+        !self.arena.holds_main()
+            && !self.layers.iter().all(|l| l.moe.all_tubes)
+            && self.arena.pins.is_none()
+    }
+
     /// Forget the sequence: recurrent state to zero, attention state empty.
     pub(crate) fn reset(&mut self) -> Res<()> {
         let k = &self.k;
@@ -6811,7 +6866,40 @@ impl Dev {
     pub(crate) fn new(globals: &Globals, layers: &[Layer], cfg: &Cfg, inv_freq: &[f32], n_cap: usize, mtp: Option<&MtpParts>, flash: Option<&FlashParts>) -> Res<Self> {
         let (mut ords, _) = super::spread_ords();
         ords.truncate(layers.len().max(1));
-        let cut = super::layer_cut(layers.len(), ords.len());
+        let mut cut = super::layer_cut(layers.len(), ords.len());
+        if std::env::var("CMF_CUDA_SPLIT").is_err()
+            && ords.len() >= 2
+            && layers.len() >= ords.len() * 4
+            && (mtp.is_some() || flash.is_some())
+            && globals.looped.is_none()
+        {
+            let total_exp_bytes: u64 = layers
+                .iter()
+                .flat_map(|l| l.moe.experts.iter())
+                .map(|f| {
+                    let q = f.gate_proj.mapped_bytes().map_or(0, |b| b.len())
+                        + f.up_proj.mapped_bytes().map_or(0, |b| b.len())
+                        + f.down_proj.mapped_bytes().map_or(0, |b| b.len());
+                    q as u64
+                })
+                .sum();
+            let card_cap = std::env::var("CMF_GPU_VRAM_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map_or_else(vram_budget, |mb| vram_budget().min(mb << 20));
+            let per_card_exp = total_exp_bytes / ords.len() as u64;
+            if per_card_exp + (6 << 30) > card_cap {
+                let last_cut = ords.len() - 1;
+                if cut[last_cut] + 1 < cut[ords.len()] {
+                    cut[last_cut] += 1;
+                    eprintln!(
+                        "qwen4 cuda: constrained cards ({:.1} GiB cap, {:.1} GiB experts/card); shifting 1 layer off last card -> cut {cut:?}",
+                        card_cap as f64 / (1u64 << 30) as f64,
+                        per_card_exp as f64 / (1u64 << 30) as f64
+                    );
+                }
+            }
+        }
         // a looped stack: one card holds the whole core, so a cut through it is refused before any card is filled
         // (the host path, which walks the passes too, then takes the sequence)
         if let Some(a) = globals.looped.as_ref()
@@ -7073,6 +7161,11 @@ impl Dev {
             placed += super::on_card(seg.k.c, || seg.prefill(&layers[lo..hi], &own))?;
         }
         Ok(placed)
+    }
+
+    /// True if any card holds unpinned experts outside its VRAM arena (so `cache_trim` must not drop them).
+    pub(crate) fn has_unpinned_spill(&self) -> bool {
+        self.segs.iter().any(|seg| seg.has_unpinned_spill())
     }
 
     /// Forget the sequence: position 0, the recurrent state and the histories cleared.
@@ -8345,7 +8438,7 @@ impl Core {
             };
         }
         if d.gbits == GB_Q8 {
-            let rb = 16usize;
+            let rb = if c.is_volta() && d.inter.is_multiple_of(64) { 64usize } else { 16usize };
             let sh_q8 = 2 * unit_rows() * (d.h / 16) * 20;
             return unsafe {
                 c.launch(
@@ -8390,7 +8483,15 @@ impl Core {
             };
         }
         if d.gbits == GB_Q8 {
-            let rb = if d.h.is_multiple_of(32) { 32usize } else { 16usize };
+            let rb = if c.is_volta() && nu >= 16 && d.h.is_multiple_of(64) {
+                64usize
+            } else if c.is_volta() && d.h.is_multiple_of(128) {
+                128usize
+            } else if d.h.is_multiple_of(32) {
+                32usize
+            } else {
+                16usize
+            };
             let sh_q8 = unit_rows() * (d.inter / 16) * 20;
             return unsafe {
                 c.launch(
@@ -9261,7 +9362,16 @@ impl Core {
                     }
                     if use_tube_lean {
                         let dp4a = tube_dp4a_on();
-                        let (rb_gu, rb_d) = (16usize, if dp4a && d.h.is_multiple_of(32) { 32usize } else { 16usize });
+                        let rb_gu = if dp4a && c.is_volta() && d.inter.is_multiple_of(32) { 32usize } else { 16usize };
+                        let rb_d = if dp4a && c.is_volta() && nu >= 16 && d.h.is_multiple_of(64) {
+                            64usize
+                        } else if dp4a && c.is_volta() && d.h.is_multiple_of(128) {
+                            128usize
+                        } else if dp4a && d.h.is_multiple_of(32) {
+                            32usize
+                        } else {
+                            16usize
+                        };
                         let (k_gu, k_d) = if dp4a { (sm.tube_gu_dp4a, sm.tube_d_dp4a) } else { (sm.tube_gu, sm.tube_d) };
                         unsafe {
                             c.launch(
@@ -9547,11 +9657,18 @@ impl Core {
                 if nu > nu_q {
                     // the tubes: 16 rows a block, both matrices staged for every row of a unit
                     let dp4a = tube_dp4a_on();
-                    let (rb_gu, rb_d, tu) = (
-                        16usize,
-                        if dp4a && d.h.is_multiple_of(32) { 32usize } else { 16usize },
-                        s.slots.ptr + (nu_q * unit_words() * 4) as u64,
-                    );
+                    let nt = nu - nu_q;
+                    let rb_gu = if dp4a && c.is_volta() && d.inter.is_multiple_of(32) { 32usize } else { 16usize };
+                    let rb_d = if dp4a && c.is_volta() && nt >= 16 && d.h.is_multiple_of(64) {
+                        64usize
+                    } else if dp4a && c.is_volta() && d.h.is_multiple_of(128) {
+                        128usize
+                    } else if dp4a && d.h.is_multiple_of(32) {
+                        32usize
+                    } else {
+                        16usize
+                    };
+                    let tu = s.slots.ptr + (nu_q * unit_words() * 4) as u64;
                     let (tsh_gu, tsh_d, k_gu, k_d) = if dp4a {
                         (
                             2 * unit_rows() * (d.h / 16) * 20,
@@ -9704,6 +9821,52 @@ impl Core {
                     GroupedIo { folded: s.folded.ptr, folded_h: s.folded_h.ptr, logits: s.logits.ptr, wts: s.wts.ptr, inject_hyper_iw: None },
                 );
             }
+        } else if prompt_overlap_on()
+            && per == 0
+            && !arena.zc_full
+            && !arena.whole()
+            && li < arena.main_layers()
+            && !cold.is_empty()
+        {
+            let mut hit_order: Vec<usize> = Vec::with_capacity(order.len());
+            let mut miss_order: Vec<usize> = Vec::with_capacity(cold.len());
+            let pass = arena.pass;
+            for &e in &order {
+                if lw.tubes[e] >= 0 {
+                    hit_order.push(e);
+                    continue;
+                }
+                match arena.map.get(&(((li as u32) << 16) | e as u32)) {
+                    Some(&sl) => {
+                        arena.last[sl as usize] = pass;
+                        slot_of[e] = arena.buf.ptr + (sl as usize * arena.slot) as u64;
+                        hit_order.push(e);
+                    }
+                    None => miss_order.push(e),
+                }
+            }
+            if !hit_order.is_empty() && !miss_order.is_empty() && arena.all_pinned(li, &miss_order) {
+                unsafe { cu::event::record(self.dma.ready, c.stream) }.map_err(derr)?;
+                unsafe { cs::cuStreamWaitEvent(self.dma.stream, self.dma.ready, 0) }.result().map_err(derr)?;
+                arena.admit_layer_on(li, &miss_order, &layer.moe.experts, d, c, self.dma.stream, &mut slot_of)?;
+                unsafe { cu::event::record(self.dma.done, self.dma.stream) }.map_err(derr)?;
+                self.lap(6)?;
+                let mut first = true;
+                first = self.run_prompt_experts(lw, &lists, &hit_order, &slot_of, n, li, first, half, inv, alpha)?;
+                if first {
+                    go!(c, q.zero, (blocks(n * d.h), 1), 256; s.blk.ptr, (n * d.h) as u64);
+                }
+                if let Some(sh) = &lw.shared {
+                    self.run_prompt_shared(lw, sh, n, inv, alpha)?;
+                }
+                unsafe { cs::cuStreamWaitEvent(c.stream, self.dma.done, 0) }.result().map_err(derr)?;
+                let _ = self.run_prompt_experts(lw, &lists, &miss_order, &slot_of, n, li, false, half, inv, alpha)?;
+                self.lap(7)?;
+                if lw.shared.is_some() {
+                    self.lap(8)?;
+                }
+                return Ok(());
+            }
         }
         // `hold` (the MTP head's step) keeps its experts in the arena already
         if !(li < arena.main_layers() && arena.resolve_layer(li, &cold, &mut slot_of)) {
@@ -9729,15 +9892,112 @@ impl Core {
             // check mode: keep the grouped result, the batched path runs too and the two are compared
             xg_saved = Some(self.grab(s.blk.ptr, n * d.h)?);
         }
-        let (mut i, mut first) = (0usize, true);
-        while i < order.len() {
-            let ne_max = lists[order[i]].len();
+        let first = self.run_prompt_experts(lw, &lists, &order, &slot_of, n, li, true, half, inv, alpha)?;
+        if first {
+            go!(c, q.zero, (blocks(n * d.h), 1), 256; s.blk.ptr, (n * d.h) as u64);
+        }
+        self.lap(7)?;
+        if let Some(sh) = &lw.shared {
+            self.run_prompt_shared(lw, sh, n, inv, alpha)?;
+            self.lap(8)?;
+        }
+        if let Some(a) = xg_saved {
+            let b = self.grab(s.blk.ptr, n * d.h)?;
+            let (mut worst, mut at, mut dd, mut bb) = (0f32, 0usize, 0f64, 0f64);
+            for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                if (x - y).abs() > worst {
+                    (worst, at) = ((x - y).abs(), i);
+                }
+                dd += ((x - y) as f64).powi(2);
+                bb += (*y as f64).powi(2);
+            }
+            let scale = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+            eprintln!(
+                "qwen4 cuda: grouped check layer {li} rows {n}: rms diff / rms {:.3e}, max diff {worst:e} at {at} (grouped {} batched {}), scale {scale:e}",
+                (dd / bb.max(1e-30)).sqrt(),
+                a[at],
+                b[at]
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_prompt_shared(&self, lw: &MoeW, sh: &Buf, n: usize, inv: f32, alpha: f32) -> Res<()> {
+        let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
+        if lw.shared_tube >= 0 {
+            self.expand_tube(lw.shared_tube as usize, 0)?;
+        } else {
+            self.put(s.slots.ptr, &[sh.ptr])?;
+            if d.gbits == GB_Q8 {
+                go!(c, q.expand_exp_q8, (blocks(d.inter * d.h / 8), 3), 256;
+                    s.slots.ptr, s.wg.ptr, s.wu.ptr, s.wd.ptr, d.inter as i32, d.h as i32, self.hi, d.sgu as u64, d.sd as u64);
+            } else {
+                go!(c, if d.gbits == GB_NV { q.expand_nv } else { q.expand_exp }, (blocks(d.inter * d.h / 8), 3), 256;
+                    s.slots.ptr, s.wg.ptr, s.wu.ptr, s.wd.ptr, d.inter as i32, d.h as i32, self.hi, d.gbits as i32);
+            }
+        }
+        // one GEMM per projection over all tokens, f32 results
+        self.gemm_w(s.wg.ptr, d.inter, d.h, s.folded_h.ptr, n, s.g.ptr, self.gw)?;
+        self.gemm_w(s.wu.ptr, d.inter, d.h, s.folded_h.ptr, n, s.u.ptr, self.gw)?;
+        go!(c, q.act, (blocks(n * d.inter), 1), 256; s.g.ptr, s.u.ptr, s.ah.ptr, (n * d.inter) as u64, 0i32, self.hi, inv);
+        unsafe { c.gemm(true, false, d.h, n, d.inter, alpha, s.wd.ptr, d.inter, s.ah.ptr, d.inter, 0.0, s.d.ptr, d.h, self.gw) }?;
+        go!(c, q.shared_add, (blocks(n * d.h), 1), 256; s.blk.ptr, s.d.ptr, s.logits.ptr, n as i32, d.h as i32, lw.r as i32, lw.gcol);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_prompt_experts(
+        &self,
+        lw: &MoeW,
+        lists: &[Vec<u32>],
+        order: &[usize],
+        slot_of: &[u64],
+        n: usize,
+        li: usize,
+        mut first: bool,
+        half: bool,
+        inv: f32,
+        alpha: f32,
+    ) -> Res<bool> {
+        let (d, s, c, q, sm) = (&self.d, &self.s, self.c, self.q, &self.q.sm);
+        let topk = lw.topk;
+        let dp4a_max = prompt_dp4a_max();
+        let (tsh_gu, tsh_d) = (2 * unit_rows() * (d.h / 16) * 20, unit_rows() * (d.inter / 16) * 20);
+        let dp4a_ok = dp4a_max > 0
+            && tube_dp4a_on()
+            && !self.range
+            && (lw.all_tubes || d.gbits == GB_Q8)
+            && d.inter.is_multiple_of(16)
+            && d.h.is_multiple_of(16)
+            && tsh_gu <= sm.ex_max
+            && tsh_d <= sm.ex_max;
+        let mut big: Vec<usize> = Vec::with_capacity(order.len());
+        let mut tail: Vec<usize> = Vec::new();
+        if dp4a_ok {
+            for &e in order {
+                let len = lists[e].len();
+                if len == 0 {
+                    continue;
+                }
+                if len <= dp4a_max {
+                    tail.push(e);
+                } else {
+                    big.push(e);
+                }
+            }
+        } else {
+            big.extend_from_slice(order);
+        }
+        let mut i = 0usize;
+        while i < big.len() {
+            let ne_max = lists[big[i]].len();
             if ne_max > self.xr {
                 return Err("qwen4 cuda: an expert with more rows than the sub-batch".into());
             }
             let mut b = 1usize;
-            while i + b < order.len() && b < self.xb && (b + 1) * ne_max <= self.xr {
-                if b >= 8 && lists[order[i + b]].len() * 2 < ne_max {
+            while i + b < big.len() && b < self.xb && (b + 1) * ne_max <= self.xr {
+                if b >= 8 && lists[big[i + b]].len() * 2 < ne_max {
                     break;
                 }
                 b += 1;
@@ -9750,7 +10010,7 @@ impl Core {
             let mut rowtok = vec![-1i32; rows];
             let mut tokrow = vec![-1i32; n * topk];
             for j in 0..b {
-                let e = order[i + j];
+                let e = big[i + j];
                 slots[j] = slot_of[e];
                 if slots[j] != 0 {
                     has_cold = true;
@@ -9784,7 +10044,7 @@ impl Core {
                         s.slots.ptr, s.wg.ptr, s.wu.ptr, s.wd.ptr, d.inter as i32, d.h as i32, self.hi);
                 } else {
                     for j in 0..b {
-                        let t = lw.tubes[order[i + j]];
+                        let t = lw.tubes[big[i + j]];
                         if t >= 0 {
                             self.expand_tube(t as usize, j)?;
                         }
@@ -9824,50 +10084,111 @@ impl Core {
             first = false;
             i += b;
         }
-        if first {
-            go!(c, q.zero, (blocks(n * d.h), 1), 256; s.blk.ptr, (n * d.h) as u64);
-        }
-        self.lap(7)?;
-        if let Some(sh) = &lw.shared {
-            if lw.shared_tube >= 0 {
-                self.expand_tube(lw.shared_tube as usize, 0)?;
+        if !tail.is_empty() {
+            let ur = unit_rows();
+            let g_cap = s.g.bytes / (ur * d.inter * 4);
+            let d_cap = s.d.bytes / (ur * d.h * 4);
+            let sl_cap = s.slots.bytes / (unit_words() * 4);
+            let bu_cap = g_cap.min(d_cap).min(sl_cap);
+            if bu_cap == 0 {
+                return Err("qwen4 cuda: no unit scratch for direct prompt dp4a".into());
+            }
+            let rb_gu = if c.is_volta() && !lw.all_tubes && d.inter.is_multiple_of(64) {
+                64usize
+            } else if c.is_volta() && d.inter.is_multiple_of(32) {
+                32usize
             } else {
-                self.put(s.slots.ptr, &[sh.ptr])?;
-                if d.gbits == GB_Q8 {
-                    go!(c, q.expand_exp_q8, (blocks(d.inter * d.h / 8), 3), 256;
-                        s.slots.ptr, s.wg.ptr, s.wu.ptr, s.wd.ptr, d.inter as i32, d.h as i32, self.hi, d.sgu as u64, d.sd as u64);
+                16usize
+            };
+            let mut unit_items: Vec<(u64, &[u32])> = Vec::with_capacity(tail.len());
+            for &e in &tail {
+                let ptr = if lw.all_tubes {
+                    self.tube_desc + lw.tubes[e] as u64 * 72
                 } else {
-                    go!(c, if d.gbits == GB_NV { q.expand_nv } else { q.expand_exp }, (blocks(d.inter * d.h / 8), 3), 256;
-                        s.slots.ptr, s.wg.ptr, s.wu.ptr, s.wd.ptr, d.inter as i32, d.h as i32, self.hi, d.gbits as i32);
+                    slot_of[e]
+                };
+                if ptr == 0 {
+                    continue;
+                }
+                for group in lists[e].chunks(ur) {
+                    unit_items.push((ptr, group));
                 }
             }
-            // one GEMM per projection over all tokens, f32 results
-            self.gemm_w(s.wg.ptr, d.inter, d.h, s.folded_h.ptr, n, s.g.ptr, self.gw)?;
-            self.gemm_w(s.wu.ptr, d.inter, d.h, s.folded_h.ptr, n, s.u.ptr, self.gw)?;
-            go!(c, q.act, (blocks(n * d.inter), 1), 256; s.g.ptr, s.u.ptr, s.ah.ptr, (n * d.inter) as u64, 0i32, self.hi, inv);
-            unsafe { c.gemm(true, false, d.h, n, d.inter, alpha, s.wd.ptr, d.inter, s.ah.ptr, d.inter, 0.0, s.d.ptr, d.h, self.gw) }?;
-            go!(c, q.shared_add, (blocks(n * d.h), 1), 256; s.blk.ptr, s.d.ptr, s.logits.ptr, n as i32, d.h as i32, lw.r as i32, lw.gcol);
-            self.lap(8)?;
-        }
-        if let Some(a) = xg_saved {
-            let b = self.grab(s.blk.ptr, n * d.h)?;
-            let (mut worst, mut at, mut dd, mut bb) = (0f32, 0usize, 0f64, 0f64);
-            for (i, (x, y)) in a.iter().zip(&b).enumerate() {
-                if (x - y).abs() > worst {
-                    (worst, at) = ((x - y).abs(), i);
+            let mut u0 = 0usize;
+            while u0 < unit_items.len() {
+                let nu = (unit_items.len() - u0).min(bu_cap);
+                let rb_d = if c.is_volta() && nu >= 16 && d.h.is_multiple_of(64) {
+                    64usize
+                } else if c.is_volta() && d.h.is_multiple_of(128) {
+                    128usize
+                } else if d.h.is_multiple_of(32) {
+                    32usize
+                } else {
+                    16usize
+                };
+                let mut units = Vec::with_capacity(nu * unit_words());
+                let mut tokrow = vec![-1i32; n * topk];
+                for (u, &(slot, group)) in unit_items[u0..u0 + nu].iter().enumerate() {
+                    units.extend([slot as u32, (slot >> 32) as u32]);
+                    for j in 0..ur {
+                        match group.get(j) {
+                            Some(&entry) => {
+                                let eidx = entry as usize;
+                                units.push((eidx / topk) as u32);
+                                tokrow[eidx] = (u * ur + j) as i32;
+                            }
+                            None => units.push(u32::MAX),
+                        }
+                    }
                 }
-                dd += ((x - y) as f64).powi(2);
-                bb += (*y as f64).powi(2);
+                self.put_u32_pin(s.slots.ptr, &units)?;
+                self.put_pin(s.tokrow.ptr, &tokrow)?;
+                if lw.all_tubes {
+                    unsafe {
+                        c.launch(
+                            sm.tube_gu_dp4a,
+                            (d.inter.div_ceil(rb_gu) as u32, nu as u32),
+                            256,
+                            tsh_gu,
+                            kargs!(s.slots.ptr, s.folded.ptr, s.g.ptr, d.inter as i32, d.h as i32, rb_gu as i32, 0i32),
+                        )
+                    }?;
+                    unsafe {
+                        c.launch(
+                            sm.tube_d_dp4a,
+                            (d.h.div_ceil(rb_d) as u32, nu as u32),
+                            256,
+                            tsh_d,
+                            kargs!(s.slots.ptr, s.g.ptr, s.d.ptr, d.inter as i32, d.h as i32, rb_d as i32, 0i32),
+                        )
+                    }?;
+                } else {
+                    unsafe {
+                        c.launch(
+                            sm.exp_gu8,
+                            (d.inter.div_ceil(rb_gu) as u32, nu as u32),
+                            256,
+                            tsh_gu,
+                            kargs!(s.slots.ptr, s.folded.ptr, s.g.ptr, d.inter as i32, d.h as i32, rb_gu as i32, d.sgu as u64),
+                        )
+                    }?;
+                    unsafe {
+                        c.launch(
+                            sm.exp_d8,
+                            (d.h.div_ceil(rb_d) as u32, nu as u32),
+                            256,
+                            tsh_d,
+                            kargs!(s.slots.ptr, s.g.ptr, s.d.ptr, d.inter as i32, d.h as i32, rb_d as i32, d.sgu as u64),
+                        )
+                    }?;
+                }
+                go!(c, q.scatter, (blocks(n * d.h), 1), 256;
+                    s.d.ptr, s.tokrow.ptr, s.wts.ptr, s.blk.ptr, n as i32, d.h as i32, topk as i32, 0i32, first as i32);
+                first = false;
+                u0 += nu;
             }
-            let scale = b.iter().fold(0f32, |m, v| m.max(v.abs()));
-            eprintln!(
-                "qwen4 cuda: grouped check layer {li} rows {n}: rms diff / rms {:.3e}, max diff {worst:e} at {at} (grouped {} batched {}), scale {scale:e}",
-                (dd / bb.max(1e-30)).sqrt(),
-                a[at],
-                b[at]
-            );
         }
-        Ok(())
+        Ok(first)
     }
 
     /// Tokens a pass of `moe_grouped` takes; 0 when the grouped form does not apply to the layer: not

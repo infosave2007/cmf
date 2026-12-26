@@ -6532,21 +6532,32 @@ fn cuda_open(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, 
                 } else {
                     // before the prefill pins the experts' pages: a pinned page stays on its node
                     d.host_nodes(layers, &ranked, pool);
-                    if let Some(pr) = profile.as_ref() {
-                        let t0 = std::time::Instant::now();
-                        match d.prefill(layers, &ranked) {
-                            Ok(n) => eprintln!(
-                                "qwen4 cuda: arena prefilled with {n} of {} profiled experts ({} tokens of history) in {:.2}s",
-                                ranked.len(),
-                                pr.tokens,
-                                t0.elapsed().as_secs_f64()
-                            ),
-                            Err(e) => eprintln!("qwen4 cuda: prefill: {e}"),
+                    let t0 = std::time::Instant::now();
+                    match d.prefill(layers, &ranked) {
+                        Ok(n) => {
+                            if let Some(pr) = profile.as_ref() {
+                                eprintln!(
+                                    "qwen4 cuda: arena prefilled with {n} of {} profiled experts ({} tokens of history) in {:.2}s",
+                                    ranked.len(),
+                                    pr.tokens,
+                                    t0.elapsed().as_secs_f64()
+                                );
+                            } else if n > 0 {
+                                eprintln!(
+                                    "qwen4 cuda: arena prefilled with {n} experts (no profile; default layer-balanced fill) in {:.2}s",
+                                    t0.elapsed().as_secs_f64()
+                                );
+                            }
                         }
+                        Err(e) => eprintln!("qwen4 cuda: prefill: {e}"),
                     }
                     d.cpu_bench(layers);
                 }
-                cache_trim(layers, &globals.embed);
+                if d.has_unpinned_spill() {
+                    eprintln!("qwen4 cuda: page cache trim skipped (unpinned experts outside the arena)");
+                } else {
+                    cache_trim(layers, &globals.embed);
+                }
                 state.cuda = Some(d)
             }
             Err(e) => {

@@ -7012,6 +7012,10 @@ extern "C" __global__ void q4_tube_gu_dp4a(const u32* __restrict__ units, const 
         case 2: tube_gu_dp4a_body<2>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, ub, 2); break;
         case 3: tube_gu_dp4a_body<3>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, ub, 3); break;
         case 4: tube_gu_dp4a_body<4>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, ub, 4); break;
+        case 5: tube_gu_dp4a_body<5>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, ub, 5); break;
+        case 6: tube_gu_dp4a_body<6>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, ub, 6); break;
+        case 7: tube_gu_dp4a_body<7>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, ub, 7); break;
+        case 8: tube_gu_dp4a_body<8>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, ub, 8); break;
         default: tube_gu_dp4a_body<0>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, ub, cnt); break;
     }
 }
@@ -7104,6 +7108,10 @@ extern "C" __global__ void q4_tube_d_dp4a(const u32* __restrict__ units, const f
         case 2: tube_d_dp4a_body<2>(dw, drs, xa_q, xa_s, part, inter, hid, rb, ub, 2); break;
         case 3: tube_d_dp4a_body<3>(dw, drs, xa_q, xa_s, part, inter, hid, rb, ub, 3); break;
         case 4: tube_d_dp4a_body<4>(dw, drs, xa_q, xa_s, part, inter, hid, rb, ub, 4); break;
+        case 5: tube_d_dp4a_body<5>(dw, drs, xa_q, xa_s, part, inter, hid, rb, ub, 5); break;
+        case 6: tube_d_dp4a_body<6>(dw, drs, xa_q, xa_s, part, inter, hid, rb, ub, 6); break;
+        case 7: tube_d_dp4a_body<7>(dw, drs, xa_q, xa_s, part, inter, hid, rb, ub, 7); break;
+        case 8: tube_d_dp4a_body<8>(dw, drs, xa_q, xa_s, part, inter, hid, rb, ub, 8); break;
         default: tube_d_dp4a_body<0>(dw, drs, xa_q, xa_s, part, inter, hid, rb, ub, cnt); break;
     }
 }
@@ -7243,6 +7251,10 @@ extern "C" __global__ void q4_exp_gu_q8(const u32* __restrict__ units, const flo
         case 2: q8_gu_dp4a_body<2>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, 2); break;
         case 3: q8_gu_dp4a_body<3>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, 3); break;
         case 4: q8_gu_dp4a_body<4>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, 4); break;
+        case 5: q8_gu_dp4a_body<5>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, 5); break;
+        case 6: q8_gu_dp4a_body<6>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, 6); break;
+        case 7: q8_gu_dp4a_body<7>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, 7); break;
+        case 8: q8_gu_dp4a_body<8>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, 8); break;
         default: q8_gu_dp4a_body<0>(gw, grs, uw, urs, xg_q, xg_s, xu_q, xu_s, act, inter, hid, rb, cnt); break;
     }
 }
@@ -7340,6 +7352,10 @@ extern "C" __global__ void q4_exp_d_q8(const u32* __restrict__ units, const floa
         case 2: q8_d_dp4a_body<2>(dw, drs, xa_q, xa_s, part, inter, hid, rb, 2); break;
         case 3: q8_d_dp4a_body<3>(dw, drs, xa_q, xa_s, part, inter, hid, rb, 3); break;
         case 4: q8_d_dp4a_body<4>(dw, drs, xa_q, xa_s, part, inter, hid, rb, 4); break;
+        case 5: q8_d_dp4a_body<5>(dw, drs, xa_q, xa_s, part, inter, hid, rb, 5); break;
+        case 6: q8_d_dp4a_body<6>(dw, drs, xa_q, xa_s, part, inter, hid, rb, 6); break;
+        case 7: q8_d_dp4a_body<7>(dw, drs, xa_q, xa_s, part, inter, hid, rb, 7); break;
+        case 8: q8_d_dp4a_body<8>(dw, drs, xa_q, xa_s, part, inter, hid, rb, 8); break;
         default: q8_d_dp4a_body<0>(dw, drs, xa_q, xa_s, part, inter, hid, rb, cnt); break;
     }
 }
