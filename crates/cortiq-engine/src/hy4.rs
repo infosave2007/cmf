@@ -2057,7 +2057,7 @@ fn cuda_slots(model: &CmfModel, most: usize, asked: bool) -> usize {
             / 100
             * 99;
         let dense = weights_all.saturating_sub(exp);
-        dense + exp.div_ceil(peer_cards as u64)
+        dense.max(weights_all.div_ceil(peer_cards as u64))
     } else {
         weights_all
     };

@@ -1613,6 +1613,8 @@ thread_local! {
     static ARENA_HOST: std::cell::Cell<(u64, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
     /// What the routed experts may still take of the device arena.
     static ARENA_EXP_DEV: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    /// Initial capacity reserved for routed experts on Card 0 (for proportional striping).
+    static ARENA_EXP_INIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// A routed expert's matrices are being built.
     static EXPERT_MAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Peer-card expert arenas for the active plan build: (base ptr, cap, used).
@@ -2728,6 +2730,7 @@ impl Drop for ArenaEnd {
         ARENA.with(|x| x.set((0, 0, 0)));
         ARENA_HOST.with(|x| x.set((0, 0, 0)));
         ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
+        ARENA_EXP_INIT.with(|x| x.set(0));
         EXPERT_MAT.with(|x| x.set(false));
         ARENA_PEERS.with(|p| p.borrow_mut().clear());
         EXPERT_SLOT.with(|x| x.set(0));
@@ -2815,6 +2818,41 @@ fn arena_active() -> bool {
     ARENA.with(|a| a.get().1 > 0) || ARENA_HOST.with(|a| a.get().1 > 0) || !ARENA_PEERS.with(|p| p.borrow().is_empty())
 }
 
+/// Pick the card (0 = Card 0, 1.. = peer) with the highest remaining expert capacity fraction
+/// that can hold `need` bytes, breaking ties round-robin from `ei % k`.
+fn pick_expert_card(ei: usize, need: usize) -> Option<usize> {
+    let n_peers = ARENA_PEERS.with(|p| p.borrow().len());
+    if n_peers == 0 {
+        return None;
+    }
+    let k = 1 + n_peers;
+    let start = ei % k;
+    let mut best: Option<(usize, usize, usize)> = None; // (idx, rem, cap)
+    for off in 0..k {
+        let idx = (start + off) % k;
+        let (rem, cap) = if idx == 0 {
+            (ARENA_EXP_DEV.with(|x| x.get()), ARENA_EXP_INIT.with(|x| x.get()))
+        } else {
+            ARENA_PEERS.with(|p| {
+                let peers = p.borrow();
+                let (ptr, cap_p, used_p) = peers[idx - 1];
+                if ptr != 0 { (cap_p.saturating_sub(used_p), cap_p) } else { (0, 0) }
+            })
+        };
+        if cap == 0 || rem < need {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((_, best_rem, best_cap)) => (rem as u128) * (best_cap as u128) > (best_rem as u128) * (cap as u128),
+        };
+        if better {
+            best = Some((idx, rem, cap));
+        }
+    }
+    best.map(|(idx, _, _)| idx)
+}
+
 fn arena_view(bytes: usize) -> Option<Buf> {
     let b = bytes.next_multiple_of(256);
     let expert = EXPERT_MAT.with(|e| e.get());
@@ -2851,7 +2889,13 @@ fn arena_view(bytes: usize) -> Option<Buf> {
                     return Some(v);
                 }
             } else {
-                let start = EXPERT_SLOT.with(|x| x.get()) % k;
+                let slot = EXPERT_SLOT.with(|x| x.get());
+                if let Some(idx) = pick_expert_card(slot, b) {
+                    if let Some(v) = try_card(idx) {
+                        return Some(v);
+                    }
+                }
+                let start = slot % k;
                 for off in 0..k {
                     if let Some(v) = try_card((start + off) % k) {
                         return Some(v);
@@ -4999,11 +5043,12 @@ impl ExpertStream {
         let (g, u, d) = l.experts[e];
         let gw6 = |idx: usize| GraphW { idx, kind: 6, row_scale: &[], data: &[], prism: crate::gpu::GraphPrismOp::None, affine: false };
         let base = self.pool.ptr + (s * self.slot) as u64;
-        let saved = (ARENA.with(|x| x.get()), ARENA_HOST.with(|x| x.get()), ARENA_EXP_DEV.with(|x| x.get()), EXPERT_MAT.with(|x| x.get()));
+        let saved = (ARENA.with(|x| x.get()), ARENA_HOST.with(|x| x.get()), ARENA_EXP_DEV.with(|x| x.get()), ARENA_EXP_INIT.with(|x| x.get()), EXPERT_MAT.with(|x| x.get()));
         STAGE.with(|x| x.set((self.stage.ptr, self.stage.bytes, 0)));
         ARENA.with(|x| x.set((base, self.slot, 0)));
         ARENA_HOST.with(|x| x.set((0, 0, 0)));
         ARENA_EXP_DEV.with(|x| x.set(usize::MAX));
+        ARENA_EXP_INIT.with(|x| x.set(0));
         EXPERT_MAT.with(|x| x.set(false));
         let r = (|| -> Res<(DevMat, DevMat)> {
             // from the RAM tier's page-locked copy when it holds the expert
@@ -5024,7 +5069,8 @@ impl ExpertStream {
         ARENA.with(|x| x.set(saved.0));
         ARENA_HOST.with(|x| x.set(saved.1));
         ARENA_EXP_DEV.with(|x| x.set(saved.2));
-        EXPERT_MAT.with(|x| x.set(saved.3));
+        ARENA_EXP_INIT.with(|x| x.set(saved.3));
+        EXPERT_MAT.with(|x| x.set(saved.4));
         STAGE.with(|x| x.set((0, 0, 0)));
         let (pm, dm) = r?;
         let inside = |p: u64| p == 0 || (p >= base && p < base + self.slot as u64);
@@ -7054,7 +7100,6 @@ fn build(
             let n_cards = 1 + peers.len();
             let total_exp_cap = card0_exp_max + peers.iter().map(|p| p.1).sum::<usize>();
             if !peers.is_empty() && total_exp_cap >= need_exp + slack * n_cards {
-                // Water-fill `need_exp` evenly across [card0, peer1, ...] so Card 0 keeps max headroom.
                 let mut caps = Vec::with_capacity(n_cards);
                 caps.push(card0_exp_max.saturating_sub(slack));
                 for &(_, fp) in &peers {
@@ -7062,36 +7107,74 @@ fn build(
                 }
                 let mut allocs = vec![0usize; n_cards];
                 let mut rem = need_exp;
-                loop {
-                    let open: Vec<usize> = (0..n_cards).filter(|&i| allocs[i] < caps[i]).collect();
-                    if rem == 0 || open.is_empty() {
-                        break;
+                let c0_pct = std::env::var("CMF_HYB_C0_EXP_PCT").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&p| p <= 100);
+                if let Some(pct) = c0_pct {
+                    let peer_cap_sum: usize = caps[1..].iter().sum();
+                    let want0 = ((need_exp as u128 * pct as u128) / 100) as usize;
+                    allocs[0] = want0.max(need_exp.saturating_sub(peer_cap_sum)).min(caps[0]);
+                    rem -= allocs[0];
+                    loop {
+                        let open: Vec<usize> = (1..n_cards).filter(|&i| allocs[i] < caps[i]).collect();
+                        if rem == 0 || open.is_empty() {
+                            break;
+                        }
+                        let share = rem.div_ceil(open.len());
+                        let mut moved = 0usize;
+                        for i in open {
+                            let take = share.min(caps[i] - allocs[i]).min(rem);
+                            allocs[i] += take;
+                            rem -= take;
+                            moved += take;
+                        }
+                        if moved == 0 {
+                            break;
+                        }
                     }
-                    let share = rem.div_ceil(open.len());
-                    let mut moved = 0usize;
-                    for i in open {
-                        let take = share.min(caps[i] - allocs[i]).min(rem);
-                        allocs[i] += take;
-                        rem -= take;
-                        moved += take;
-                    }
-                    if moved == 0 {
-                        break;
+                } else {
+                    // Equalize total VRAM across all cards, with 2 GiB headroom bias on Card 0
+                    // for lm_head, KV caches, and prompt chunks.
+                    let mut base = vec![0usize; n_cards];
+                    base[0] = nonexp + (2usize << 30);
+                    loop {
+                        let open: Vec<usize> = (0..n_cards).filter(|&i| allocs[i] < caps[i]).collect();
+                        if rem == 0 || open.is_empty() {
+                            break;
+                        }
+                        let min_lvl = open.iter().map(|&i| base[i] + allocs[i]).min().unwrap();
+                        let low: Vec<usize> = open.iter().copied().filter(|&i| base[i] + allocs[i] == min_lvl).collect();
+                        let next_lvl = open.iter().map(|&i| base[i] + allocs[i]).filter(|&l| l > min_lvl).min().unwrap_or(usize::MAX);
+                        let step = next_lvl.saturating_sub(min_lvl).min(rem.div_ceil(low.len()));
+                        let mut moved = 0usize;
+                        for i in low {
+                            let take = step.min(caps[i] - allocs[i]).min(rem);
+                            allocs[i] += take;
+                            rem -= take;
+                            moved += take;
+                        }
+                        if moved == 0 {
+                            break;
+                        }
                     }
                 }
                 if rem == 0 {
-                    let c0_exp = (allocs[0] + slack).min(card0_exp_max);
+                    let c0_exp = if allocs[0] == 0 { 0 } else { (allocs[0] + slack).min(card0_exp_max) };
                     if nonexp + c0_exp > 0 {
                         let a = Buf::new(nonexp + c0_exp)?;
-                        c0_arena = (a.ptr, a.ptr + (nonexp + c0_exp) as u64);
+                        if c0_exp > 0 {
+                            c0_arena = (a.ptr, a.ptr + (nonexp + c0_exp) as u64);
+                        }
                         ARENA.with(|x| x.set((a.ptr, nonexp + c0_exp, 0)));
                         st.hyb.arenas.push(a);
                     }
                     ARENA_EXP_DEV.with(|x| x.set(c0_exp));
+                    ARENA_EXP_INIT.with(|x| x.set(c0_exp));
                     let mut peer_total = 0usize;
                     let mut peer_ords = Vec::with_capacity(peers.len());
                     let mut peer_state = Vec::with_capacity(peers.len());
                     for (pi, &(pc, fp)) in peers.iter().enumerate() {
+                        if allocs[pi + 1] == 0 {
+                            continue;
+                        }
                         let pa_bytes = (allocs[pi + 1] + slack).min(fp);
                         if pa_bytes == 0 {
                             continue;
@@ -7106,7 +7189,7 @@ fn build(
                     let _ = c.current();
                     ARENA_PEERS.with(|p| *p.borrow_mut() = peer_state);
                     tracing::info!(
-                        "cuda hybrid: {:.1} GB dense + {:.1} GB experts on card {}, {:.1} GB experts across {} P2P peer card(s) {:?} (round-robin NVLink, 0 streamed)",
+                        "cuda hybrid: {:.1} GB dense + {:.1} GB experts on card {}, {:.1} GB experts across {} P2P peer card(s) {:?} (proportional NVLink, 0 streamed)",
                         nonexp as f64 / 1e9,
                         c0_exp as f64 / 1e9,
                         c.ordinal,
@@ -7287,21 +7370,8 @@ fn build(
                         EXPERT_SLOT.with(|x| x.set(ei));
                         let n_peers = ARENA_PEERS.with(|p| p.borrow().len());
                         if n_peers > 0 {
-                            let k = 1 + n_peers;
-                            let start = ei % k;
                             let need_pair = card_bytes(model, g, 2 * inter, ehid) + card_bytes(model, d, ehid, inter) + 4096;
-                            let chosen = (0..k).map(|off| (start + off) % k).find(|&idx| {
-                                if idx == 0 {
-                                    ARENA_EXP_DEV.with(|x| x.get()) >= need_pair
-                                } else {
-                                    ARENA_PEERS.with(|p| {
-                                        let peers = p.borrow();
-                                        let (ptr, cap, used) = peers[idx - 1];
-                                        ptr != 0 && used + need_pair <= cap
-                                    })
-                                }
-                            });
-                            EXPERT_PIN.with(|x| x.set(chosen));
+                            EXPERT_PIN.with(|x| x.set(pick_expert_card(ei, need_pair)));
                         }
                         let pm = hmat_pair(c, st, model, &gw6(g), &gw6(u), inter, ehid)?;
                         let dmx = hmat(c, st, model, &gw6(d), ehid, inter)?;
@@ -10281,10 +10351,12 @@ unsafe fn moe_routed_launch(c: &Ctx, fx: &HFuncs, plan: &HPlan, m: &MoeL, mb: &M
                     pe.pc.record_event(pe.ev_done)?;
                 }
                 c.current()?;
-                c.launch(pick(fx, m.kd.0), (s_n as u32 * bpg, 1), threads, 0, kargs!(c0_gu.ptr, si, xp0, xp1, xp1, xs_i, ni, hi))?;
-                moe_t(c, 2, &mut tm)?;
-                c.launch(pick(fx, m.kd.1), (s_n as u32 * bpd, 1), threads, 0, kargs!(c0_dn.ptr, si, q0, q1, q1, ps_i, ni, inter_i))?;
-                moe_t(c, 3, &mut tm)?;
+                if c0_lo < c0_hi {
+                    c.launch(pick(fx, m.kd.0), (s_n as u32 * bpg, 1), threads, 0, kargs!(c0_gu.ptr, si, xp0, xp1, xp1, xs_i, ni, hi))?;
+                    moe_t(c, 2, &mut tm)?;
+                    c.launch(pick(fx, m.kd.1), (s_n as u32 * bpd, 1), threads, 0, kargs!(c0_dn.ptr, si, q0, q1, q1, ps_i, ni, inter_i))?;
+                    moe_t(c, 3, &mut tm)?;
+                }
                 return Ok(true);
             }
         }
@@ -11899,15 +11971,17 @@ unsafe fn moe_grouped(c: &Ctx, st: &mut State, plan: &HPlan, fx: &HFuncs, m: &Mo
                 pe.pc.record_event(pe.ev_done)?;
             }
             c.current()?;
-            if use_wmma {
-                c.launch(fx.moe_gather_h1_jobs, (jmax as u32, 1), 256, 0, kargs!(c0_gu_a, jmax_i, xe, src, xg0, xg_sc, eh_i))?;
-                c.launch(fx.q24_wmma_g, (jmax as u32 * bpg, 1), 256, 0, kargs!(c0_gu_a, jmax_i, xg0, xg_sc, eh_i, rmax_i, eh_i, bg_i))?;
-                c.launch(fx.f32_to_h1_jobs, (jmax as u32, 1), 256, 0, kargs!(c0_dn_a, jmax_i, qq_f32, qq_h1, qq_sc, inter_i))?;
-                c.launch(fx.q24_wmma_g, (jmax as u32 * bpd, 1), 256, 0, kargs!(c0_dn_a, jmax_i, qq_h1, qq_sc, inter_i, rmax_i, inter_i, bd_i))?;
-            } else {
-                let f = fx.mmp_g[gi];
-                c.launch(f, (jmax as u32 * bpg, 1), 32 * 8, 0, kargs!(c0_gu_a, jmax_i, xg0, xg1, xg1, eh_i, rmax_i, eh_i))?;
-                c.launch(f, (jmax as u32 * bpd, 1), 32 * 8, 0, kargs!(c0_dn_a, jmax_i, qq0, qq1, qq1, inter_i, rmax_i, inter_i))?;
+            if c0_lo < c0_hi {
+                if use_wmma {
+                    c.launch(fx.moe_gather_h1_jobs, (jmax as u32, 1), 256, 0, kargs!(c0_gu_a, jmax_i, xe, src, xg0, xg_sc, eh_i))?;
+                    c.launch(fx.q24_wmma_g, (jmax as u32 * bpg, 1), 256, 0, kargs!(c0_gu_a, jmax_i, xg0, xg_sc, eh_i, rmax_i, eh_i, bg_i))?;
+                    c.launch(fx.f32_to_h1_jobs, (jmax as u32, 1), 256, 0, kargs!(c0_dn_a, jmax_i, qq_f32, qq_h1, qq_sc, inter_i))?;
+                    c.launch(fx.q24_wmma_g, (jmax as u32 * bpd, 1), 256, 0, kargs!(c0_dn_a, jmax_i, qq_h1, qq_sc, inter_i, rmax_i, inter_i, bd_i))?;
+                } else {
+                    let f = fx.mmp_g[gi];
+                    c.launch(f, (jmax as u32 * bpg, 1), 32 * 8, 0, kargs!(c0_gu_a, jmax_i, xg0, xg1, xg1, eh_i, rmax_i, eh_i))?;
+                    c.launch(f, (jmax as u32 * bpd, 1), 32 * 8, 0, kargs!(c0_dn_a, jmax_i, qq0, qq1, qq1, inter_i, rmax_i, inter_i))?;
+                }
             }
             for pe in plan.peer_exec.iter() {
                 c.wait_event(pe.ev_done)?;
