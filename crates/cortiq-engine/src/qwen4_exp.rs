@@ -2516,6 +2516,11 @@ fn load_hc(model: &Arc<CmfModel>, prefix: &str, inject: bool) -> Result<GatedRes
 }
 
 impl GatedResidual {
+    /// A mix of a drafter's sidecar (`dflash::PartBehind`): its card path reads the tensors themselves.
+    pub(crate) fn of_parts(norm: Vec<f32>, down: QTensor, up: QTensor, inject: Option<QTensor>) -> Self {
+        Self { norm, down, up, inject, down_idx: None, up_idx: None, inject_idx: None }
+    }
+
     fn idxs(&self) -> Vec<usize> {
         let mut v = Vec::new();
         v.extend(self.down_idx);
@@ -5783,7 +5788,7 @@ fn cuda_spec_round(
     let mut block = false;
     // what each of the block's drafts was drawn from, where they were drawn
     let mut drawn: Vec<crate::sampler::Sparse> = Vec::new();
-    let race = state.cuda.as_ref().is_some_and(|d| d.flash_len() > 0 && d.has_mtp()) && !draft_trace();
+    let race = state.cuda.as_ref().is_some_and(|d| d.flash_len() > 0 && d.has_mtp() && !d.flash_behind()) && !draft_trace();
     if drafts.is_empty()
         && budget > 0
         && (!race || state.cuda_race.asks(next_pos))
@@ -5802,7 +5807,12 @@ fn cuda_spec_round(
         let draw = (pick.is_some() && state.draft_draw > 1e-3 && !draft_trace())
             .then(|| crate::gpu_cuda::qwen4::DraftDraw { sharp: 1.0 / state.draft_draw, at: std::array::from_fn(|_| rng.next_f32()) });
         let recent = &all_ids[all_ids.len().saturating_sub(256)..];
-        let drafted = dev.flash_draft(all_ids[next_pos], &row, next_pos, kmax, recent, draw.as_ref(), &mut drafts, &mut conf, &mut drawn);
+        let anchor = all_ids[next_pos];
+        let drafted = match state.mtp.as_ref() {
+            // the head drafts the first token, the block those after it
+            Some(head) if dev.flash_behind() => dev.draft_behind(&head.layer, anchor, &row, next_pos, kmax, recent, draw.as_ref(), &mut drafts, &mut conf, &mut drawn),
+            _ => dev.flash_draft(anchor, &row, next_pos, kmax, recent, draw.as_ref(), &mut drafts, &mut conf, &mut drawn),
+        };
         if ncu_on {
             dev.profiler_range(false);
         }
@@ -6688,17 +6698,37 @@ fn wgpu_flash_beside(layers: &[Layer]) -> bool {
         && model_of(layers).is_some_and(|m| crate::dflash::sidecar_path(&m.path).exists())
 }
 
-/// The DFlash 2 sidecar's tensors and the target's embedding row of its mask token.
+/// Whether a block drafter that starts from the MTP head's draft (`<stem>.dmtp.cmf`) lies beside the file and may run:
+/// `CMF_DFLASH=0` and a `CMF_DFLASH_PICK` that names another drafter leave it out.
 #[cfg(feature = "cuda")]
-fn flash_parts(globals: &Globals, layers: &[Layer]) -> Option<crate::gpu_cuda::qwen4::FlashParts> {
-    if !flash_beside(layers) {
-        return None;
-    }
-    match crate::dflash::Parts::for_target(&*model_of(layers)?)? {
+fn behind_beside(layers: &[Layer]) -> bool {
+    std::env::var("CMF_DFLASH").as_deref() != Ok("0")
+        && !matches!(std::env::var("CMF_DFLASH_PICK").as_deref().map(str::trim), Ok("mtp" | "dflash" | "auto"))
+        && (crate::gpu_cuda::spread_ords().0.len() <= 1 || crate::gpu_cuda::qwen4::multi_dflash_on())
+        && model_of(layers).is_some_and(|m| crate::dflash::dmtp_path(&m.path).exists())
+}
+
+/// A block drafter's tensors and the target's embedding rows of its mask tokens, one a row after the anchor. With `head`
+/// (the MTP head is there) the drafter that starts from its draft comes first, else the plain DFlash 2 block.
+#[cfg(feature = "cuda")]
+fn flash_parts(globals: &Globals, layers: &[Layer], head: bool) -> Option<crate::gpu_cuda::qwen4::FlashParts> {
+    let model = model_of(layers)?;
+    let found = if head && behind_beside(layers) {
+        crate::dflash::Parts::behind_target(&model)
+    } else if flash_beside(layers) {
+        crate::dflash::Parts::for_target(&model)
+    } else {
+        None
+    };
+    match found? {
         Ok(p) => {
-            let mut mask = vec![0f32; globals.embed.cols()];
-            if (p.g.mask_token as usize) < globals.embed.rows() {
-                globals.embed.row_f32(p.g.mask_token as usize, &mut mask);
+            let (h, run) = (globals.embed.cols(), p.g.behind.as_ref().is_some_and(|b| b.mask_run));
+            let mut mask = vec![0f32; (p.g.block - 1) * h];
+            for (j, row) in mask.chunks_exact_mut(h).enumerate() {
+                let id = p.g.mask_token as usize + if run { j } else { 0 };
+                if id < globals.embed.rows() {
+                    globals.embed.row_f32(id, row);
+                }
             }
             Some((p, mask))
         }
@@ -6744,7 +6774,7 @@ fn cuda_open(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, 
         if state.mtp.is_none() && !state.mtp_tried {
             state.mtp_tried = true;
             if globals.looped.as_ref().is_none_or(loop_drafts)
-                && (!flash_beside(layers) || (race_on() && cards_hold(layers)))
+                && (!flash_beside(layers) || behind_beside(layers) || (race_on() && cards_hold(layers)))
                 && let Some(model) = layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc())
             {
                 state.mtp = MtpHead::load(&model, model.arch());
@@ -6762,11 +6792,12 @@ fn cuda_open(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, 
             fc_h: fh,
         });
         // a card too small for the MTP head's experts beside the model runs without the head
-        let flash = flash_parts(globals, layers);
+        let flash = flash_parts(globals, layers, parts.is_some());
         let made = match crate::gpu_cuda::qwen4::Dev::new(globals, layers, cfg, inv_freq, prefill_chunk(), parts.as_ref(), flash.as_ref()) {
             Err(e) if parts.is_some() && e.contains("room for") => {
                 eprintln!("qwen4 cuda: {e}; the MTP head stays off to make room");
                 state.mtp = None;
+                let flash = flash_parts(globals, layers, false);
                 crate::gpu_cuda::qwen4::Dev::new(globals, layers, cfg, inv_freq, prefill_chunk(), None, flash.as_ref())
             }
             r => r,

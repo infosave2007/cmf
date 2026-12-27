@@ -727,6 +727,82 @@ extern "C" __global__ void __launch_bounds__(256) q4_idx_union_g(const u32* __re
 // `ent` every block complete before the window's first row ends, for all rows. Slice 0 takes what is left: the
 // positions from there to the window's end, each row up to its own (and in blocks completed inside the window only the
 // kept ones, by `bits`).
+// The 32 positions of a block once each thread has its eight float4s of keys and of values: scores, softmax parts and sums
+// of NB rows' eight query heads. `vm[j]`: the rows that see position j. Row t of `rn` writes slice `base0 + t * step`.
+template <int NB>
+__device__ __forceinline__ void win_core(float4* sk, float4* sv, float (*wt)[NB][32], const u32* vm, const float4 (&q)[NB][2],
+                                         const float4 (&kv)[8], const float4 (&vv)[8], int np, int rn, u64 base0, u64 step,
+                                         float* __restrict__ part_ml, float* __restrict__ part_o, float scale)
+{
+    const int tid = threadIdx.x, lane = tid & 31, g = tid >> 5;
+#pragma unroll
+    for (int k = 0; k < 8; k++) { sk[256 * k + tid] = kv[k]; sv[256 * k + tid] = vv[k]; }
+    __syncthreads();
+    // scores: a lane's part of every (row, key), then folded 32 ways so that lane k ends with key k's
+    float sc[NB];
+    {
+        float a[NB][32];
+#pragma unroll
+        for (int k = 0; k < 32; k++) {
+            const float4 k0 = sk[64 * k + 2 * lane], k1 = sk[64 * k + 2 * lane + 1];
+#pragma unroll
+            for (int t = 0; t < NB; t++)
+                a[t][k] = q[t][0].x * k0.x + q[t][0].y * k0.y + q[t][0].z * k0.z + q[t][0].w * k0.w
+                        + q[t][1].x * k1.x + q[t][1].y * k1.y + q[t][1].z * k1.z + q[t][1].w * k1.w;
+        }
+#pragma unroll
+        for (int t = 0; t < NB; t++) {
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const bool up = lane & o;
+#pragma unroll
+                for (int k = 0; k < o; k++) {
+                    // this lane keeps the half its bit names and sends the other
+                    const float keep = up ? a[t][k + o] : a[t][k], send = up ? a[t][k] : a[t][k + o];
+                    a[t][k] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+                }
+            }
+            sc[t] = a[t][0] * scale;
+        }
+    }
+    const u32 see = lane < np ? vm[lane] : 0u;
+    float m[NB], l[NB];
+#pragma unroll
+    for (int t = 0; t < NB; t++) {
+        const bool on = (see >> t) & 1u;
+        float mx = on ? sc[t] : -1e30f;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        const float w = on ? expf(sc[t] - mx) : 0.0f;
+        wt[g][t][lane] = w;
+        m[t] = mx;
+        l[t] = wsum(w);
+    }
+    __syncthreads();
+    float4 o[NB][2];
+#pragma unroll
+    for (int t = 0; t < NB; t++) o[t][0] = o[t][1] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int k = 0; k < 32; k++) {
+        const float4 v0 = sv[64 * k + 2 * lane], v1 = sv[64 * k + 2 * lane + 1];
+#pragma unroll
+        for (int t = 0; t < NB; t++) {
+            const float w = wt[g][t][k];
+            o[t][0].x += w * v0.x; o[t][0].y += w * v0.y; o[t][0].z += w * v0.z; o[t][0].w += w * v0.w;
+            o[t][1].x += w * v1.x; o[t][1].y += w * v1.y; o[t][1].z += w * v1.z; o[t][1].w += w * v1.w;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NB; t++) {
+        if (t >= rn) break;
+        const u64 base = base0 + t * step;
+        if (lane == 0) { part_ml[2 * base] = m[t]; part_ml[2 * base + 1] = l[t]; }
+        float4* op = (float4*)(part_o + base * 256) + 2 * lane;
+        op[0] = o[t][0];
+        op[1] = o[t][1];
+    }
+}
+
 template <int NB>
 __device__ __forceinline__ void qsa_win_t(const float* __restrict__ qq, const float* __restrict__ keys,
                                           const float* __restrict__ vals, const u32* __restrict__ ent,
@@ -799,72 +875,7 @@ __device__ __forceinline__ void qsa_win_t(const float* __restrict__ qq, const fl
             for (int t = 0; t < rn; t++) part_ml[2 * ((((u64)kh * n + r0 + t) * 8 + g) * ks + slice) + 1] = 0.0f;
         return;
     }
-#pragma unroll
-    for (int k = 0; k < 8; k++) { sk[256 * k + tid] = kv[k]; sv[256 * k + tid] = vv[k]; }
-    __syncthreads();
-    // scores: a lane's part of every (row, key), then folded 32 ways so that lane k ends with key k's
-    float sc[NB];
-    {
-        float a[NB][32];
-#pragma unroll
-        for (int k = 0; k < 32; k++) {
-            const float4 k0 = sk[64 * k + 2 * lane], k1 = sk[64 * k + 2 * lane + 1];
-#pragma unroll
-            for (int t = 0; t < NB; t++)
-                a[t][k] = q[t][0].x * k0.x + q[t][0].y * k0.y + q[t][0].z * k0.z + q[t][0].w * k0.w
-                        + q[t][1].x * k1.x + q[t][1].y * k1.y + q[t][1].z * k1.z + q[t][1].w * k1.w;
-        }
-#pragma unroll
-        for (int t = 0; t < NB; t++) {
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                const bool up = lane & o;
-#pragma unroll
-                for (int k = 0; k < o; k++) {
-                    // this lane keeps the half its bit names and sends the other
-                    const float keep = up ? a[t][k + o] : a[t][k], send = up ? a[t][k] : a[t][k + o];
-                    a[t][k] = keep + __shfl_xor_sync(0xffffffffu, send, o);
-                }
-            }
-            sc[t] = a[t][0] * scale;
-        }
-    }
-    const u32 see = lane < np ? vm[lane] : 0u;
-    float m[NB], l[NB];
-#pragma unroll
-    for (int t = 0; t < NB; t++) {
-        const bool on = (see >> t) & 1u;
-        float mx = on ? sc[t] : -1e30f;
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-        const float w = on ? expf(sc[t] - mx) : 0.0f;
-        wt[g][t][lane] = w;
-        m[t] = mx;
-        l[t] = wsum(w);
-    }
-    __syncthreads();
-    float4 o[NB][2];
-#pragma unroll
-    for (int t = 0; t < NB; t++) o[t][0] = o[t][1] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#pragma unroll
-    for (int k = 0; k < 32; k++) {
-        const float4 v0 = sv[64 * k + 2 * lane], v1 = sv[64 * k + 2 * lane + 1];
-#pragma unroll
-        for (int t = 0; t < NB; t++) {
-            const float w = wt[g][t][k];
-            o[t][0].x += w * v0.x; o[t][0].y += w * v0.y; o[t][0].z += w * v0.z; o[t][0].w += w * v0.w;
-            o[t][1].x += w * v1.x; o[t][1].y += w * v1.y; o[t][1].z += w * v1.z; o[t][1].w += w * v1.w;
-        }
-    }
-#pragma unroll
-    for (int t = 0; t < NB; t++) {
-        if (t >= rn) break;
-        const u64 base = (((u64)kh * n + r0 + t) * 8 + g) * ks + slice;
-        if (lane == 0) { part_ml[2 * base] = m[t]; part_ml[2 * base + 1] = l[t]; }
-        float4* op = (float4*)(part_o + base * 256) + 2 * lane;
-        op[0] = o[t][0];
-        op[1] = o[t][1];
-    }
+    win_core<NB>(sk, sv, wt, vm, q, kv, vv, np, rn, (((u64)kh * n + r0) * 8 + g) * ks + slice, (u64)8 * ks, part_ml, part_o, scale);
 }
 #define Q4_QW(NB) \
     extern "C" __global__ void __launch_bounds__(256) q4_qsa_win##NB(const float* __restrict__ qq, const float* __restrict__ keys, \

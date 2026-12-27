@@ -20,10 +20,13 @@ use crate::dflash::Parts;
 pub(super) const TAP_ROWS: usize = 2048;
 /// Parts of a logits row for the top candidates' first stage (`q4_tk_part`).
 const TK_PARTS: usize = 64;
+/// The slices of `q4_df_win`: the block's own rows, then 32 positions each of a full window.
+const WIN_SLICES: usize = TAP_ROWS / 32 + 1;
 
 struct Lay {
-    in_norm: Buf,
-    post_norm: Buf,
+    /// The norms before the halves; None where a mix of the hyper state stands there (`BehindW`).
+    in_norm: Option<Buf>,
+    post_norm: Option<Buf>,
     q_norm: Buf,
     k_norm: Buf,
     base_a: Buf,
@@ -41,7 +44,27 @@ struct Lay {
     ck: Buf,
     cv: Buf,
     window: usize,
-    rotary: bool,
+    /// The dimensions of a head that turn with the position, from its first on.
+    turn: usize,
+}
+
+/// What a drafter behind the MTP head (`dflash::Behind`) has on the card beside a plain block's parts.
+struct BehindW {
+    /// Per layer: the mix before attention, the one before the MLP, the attention's output gate.
+    halves: Vec<(Hc, Hc, DevMat)>,
+    mixer: Hc,
+    /// T1's residual: the norm of the row the head read, the map down and up.
+    norm: Buf,
+    down: DevMat,
+    up: DevMat,
+    clip: f32,
+    /// The block's hyper state, and the scratch of the residual, the gate and the attention's slices.
+    hyper: Buf,
+    low: Buf,
+    add: Buf,
+    og: Buf,
+    part_ml: Buf,
+    part_o: Buf,
 }
 
 /// The drafter on the card.
@@ -65,7 +88,8 @@ pub(super) struct Flash {
     eps: f32,
     fc: DW,
     hidden_norm: Buf,
-    norm: Buf,
+    norm: Option<Buf>,
+    behind: Option<BehindW>,
     inv: Buf,
     sel: DevMat,
     pred: Buf,
@@ -143,18 +167,24 @@ impl Drop for TapRecv {
 }
 
 impl Build {
-    /// The drafter's weights, rings and scratch on the card; `mask`: the target's embedding row of the mask token.
+    /// The drafter's weights, rings and scratch on the card; `mask`: the target's embedding rows of the mask tokens, one
+    /// a row after the anchor.
     pub(super) fn flash(&mut self, p: &Parts, d: &Dims, n_layers: usize, mask: &[f32]) -> Res<Flash> {
         let g = &p.g;
+        let hyper = g.behind.is_some();
         let refuse = [
             (!self.half || !small_on(), "the fast precision and the small path (CMF_CUDA_PRECISION, CMF_QWEN_CUDA_SMALL)"),
             (g.hidden != d.h || g.vocab != d.vocab, "a target of its width and vocabulary"),
             (g.block > SMALL_ROWS, "blocks of at most eight rows"),
-            (g.taps.iter().any(|&t| t + 1 >= n_layers), "taps before the target's last layer"),
+            (g.taps.iter().any(|&t| t + 1 >= n_layers + usize::from(hyper)), "taps before the target's last layer"),
             (g.head_dim > 256 || !g.head_dim.is_multiple_of(32) || !g.selector_rank.is_multiple_of(32), "heads and a selector rank of whole warps"),
             (g.selector_top > 32 || g.conv_kernel == 0, "at most 32 candidates a row"),
-            ((0..g.layers).any(|l| g.window_of(l) == 0 || g.window_of(l) > TAP_ROWS), "sliding windows of at most 2048 positions"),
-            (mask.len() != d.h, "the mask token's embedding row"),
+            (!hyper && (0..g.layers).any(|l| g.window_of(l) == 0 || g.window_of(l) > TAP_ROWS), "sliding windows of at most 2048 positions"),
+            (mask.len() != (g.block - 1) * d.h, "the mask tokens' embedding rows"),
+            (hyper && (g.heads, g.kv_heads, g.head_dim, d.h % 64) != (16, 2, 256, 0), "16 heads of 256 over two behind an MTP head"),
+            (g.behind.as_ref().is_some_and(|b| b.streams != d.hc), "the target's hyper-connection streams"),
+            (hyper && self.q.sm.df_win.is_none(), "a card with 70 KB of shared memory a block behind an MTP head"),
+            (g.conv_kernel > 8 || !g.conv_group.is_multiple_of(4) || !g.hidden.is_multiple_of(4), "convolutions of at most eight rows in groups of four"),
         ];
         if let Some((_, what)) = refuse.iter().find(|(bad, _)| *bad) {
             return Err(format!("the DFlash drafter takes {what}"));
@@ -175,9 +205,10 @@ impl Build {
             let (q, o) = (mat(&l.q, "q_proj")?, mat(&l.o, "o_proj")?);
             let (gate, up, down) = (mat(&l.gate, "gate_proj")?, mat(&l.up, "up_proj")?, mat(&l.down, "down_proj")?);
             let (k, v) = (DW::of(mat(&l.k, "k_proj")?), DW::of(mat(&l.v, "v_proj")?));
+            let window = g.window_of(li);
             layers.push(Lay {
-                in_norm: self.f32buf(&l.in_norm)?,
-                post_norm: self.f32buf(&l.post_norm)?,
+                in_norm: if hyper { None } else { Some(self.f32buf(&l.in_norm)?) },
+                post_norm: if hyper { None } else { Some(self.f32buf(&l.post_norm)?) },
                 q_norm: self.f32buf(&l.q_norm)?,
                 k_norm: self.f32buf(&l.k_norm)?,
                 base_a: self.f32buf(&l.attn_base)?,
@@ -191,22 +222,52 @@ impl Build {
                 gate,
                 up,
                 down,
-                ck: self.zeroed(cap * kd)?,
-                cv: self.zeroed(cap * kd)?,
-                window: g.window_of(li),
-                rotary: g.rotary(li),
+                // (f16 behind the MTP head)
+                ck: self.zeroed(if hyper { cap * kd / 2 } else { cap * kd })?,
+                cv: self.zeroed(if hyper { cap * kd / 2 } else { cap * kd })?,
+                // a layer that sees everything there sees as much as the rings are filled with from a prompt
+                window: if hyper && (window == 0 || window > TAP_ROWS) { TAP_ROWS } else { window },
+                turn: if !g.rotary(li) { 0 } else { g.behind.as_ref().map_or(g.head_dim, |b| b.rotary_dims) },
             });
         }
-        let mut slot_of = vec![None; n_layers];
+        // (the slot past the last layer: the final mix, the row the target's own head reads)
+        let mut slot_of = vec![None; n_layers + 1];
         for (j, &t) in g.taps.iter().enumerate() {
             slot_of[t + 1] = Some(j);
         }
         let bytes_of = |b: &[u8]| -> Res<Buf> { Buf::from_slice(b) };
         let (pred, succ) = (bytes_of(p.pred())?, bytes_of(p.succ())?);
         self.held += (pred.bytes + succ.bytes) as u64;
-        let rows: Vec<f32> = (1..g.block).flat_map(|_| mask.iter().copied()).collect();
         let conv_rows = 2 * g.conv_kernel * (hs / g.conv_group);
         let n = SMALL_ROWS;
+        let behind = match (&g.behind, &p.behind) {
+            (Some(b), Some(w)) => {
+                let mut mat = |t: &QTensor, what: &str| -> Res<DevMat> {
+                    match self.dw(t, what)? {
+                        DW::Q8(m) if m.kind == 7 => Ok(m),
+                        _ => Err(format!("the DMTP drafter's {what} is not q8_2f: write the sidecar with --quant q8_2f")),
+                    }
+                };
+                let gates = w.layers.iter().map(|l| mat(&l.2, "output gate")).collect::<Res<Vec<_>>>()?;
+                let (down, up) = (mat(&w.down, "residual map")?, mat(&w.up, "residual map")?);
+                let halves = w.layers.iter().zip(gates).map(|(l, gate)| Ok((self.hc(&l.0, d, true)?, self.hc(&l.1, d, true)?, gate))).collect::<Res<Vec<_>>>()?;
+                Some(BehindW {
+                    halves,
+                    mixer: self.hc(&w.mixer, d, false)?,
+                    norm: self.f32buf(&w.norm)?,
+                    down,
+                    up,
+                    clip: b.clip,
+                    hyper: self.buf(n * d.w * 4)?,
+                    low: self.buf(b.residual_rank * 4)?,
+                    add: self.buf(hs * 4)?,
+                    og: self.buf(n * qd * 4)?,
+                    part_ml: self.buf(n * g.heads * WIN_SLICES * 2 * 4)?,
+                    part_o: self.buf(n * qd * WIN_SLICES * 4)?,
+                })
+            }
+            _ => None,
+        };
         let f = Flash {
             slot_of,
             block: g.block,
@@ -224,7 +285,8 @@ impl Build {
             eps: g.eps as f32,
             fc: self.dw(&p.fc, "fc")?,
             hidden_norm: self.f32buf(&p.hidden_norm)?,
-            norm: self.f32buf(&p.norm)?,
+            norm: if hyper { None } else { Some(self.f32buf(&p.norm)?) },
+            behind,
             inv: self.f32buf(&p.inv_freq)?,
             sel: match self.dw(&p.sel, "the selector's projection")? {
                 DW::Q8(m) if m.kind == 7 => m,
@@ -232,7 +294,7 @@ impl Build {
             },
             pred,
             succ,
-            mask: self.f32buf(&rows)?,
+            mask: self.f32buf(mask)?,
             from: 0,
             to: 0,
             taps: self.buf(TAP_ROWS * tw * 2)?,
@@ -258,14 +320,17 @@ impl Build {
             rec: self.buf(n * (2 * g.selector_top + 1) * 4)?,
             res: self.buf((2 * n + n * 2 * g.selector_top) * 4)?,
             res_pin: Pinned::new((2 * n + n * 2 * g.selector_top) * 4),
-            meta: self.buf((2 + g.layers + 1 + n) * 4)?,
+            // position, anchor, a first position a layer, the walk's draws; behind an MTP head the block's own draws
+            // and the attention's slices a layer (`flash_behind_body`)
+            meta: self.buf((2 + g.layers + 2 * (1 + n) + g.layers) * 4)?,
             graphs: HashMap::new(),
             keep_meta: self.buf(4)?,
             keep_graphs: HashMap::new(),
             layers,
         };
         eprintln!(
-            "qwen4 cuda: DFlash drafter on: {} layers on the target's layers {:?}, blocks of {}, {:.0} MiB",
+            "qwen4 cuda: {} drafter on: {} layers on the target's layers {:?}, blocks of {}, {:.0} MiB",
+            if hyper { "DMTP" } else { "DFlash" },
             g.layers,
             g.taps,
             g.block,
@@ -282,7 +347,7 @@ impl Build {
             || g.hidden != d.h
             || g.vocab != d.vocab
             || g.block > SMALL_ROWS
-            || g.taps.iter().any(|&t| t + 1 >= n_layers)
+            || g.taps.iter().any(|&t| t + 1 >= n_layers + usize::from(g.behind.is_some()))
         {
             return Ok(None);
         }
@@ -321,6 +386,17 @@ impl DW {
 }
 
 impl Flash {
+    /// Whether the block starts from the MTP head's draft (`Core::flash_draft_behind`).
+    pub(super) fn is_behind(&self) -> bool {
+        self.behind.is_some()
+    }
+
+    /// The largest rank of the block's mixes, 0 without them: the mix scratch has to hold it.
+    pub(super) fn ranks(&self) -> (usize, usize) {
+        let all = self.behind.iter().flat_map(|b| b.halves.iter().flat_map(|h| [&h.0, &h.1]).chain([&b.mixer]));
+        all.fold((0, 0), |(r, lr), h| (r.max(h.r), lr.max(h.lr)))
+    }
+
     /// A new sequence: the rings hold nothing.
     pub(super) fn forget(&mut self) {
         (self.from, self.to) = (0, 0);
@@ -343,6 +419,21 @@ impl Core {
     pub(super) fn flash_tap(&self, f: &Flash, li: usize, n: usize) -> Res<()> {
         let m = Flash::kept(n);
         self.flash_tap_slice(f, li, self.s.folded.ptr + ((n - m) * self.d.h * 4) as u64, m, 0)
+    }
+
+    /// The rows the target's head reads, where the drafter taps them: the final mix `head` of the last rows of the hyper
+    /// state `hyper [n]` into the joined taps from row `dst_off` on. `mixed`: that mix of all `n` rows lies in `s.folded`.
+    pub(super) fn flash_tap_head(&self, f: &Flash, head: Option<&Hc>, hyper: u64, n: usize, dst_off: usize, mixed: bool) -> Res<()> {
+        let Some(last) = f.slot_of.len().checked_sub(1).filter(|&l| f.slot_of[l].is_some()) else { return Ok(()) };
+        let m = Flash::kept(n);
+        let skip = if mixed {
+            n - m
+        } else {
+            let head = head.ok_or("qwen4 cuda: this card does not hold the model's head")?;
+            self.hc_mix(head, hyper + ((n - m) * self.d.w * 4) as u64, m)?;
+            0
+        };
+        self.flash_tap_slice(f, last, self.s.folded.ptr + (skip * self.d.h * 4) as u64, m, dst_off)
     }
 
     /// Write `m` tapped rows starting at `src` into `f.taps[dst_off..dst_off + m]`.
@@ -424,11 +515,11 @@ impl Core {
         for (li, l) in f.layers.iter().enumerate() {
             let (ko, vo) = (at_of(2 * li), at_of(2 * li + 1));
             if g_mode {
-                go!(c, q.df_ctx_g, (f.kv as u32, m as u32), f.hd;
-                    ko, vo, l.k_norm.ptr, f.inv.ptr, l.ck.ptr, l.cv.ptr, f.kv as i32, f.hd as i32, f.cap as i32, f.keep_meta.ptr, l.rotary as i32, f.eps);
+                go!(c, if f.is_behind() { q.df_ctx16_g } else { q.df_ctx_g }, (f.kv as u32, m as u32), f.hd;
+                    ko, vo, l.k_norm.ptr, f.inv.ptr, l.ck.ptr, l.cv.ptr, f.kv as i32, f.hd as i32, f.cap as i32, f.keep_meta.ptr, l.turn as i32, f.eps);
             } else {
-                go!(c, q.df_ctx, (f.kv as u32, m as u32), f.hd;
-                    ko, vo, l.k_norm.ptr, f.inv.ptr, l.ck.ptr, l.cv.ptr, f.kv as i32, f.hd as i32, f.cap as i32, at as i32, l.rotary as i32, f.eps);
+                go!(c, if f.is_behind() { q.df_ctx16 } else { q.df_ctx }, (f.kv as u32, m as u32), f.hd;
+                    ko, vo, l.k_norm.ptr, f.inv.ptr, l.ck.ptr, l.cv.ptr, f.kv as i32, f.hd as i32, f.cap as i32, at as i32, l.turn as i32, f.eps);
             }
         }
         Ok(())
@@ -486,8 +577,8 @@ impl Core {
                         self.gemm_w(p, kd, h, f.tnh.ptr, m, out, self.gw)?;
                     }
                 }
-                go!(c, q.df_ctx, (f.kv as u32, m as u32), f.hd;
-                    ko, vo, l.k_norm.ptr, f.inv.ptr, l.ck.ptr, l.cv.ptr, f.kv as i32, f.hd as i32, f.cap as i32, at as i32, l.rotary as i32, f.eps);
+                go!(c, if f.is_behind() { q.df_ctx16 } else { q.df_ctx }, (f.kv as u32, m as u32), f.hd;
+                    ko, vo, l.k_norm.ptr, f.inv.ptr, l.ck.ptr, l.cv.ptr, f.kv as i32, f.hd as i32, f.cap as i32, at as i32, l.turn as i32, f.eps);
             }
         }
         // the rows join what the rings hold, or start them anew after a gap
@@ -509,13 +600,14 @@ impl Core {
         let scale = (hd as f32).powf(-0.5);
         let conv4 = h.is_multiple_of(4) && f.gs.is_multiple_of(4) && f.kn <= 8;
         // x = norm(h), then the row convolution before a half
-        let pre = |norm: &Buf, proj: &DevMat, base: &Buf| -> Res<()> {
+        let pre = |norm: &Option<Buf>, proj: &DevMat, base: &Buf| -> Res<()> {
+            let norm = norm.as_ref().ok_or("qwen4 cuda: a DFlash layer without its norm")?;
             self.flash_norm(f, rows, f.h.ptr, norm, f.x.ptr, 0)?;
             self.mvb(&[SOp::mat(proj, f.dyn_.ptr)], f.x.ptr, h, h, rows)?;
             debug_assert_eq!(proj.rows, conv);
             if conv4 {
                 go!(c, q.df_conv4, ((h / 4).div_ceil(64) as u32, rows as u32), 64;
-                    f.x.ptr, f.dyn_.ptr, base.ptr, f.xc.ptr, h as i32, f.kn as i32, f.gs as i32, 0i32, rows as i32, 0i32);
+                    f.x.ptr, f.dyn_.ptr, base.ptr, f.xc.ptr, h as i32, f.kn as i32, f.gs as i32, 0i32, rows as i32, 0i32, 0.0f32);
             } else {
                 go!(c, q.df_conv, (h.div_ceil(256) as u32, rows as u32), 256;
                     f.x.ptr, f.dyn_.ptr, base.ptr, f.xc.ptr, h as i32, f.kn as i32, f.gs as i32, 0i32, rows as i32, 0i32);
@@ -526,7 +618,7 @@ impl Core {
         let post = |base: &Buf| -> Res<()> {
             if conv4 {
                 go!(c, q.df_conv4, ((h / 4).div_ceil(64) as u32, rows as u32), 64;
-                    f.blk.ptr, f.dyn_.ptr, base.ptr, f.h.ptr, h as i32, f.kn as i32, f.gs as i32, 1i32, rows as i32, 1i32);
+                    f.blk.ptr, f.dyn_.ptr, base.ptr, f.h.ptr, h as i32, f.kn as i32, f.gs as i32, 1i32, rows as i32, 1i32, 0.0f32);
             } else {
                 go!(c, q.df_conv, (h.div_ceil(256) as u32, rows as u32), 256;
                     f.blk.ptr, f.dyn_.ptr, base.ptr, f.h.ptr, h as i32, f.kn as i32, f.gs as i32, 1i32, rows as i32, 1i32);
@@ -539,9 +631,9 @@ impl Core {
             self.mvb(&[SOp::mat(&l.q, f.qx.ptr), SOp::mat(kw, f.kx.ptr), SOp::mat(vw, f.vx.ptr)], f.xc.ptr, h, h, rows)?;
             for (x, w, heads) in [(f.qx.ptr, l.q_norm.ptr, f.nh), (f.kx.ptr, l.k_norm.ptr, f.kv)] {
                 if g_mode {
-                    go!(c, q.df_qk_g, (heads as u32, rows as u32), hd; x, w, f.inv.ptr, heads as i32, hd as i32, f.meta.ptr, l.rotary as i32, f.eps);
+                    go!(c, q.df_qk_g, (heads as u32, rows as u32), hd; x, w, f.inv.ptr, heads as i32, hd as i32, f.meta.ptr, l.turn as i32, f.eps);
                 } else {
-                    go!(c, q.df_qk, (heads as u32, rows as u32), hd; x, w, f.inv.ptr, heads as i32, hd as i32, pos as i32, l.rotary as i32, f.eps);
+                    go!(c, q.df_qk, (heads as u32, rows as u32), hd; x, w, f.inv.ptr, heads as i32, hd as i32, pos as i32, l.turn as i32, f.eps);
                 }
             }
             if g_mode {
@@ -616,7 +708,8 @@ impl Core {
             post(&l.base_m)?;
         }
         // the rows after the anchor: the target's head, their top candidates, the selector's walk
-        self.flash_norm(f, k, f.h.ptr + (h * 4) as u64, &f.norm, f.x.ptr, 0)?;
+        let norm = f.norm.as_ref().ok_or("qwen4 cuda: a DFlash block without its last norm")?;
+        self.flash_norm(f, k, f.h.ptr + (h * 4) as u64, norm, f.x.ptr, 0)?;
         if lm.kind == 7 {
             self.mvb_x(&[SOp { rows: vocab, ..SOp::q8(lm, s.out.ptr) }, SOp::mat(&f.sel, f.hp.ptr)], f.x.ptr, h, h, k, false)?;
         } else {
@@ -667,7 +760,7 @@ impl Core {
         conf.clear();
         dist.clear();
         let k = kmax.min(f.block - 1);
-        if k == 0 || f.to != pos || f.from >= pos {
+        if k == 0 || f.is_behind() || f.to != pos || f.from >= pos {
             return Ok(false);
         }
         // a causal block's rows do not see the ones after them: only those asked for run
@@ -727,7 +820,13 @@ impl Core {
         } else {
             self.flash_draft_body(f, lm, pos, anchor, rows, k, vocab, &sm_strides, false)?;
         }
-        let drawn = draw.is_some() && use_graph;
+        self.flash_read(f, k, draw.is_some() && use_graph, out, conf, dist)?;
+        Ok(true)
+    }
+
+    /// The `k` drafts of the block that just ran, their shares and, where they were `drawn`, what each came from.
+    fn flash_read(&self, f: &Flash, k: usize, drawn: bool, out: &mut Vec<u32>, conf: &mut Vec<f32>, dist: &mut Vec<crate::sampler::Sparse>) -> Res<()> {
+        let c = self.c;
         let words = 2 * SMALL_ROWS + if drawn { k * 2 * f.top } else { 0 };
         let mut own = Vec::new();
         let got: &[u32] = if let Some(pin) = f.res_pin.as_ref() {
@@ -752,6 +851,168 @@ impl Core {
                 dist.push(q);
             }
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// The block behind the MTP head's draft, as a graph: the head's cell has just left its logits (over the first `vocab`
+    /// ids) in `s.out` and the row it read in `s.folded`. Row 0 of `f.h` holds the anchor's embedding; `f.meta` the
+    /// position, the anchor, every layer's first position, the draws of T1 and of the walk, the slices of every layer's
+    /// attention. The first draft is T1, the `k` after it come from the block's rows 1..=k.
+    fn flash_behind_body(&self, f: &Flash, b: &BehindW, lm: &DevMat, embed: &DevMat, k: usize, vocab: usize) -> Res<()> {
+        let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
+        let (h, hd, rows, nl) = (d.h, f.hd, f.block, f.layers.len());
+        let qd = f.nh * hd;
+        let win = q.sm.df_win.ok_or("qwen4 cuda: no attention kernel for the DMTP drafter here")?;
+        let scale = (hd as f32).powf(-0.5);
+        let at = |i: usize| (i * 4) as u64;
+        let (conf, dist) = (f.res.ptr + at(SMALL_ROWS), f.res.ptr + at(2 * SMALL_ROWS));
+        let (draw1, draw2) = (2 + nl, 2 + nl + 1 + SMALL_ROWS);
+        let slices = draw2 + 1 + SMALL_ROWS;
+        let top = |rows: usize| -> Res<()> {
+            go!(c, q.df_tk_part, (TK_PARTS as u32, rows as u32), 256; s.out.ptr, f.cand.ptr, vocab as i32, TK_PARTS as i32, f.top as i32);
+            go!(c, q.df_tk_merge, (rows as u32, 1), 64; f.cand.ptr, f.rec.ptr, TK_PARTS as i32, f.top as i32);
+            Ok(())
+        };
+        // T1, the head's best candidate or a draw from its first ones (a walk of rank 0): the walk's first `previous`
+        top(1)?;
+        go!(c, q.df_walk_g, (1u32, 1), 512;
+            f.rec.ptr, f.hp.ptr, f.pred.ptr, f.succ.ptr, f.res.ptr, conf, f.meta.ptr, 1i32, f.top as i32, 0i32, d.vocab as i32, draw1 as i32, dist);
+        unsafe { cu::memcpy_dtod_async(f.meta.ptr + at(1), f.res.ptr, 4, c.stream) }.map_err(derr)?;
+        // the rows: T1's embedding with what the head's row adds to it, the mask tokens
+        unsafe { cu::memcpy_dtod_async(f.h.ptr + at(2 * h), f.mask.ptr + at(h), (rows - 2) * h * 4, c.stream) }.map_err(derr)?;
+        go!(c, q.embed_q8, (1u32, 1), 256;
+            embed.w.ptr, embed.aux0(), embed.aux1(), f.res.ptr, 0i32, f.h.ptr + at(h), embed.rows as i32, embed.cols as i32);
+        self.flash_norm(f, 1, s.folded.ptr, &b.norm, f.x.ptr, 0)?;
+        self.mvb(&[SOp::mat(&b.down, b.low.ptr)], f.x.ptr, h, h, 1)?;
+        self.mvb(&[SOp::mat(&b.up, b.add.ptr)], b.low.ptr, b.down.rows, b.down.rows, 1)?;
+        go!(c, q.df_spread, (blocks(rows * h), 1), 256; f.h.ptr, b.add.ptr, b.hyper.ptr, rows as i32, h as i32, d.hc as i32);
+        // a half's input lies in `s.folded` after its mix and goes through the row convolution into `f.xc`; its output
+        // through the second one into `s.blk`, which the next mix adds to the hyper state
+        let conv = |proj: &DevMat, base: &Buf| -> Res<()> {
+            self.mvb(&[SOp::mat(proj, f.dyn_.ptr)], s.folded.ptr, h, h, rows)?;
+            go!(c, q.df_conv4, ((h / 4).div_ceil(64) as u32, rows as u32), 64;
+                s.folded.ptr, f.dyn_.ptr, base.ptr, f.xc.ptr, h as i32, f.kn as i32, f.gs as i32, 0i32, rows as i32, 0i32, 0.0f32);
+            Ok(())
+        };
+        let done = |base: &Buf, clip: f32| -> Res<()> {
+            go!(c, q.df_conv4, ((h / 4).div_ceil(64) as u32, rows as u32), 64;
+                f.blk.ptr, f.dyn_.ptr, base.ptr, s.blk.ptr, h as i32, f.kn as i32, f.gs as i32, 1i32, rows as i32, 0i32, clip);
+            Ok(())
+        };
+        for (li, (l, (mix_a, mix_m, gate))) in f.layers.iter().zip(&b.halves).enumerate() {
+            self.hc_mix_inj(mix_a, b.hyper.ptr, rows, li > 0)?;
+            conv(&l.conv_a, &l.base_a)?;
+            let (kw, vw) = l.k.mv().zip(l.v.mv()).ok_or("qwen4 cuda: a DFlash projection out of its file form")?;
+            self.mvb(&[SOp::mat(&l.q, f.qx.ptr), SOp::mat(kw, f.kx.ptr), SOp::mat(vw, f.vx.ptr), SOp::mat(gate, b.og.ptr)], f.xc.ptr, h, h, rows)?;
+            for (x, w, heads) in [(f.qx.ptr, l.q_norm.ptr, f.nh), (f.kx.ptr, l.k_norm.ptr, f.kv)] {
+                go!(c, q.df_qk_g, (heads as u32, rows as u32), hd; x, w, f.inv.ptr, heads as i32, hd as i32, f.meta.ptr, l.turn as i32, f.eps);
+            }
+            unsafe {
+                c.launch(
+                    win,
+                    ((2 * rows.div_ceil(4)) as u32, WIN_SLICES as u32),
+                    256,
+                    QSA_WIN_SMEM,
+                    kargs!(
+                        f.qx.ptr,
+                        f.kx.ptr,
+                        f.vx.ptr,
+                        l.ck.ptr,
+                        l.cv.ptr,
+                        b.part_ml.ptr,
+                        b.part_o.ptr,
+                        f.meta.ptr,
+                        (2 + li) as i32,
+                        rows as i32,
+                        WIN_SLICES as i32,
+                        f.cap as i32,
+                        l.window as i32,
+                        f.causal as i32,
+                        scale
+                    ),
+                )
+            }?;
+            go!(c, q.qsa_wsum, ((rows * f.nh) as u32, 1), 256;
+                b.part_ml.ptr, b.part_o.ptr, f.y.ptr, f.meta.ptr + at(slices + li), f.meta.ptr, WIN_SLICES as i32);
+            go!(c, q.df_gate, (blocks(rows * qd), 1), 256; f.y.ptr, b.og.ptr, (rows * qd) as u64);
+            self.mvb(&[SOp::mat(&l.o, f.blk.ptr)], f.y.ptr, qd, qd, rows)?;
+            done(&l.base_a, 0.0)?;
+            self.hc_mix_inj(mix_m, b.hyper.ptr, rows, true)?;
+            conv(&l.conv_m, &l.base_m)?;
+            self.mvb(&[SOp::mat(&l.gate, f.g.ptr), SOp::mat(&l.up, f.u.ptr)], f.xc.ptr, h, h, rows)?;
+            go!(c, q.df_glu, (blocks(rows * f.ffn), 1), 256; f.g.ptr, f.u.ptr, f.g.ptr, (rows * f.ffn) as u64);
+            self.mvb(&[SOp::mat(&l.down, f.blk.ptr)], f.g.ptr, f.ffn, f.ffn, rows)?;
+            done(&l.base_m, b.clip)?;
+        }
+        self.inject_at(b.hyper.ptr, s.iw.ptr, rows)?;
+        // the rows from T1 on: the last mix, the target's head, the selector's walk
+        self.hc_mix(&b.mixer, b.hyper.ptr + at(d.w), k)?;
+        self.mvb_x(&[SOp { rows: vocab, ..SOp::q8(lm, s.out.ptr) }, SOp::mat(&f.sel, f.hp.ptr)], s.folded.ptr, h, h, k, false)?;
+        top(k)?;
+        go!(c, q.df_walk_g, (1u32, 1), 512;
+            f.rec.ptr, f.hp.ptr, f.pred.ptr, f.succ.ptr, f.res.ptr + at(1), conf + at(1), f.meta.ptr, k as i32, f.top as i32, f.rank as i32,
+            d.vocab as i32, draw2 as i32, dist + at(2 * f.top));
+        Ok(())
+    }
+
+    /// `flash_draft` of a drafter behind the MTP head, right after the head's cell for the token after `anchor`
+    /// (`Seg::draft_behind`) with its logits over the first `vocab` ids: the head's draft first, then the block's.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn flash_draft_behind(
+        &self,
+        f: &mut Flash,
+        lm: &DevMat,
+        embed: &DevMat,
+        anchor: u32,
+        emb: &[f32],
+        pos: usize,
+        kmax: usize,
+        vocab: usize,
+        draw: Option<&DraftDraw>,
+        out: &mut Vec<u32>,
+        conf: &mut Vec<f32>,
+        dist: &mut Vec<crate::sampler::Sparse>,
+    ) -> Res<()> {
+        let c = self.c;
+        out.clear();
+        conf.clear();
+        dist.clear();
+        let nl = f.layers.len();
+        // the head's draft and at least one of the block's, whatever the round takes of them
+        let k = kmax.clamp(2, f.block - 1) - 1;
+        self.put_pin(f.h.ptr, emb)?;
+        let los: Vec<usize> = f.layers.iter().map(|l| f.from.max((pos + 1).saturating_sub(l.window))).collect();
+        let (sharp, at) = draw.map_or((0.0, [0.0; SMALL_ROWS]), |d| (d.sharp, d.at));
+        let mut meta: Vec<i32> = vec![pos as i32, anchor as i32];
+        meta.extend(los.iter().map(|&lo| lo as i32));
+        // T1's draw is the first number, the walk's are the ones after it
+        for skip in [0, 1] {
+            meta.push(sharp.to_bits() as i32);
+            meta.extend((0..SMALL_ROWS).map(|r| at.get(r + skip).copied().unwrap_or(0.0).to_bits() as i32));
+        }
+        // `q4_qsa_wsum` counts eight entries a slice past its first
+        meta.extend(los.iter().map(|&lo| 8 * (pos - lo).div_ceil(32) as i32));
+        debug_assert_eq!(meta.len(), 2 + 2 * nl + 2 * (1 + SMALL_ROWS));
+        self.put_pin(f.meta.ptr, &meta)?;
+        let key = (f.block, k, vocab);
+        if !(dflash_graph_on() && graph_on()) || crate::gpu_cuda::KT_ON.load(Ordering::Relaxed) {
+            let b = f.behind.as_ref().ok_or("qwen4 cuda: a plain DFlash block")?;
+            self.flash_behind_body(f, b, lm, embed, k, vocab)?;
+        } else if let Some(g) = f.graphs.get(&key) {
+            unsafe { cs::cuGraphLaunch(g.0, c.stream) }.result().map_err(derr)?;
+        } else {
+            let cap = CaptureGuard::begin(c.stream)?;
+            let b = f.behind.as_ref().ok_or("qwen4 cuda: a plain DFlash block")?;
+            self.flash_behind_body(f, b, lm, embed, k, vocab)?;
+            let g = cap.end()?;
+            unsafe { cs::cuGraphLaunch(g.0, c.stream) }.result().map_err(derr)?;
+            f.graphs.insert(key, g);
+        }
+        self.flash_read(f, (k + 1).min(kmax), draw.is_some(), out, conf, dist)
+    }
+
+    /// Whether the rings of a drafter behind the MTP head reach `pos`.
+    pub(super) fn flash_behind_at(&self, f: &Flash, pos: usize) -> bool {
+        f.is_behind() && f.to == pos && f.from < pos
     }
 }

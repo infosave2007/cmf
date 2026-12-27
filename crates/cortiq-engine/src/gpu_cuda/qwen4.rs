@@ -345,7 +345,7 @@ qfuncs!(
     tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, hist_batch, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_conv_prep4, gdn_scan, gdn_scan_c, gdn_settle_p, gdn_ctl, gdn_blk, gdn_tc, gdn_out, gdn_out4, norm_rope, idx_reduce,
     idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_dec_part_g, qsa_dec_sum, qsa_half, qsa_uni, qsa_uatt, qsa_scatter_g, norm_rope_g, qsa_bkey_g, idx_score_g, idx_bits8, idx_bits32, idx_union_g, qsa_wsum, hc_uf, exp_sumh, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, route_units, router_f16, expand_exp, expand_exp_q8, expand_q8, expand_tubes, expand_q4t, h16_f32, h17_f32, to_wt, zero, gather, act,
     scatter, shared_add, argmax, argmax_p, argmax_m, rows_top, score, mtp_fuse, embed_q8, units, zc_note, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge, df_tk_part, df_tk_merge,
-    df_tap, df_tap_scatter, df_norm, df_norm4, df_conv, df_conv4, df_qk, df_qk_g, df_ctx, df_ctx_g, df_attn, df_attn4, df_attn4_g, df_glu, df_walk, df_walk_g,
+    df_tap, df_tap_scatter, df_norm, df_norm4, df_conv, df_conv4, df_qk, df_qk_g, df_ctx, df_ctx_g, df_attn, df_attn4, df_attn4_g, df_glu, df_walk, df_walk_g, df_ctx16, df_ctx16_g, df_gate, df_spread,
 );
 unsafe impl Send for QFuncs {}
 unsafe impl Sync for QFuncs {}
@@ -393,6 +393,8 @@ struct QSmall {
     /// A window's attention with its rows together, blocks of 1..=4 rows (`qsa_win_on`); None where a block may not have
     /// `QSA_WIN_SMEM` bytes of shared memory.
     qsa_win: Option<[cs::CUfunction; 4]>,
+    /// The same for the block of a drafter behind the MTP head (`Flash::is_behind`).
+    df_win: Option<cs::CUfunction>,
     exp_gu: cs::CUfunction,
     /// The same for q2tp gate/up.
     exp_gu2: cs::CUfunction,
@@ -518,13 +520,20 @@ impl QSmall {
         } else {
             (None, None)
         };
+        // a kernel whose block may take `QSA_WIN_SMEM` bytes of shared memory, and whether it may here
+        let roomy = |name: &str| -> Res<(cs::CUfunction, bool)> {
+            let f = func(module, name)?;
+            let what = cs::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
+            Ok((f, unsafe { cu::function::set_function_attribute(f, what, QSA_WIN_SMEM as i32) }.is_ok()))
+        };
+        let df_win = Some(roomy("q4_df_win")?).filter(|f| f.1).map(|f| f.0);
         let qsa_win = if qsa_win_on() {
             let mut v = [std::ptr::null_mut(); 4];
             let mut room = true;
             for (b, f) in v.iter_mut().enumerate() {
-                *f = func(module, &format!("q4_qsa_win{}", b + 1))?;
-                let what = cs::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
-                room &= unsafe { cu::function::set_function_attribute(*f, what, QSA_WIN_SMEM as i32) }.is_ok();
+                let (k, fits) = roomy(&format!("q4_qsa_win{}", b + 1))?;
+                *f = k;
+                room &= fits;
             }
             room.then_some(v)
         } else {
@@ -563,6 +572,7 @@ impl QSmall {
             hc_ndh,
             hc_ufh,
             qsa_win,
+            df_win,
             exp_gu,
             exp_gu2,
             exp_d,
@@ -5708,6 +5718,10 @@ impl Seg {
                 None
             })
         });
+        if let Some(f) = &flash_w {
+            let (r, lr) = f.ranks();
+            (r_max, lr_max) = (r_max.max(r), lr_max.max(lr));
+        }
         let tap_tx = if !last && looped.is_none() {
             flash.and_then(|(p, _)| {
                 let held = b.held;
@@ -6831,26 +6845,9 @@ impl Seg {
         {
             let first = [tok0 as i32];
             unsafe { cu::memcpy_htod_async(s.ids.ptr, &first, c.stream) }.map_err(derr)?;
+            let _ = emb_m;
             for j in 0..kmax {
-                let cell = pos - 1 + j;
-                go!(c, q.embed_q8, (1u32, 1), 256;
-                    emb_m.w.ptr, emb_m.aux0(), emb_m.aux1(), s.ids.ptr, j as i32, s.emb.ptr, emb_m.rows as i32, emb_m.cols as i32);
-                let src = if j == 0 { m.r_last.ptr } else { s.hyper.ptr };
-                go!(c, q.grms, (1u32, 1), 256; s.emb.ptr, m.enorm.ptr, m.en.ptr, 0u64, d.h as i32, 1i32, d.eps, 0i32);
-                k.mvb(&[SOp::mat(&m.fc_e, m.e.ptr)], m.en.ptr, d.h, d.h, 1)?;
-                go!(c, q.grms, (1u32, 1), 256; src, m.hnorm.ptr, m.rn.ptr, 0u64, d.w as i32, 1i32, d.eps, 0i32);
-                k.mvb(&[SOp::mat(&m.fc_h, m.hs.ptr)], m.rn.ptr, d.h, d.h, d.hc)?;
-                go!(c, q.mtp_fuse, (blocks(d.w), 1), 256; m.hs.ptr, m.e.ptr, s.hyper.ptr, d.h as i32, d.hc as i32, 1i32);
-                k.hc_mix(&m.lw.attn, s.hyper.ptr, 1)?;
-                if let Mix::Qsa(a) = &mut m.lw.mix {
-                    let grown = k.qsa(a, maskb, cell, 1)?;
-                    *held += grown;
-                    c.resident.fetch_add(grown, std::sync::atomic::Ordering::Relaxed);
-                }
-                k.hc_mix_inj(&m.lw.mlp, s.hyper.ptr, 1, true)?;
-                k.moe(&m.lw.moe, head, m.li, arena, 1, false)?;
-                k.inject(1)?;
-                k.head_rows_dev(&m.mixer, lm, s.ids.ptr + ((j + 1) * 4) as u64, draft_vocab(recent, d.vocab), true)?;
+                Self::draft_cell(k, arena, maskb, held, m, head, lm, j, pos - 1 + j, draft_vocab(recent, d.vocab))?;
             }
             let mut got = vec![0i32; kmax];
             unsafe { cu::memcpy_dtoh_async(got.as_mut_slice(), s.ids.ptr + 4, c.stream) }.map_err(derr)?;
@@ -6896,6 +6893,71 @@ impl Seg {
             p.acc = acc;
             p.steps = steps;
         }
+        Ok(true)
+    }
+
+    /// Cell `j` of the head's chain on the card, at position `cell`: from the token `s.ids[j]` its draft into
+    /// `s.ids[j + 1]`, chosen among the first `vocab` ids. The row the head read stays in `s.folded`, its logits in `s.out`.
+    #[allow(clippy::too_many_arguments)]
+    fn draft_cell(k: &Core, arena: &mut Arena, maskb: &mut Buf, held: &mut u64, m: &mut MtpW, head: &Layer, lm: &DevMat, j: usize, cell: usize, vocab: usize) -> Res<()> {
+        let (d, s, c, q) = (&k.d, &k.s, k.c, k.q);
+        let emb_m = m.embed.as_ref().ok_or("qwen4 cuda: the MTP head has no embedding table on the card")?;
+        go!(c, q.embed_q8, (1u32, 1), 256;
+            emb_m.w.ptr, emb_m.aux0(), emb_m.aux1(), s.ids.ptr, j as i32, s.emb.ptr, emb_m.rows as i32, emb_m.cols as i32);
+        let src = if j == 0 { m.r_last.ptr } else { s.hyper.ptr };
+        go!(c, q.grms, (1u32, 1), 256; s.emb.ptr, m.enorm.ptr, m.en.ptr, 0u64, d.h as i32, 1i32, d.eps, 0i32);
+        k.mvb(&[SOp::mat(&m.fc_e, m.e.ptr)], m.en.ptr, d.h, d.h, 1)?;
+        go!(c, q.grms, (1u32, 1), 256; src, m.hnorm.ptr, m.rn.ptr, 0u64, d.w as i32, 1i32, d.eps, 0i32);
+        k.mvb(&[SOp::mat(&m.fc_h, m.hs.ptr)], m.rn.ptr, d.h, d.h, d.hc)?;
+        go!(c, q.mtp_fuse, (blocks(d.w), 1), 256; m.hs.ptr, m.e.ptr, s.hyper.ptr, d.h as i32, d.hc as i32, 1i32);
+        k.hc_mix(&m.lw.attn, s.hyper.ptr, 1)?;
+        if let Mix::Qsa(a) = &mut m.lw.mix {
+            let grown = k.qsa(a, maskb, cell, 1)?;
+            *held += grown;
+            c.resident.fetch_add(grown, std::sync::atomic::Ordering::Relaxed);
+        }
+        k.hc_mix_inj(&m.lw.mlp, s.hyper.ptr, 1, true)?;
+        k.moe(&m.lw.moe, head, m.li, arena, 1, false)?;
+        k.inject(1)?;
+        k.head_rows_dev(&m.mixer, lm, s.ids.ptr + ((j + 1) * 4) as u64, vocab, true)
+    }
+
+    /// Up to `kmax` drafts after `anchor` (the token at `pos`, its embedding row `emb`): the MTP head's, then those of the
+    /// block drafter that starts from it. `Ok(false)`: either is not at `pos`, or the head runs from the host here. The
+    /// rest as in `Dev::flash_draft`.
+    #[allow(clippy::too_many_arguments)]
+    fn draft_behind(
+        &mut self,
+        head: &Layer,
+        anchor: u32,
+        emb: &[f32],
+        pos: usize,
+        kmax: usize,
+        recent: &[u32],
+        draw: Option<&DraftDraw>,
+        out: &mut Vec<u32>,
+        conf: &mut Vec<f32>,
+        dist: &mut Vec<crate::sampler::Sparse>,
+    ) -> Res<bool> {
+        let Self { k, arena, maskb, held, lm, mtp, flash, pos: dpos, .. } = self;
+        let k = &*k;
+        let (Some(m), Some(f), Some(lm)) = (mtp.as_mut(), flash.as_mut(), lm.as_ref()) else { return Ok(false) };
+        let ready = pos > 0 && *dpos == pos && m.r_pos == Some(pos) && m.embed.is_some() && lm.kind == 7 && k.small && k.flash_behind_at(f, pos);
+        if kmax == 0 || !ready {
+            return Ok(false);
+        }
+        let _st = k.c.st.lock().unwrap();
+        k.c.current()?;
+        arena.pass += 1;
+        unsafe { cu::memcpy_htod_async(k.s.ids.ptr, &[anchor as i32], k.c.stream) }.map_err(derr)?;
+        let vocab = match draft_vocab(recent, k.d.vocab) {
+            v if v > 0 && v < k.d.vocab => v,
+            _ => k.d.vocab,
+        };
+        Self::draft_cell(k, arena, maskb, held, m, head, lm, 0, pos - 1, vocab)?;
+        m.filled = m.filled.max(pos);
+        let embed = m.embed.as_ref().ok_or("qwen4 cuda: the MTP head has no embedding table on the card")?;
+        k.flash_draft_behind(f, lm, embed, anchor, emb, pos, kmax, vocab, draw, out, conf, dist)?;
         Ok(true)
     }
 
@@ -7490,6 +7552,30 @@ impl Dev {
     pub(crate) fn draft(&mut self, head: &Layer, embed: &dyn Fn(u32, &mut [f32]), tok0: u32, pos: usize, kmax: usize, recent: &[u32], out: &mut Vec<u32>) -> Res<bool> {
         let seg = self.last_mut();
         super::on_card(seg.k.c, || seg.draft(head, embed, tok0, pos, kmax, recent, out))
+    }
+
+    /// Whether the block drafter starts from the MTP head's draft (`draft_behind`).
+    pub(crate) fn flash_behind(&self) -> bool {
+        self.last().flash.as_ref().is_some_and(|f| f.is_behind())
+    }
+
+    /// See [`Seg::draft_behind`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_behind(
+        &mut self,
+        head: &Layer,
+        anchor: u32,
+        emb: &[f32],
+        pos: usize,
+        kmax: usize,
+        recent: &[u32],
+        draw: Option<&DraftDraw>,
+        out: &mut Vec<u32>,
+        conf: &mut Vec<f32>,
+        dist: &mut Vec<crate::sampler::Sparse>,
+    ) -> Res<bool> {
+        let seg = self.last_mut();
+        super::on_card(seg.k.c, || seg.draft_behind(head, anchor, emb, pos, kmax, recent, draw, out, conf, dist))
     }
 
     /// The block drafter's drafts a round, 0 without one.
@@ -12501,6 +12587,12 @@ impl Seg {
                 }
             }
             if let Some(f) = flash.as_mut() {
+                let mut t0 = tap0;
+                while t0 < n {
+                    let t1 = (t0 + chunk).min(n);
+                    k.flash_tap_head(f, head.as_ref(), p_hyper + (t0 * d.w * 4) as u64, t1 - t0, t0 - tap0, false)?;
+                    t0 = t1;
+                }
                 k.flash_keep(f, pos0, n)?;
             }
             if let Some(lg) = logits {
@@ -12986,6 +13078,9 @@ impl Seg {
         if head_in_graph && gr.go(graphs)? {
             let (hh, lmh) = head.as_ref().zip(lm.as_ref()).ok_or_else(|| "qwen4 cuda: this card does not hold the model's head".to_string())?;
             k.head_rows_launch(hh, lmh, n, 0, false)?;
+            if let Some(f) = flash.as_ref() {
+                k.flash_tap_head(f, None, 0, n, 0, true)?;
+            }
         }
         gr.close(graphs)?;
         if graph_on() && !graph {
@@ -13000,6 +13095,10 @@ impl Seg {
         *launch_ms = t_run.elapsed().as_secs_f64() * 1e3;
         let tail = || head.as_ref().zip(lm.as_ref()).ok_or_else(|| "qwen4 cuda: this card does not hold the model's head".to_string());
         let mut deferred_ids: Option<&mut Vec<u32>> = None;
+        // the rows the head reads, for a drafter that taps them; a window's head mixes them itself
+        if let Some(f) = flash.as_ref().filter(|_| !matches!(out, Out::Rows(_))) {
+            k.flash_tap_head(f, head.as_ref(), s.hyper.ptr, n, 0, false)?;
+        }
         match out {
             Out::Last(lg) => {
                 let (head, lm) = tail()?;
@@ -13013,6 +13112,9 @@ impl Seg {
                 if !head_in_graph {
                     let (head, lm) = tail()?;
                     k.head_rows_launch(head, lm, n, 0, false)?;
+                    if let Some(f) = flash.as_ref() {
+                        k.flash_tap_head(f, None, 0, n, 0, true)?;
+                    }
                 }
                 if n <= SMALL_ROWS && teacher.is_none() && !tr && k.prof.is_none() && let Some(pin) = ids_pin.as_ref() {
                     // SAFETY: `pin` is owned by `Seg`, holds `SMALL_ROWS * 4` pinned bytes, and `head_ev` is synchronized below before `ids` is read.

@@ -7542,10 +7542,27 @@ fn dflash_tensor_specs(g: &cortiq_engine::dflash::Geometry) -> Vec<(String, Vec<
     let (hs, ffn, qd, kd) = (g.hidden, g.intermediate, g.heads * g.head_dim, g.kv_heads * g.head_dim);
     let conv = 2 * g.conv_kernel * (hs / g.conv_group);
     let mut v = vec![("fc.weight".to_string(), vec![hs, hs * g.taps.len()], Side), ("hidden_norm.weight".into(), vec![hs], Plain)];
+    // behind the MTP head: a mix of the hyper state where a plain block has a layer norm
+    let mix = |v: &mut Vec<(String, Vec<usize>, DflashKind)>, p: &str, inject: bool| {
+        let Some(b) = &g.behind else { return };
+        let w = b.streams * hs;
+        v.push((format!("{p}.hc_norm.weight"), vec![w], Plain));
+        v.push((format!("{p}.input_mix_weight_down.weight"), vec![b.lowrank, w], Side));
+        v.push((format!("{p}.input_mix_weight_up.weight"), vec![w, b.lowrank], Side));
+        if inject {
+            v.push((format!("{p}.block_inject_weight.weight"), vec![b.streams, w], Table));
+        }
+    };
     for i in 0..g.layers {
         let p = format!("layers.{i}");
-        v.push((format!("{p}.input_layernorm.weight"), vec![hs], Plain));
-        v.push((format!("{p}.post_attention_layernorm.weight"), vec![hs], Plain));
+        if g.behind.is_some() {
+            mix(&mut v, &format!("{p}.attn_hc"), true);
+            mix(&mut v, &format!("{p}.mlp_hc"), true);
+            v.push((format!("{p}.self_attn.output_gate_proj.weight"), vec![qd, hs], Body));
+        } else {
+            v.push((format!("{p}.input_layernorm.weight"), vec![hs], Plain));
+            v.push((format!("{p}.post_attention_layernorm.weight"), vec![hs], Plain));
+        }
         for c in ["attention_conv", "mlp_conv"] {
             v.push((format!("{p}.{c}.base_kernel"), vec![2, g.conv_kernel, hs], Plain));
             v.push((format!("{p}.{c}.kernel_projection.weight"), vec![conv, hs], Side));
@@ -7560,11 +7577,54 @@ fn dflash_tensor_specs(g: &cortiq_engine::dflash::Geometry) -> Vec<(String, Vec<
         v.push((format!("{p}.mlp.up_proj.weight"), vec![ffn, hs], Body));
         v.push((format!("{p}.mlp.down_proj.weight"), vec![hs, ffn], Body));
     }
-    v.push(("norm.weight".into(), vec![hs], Plain));
+    if let Some(b) = &g.behind {
+        mix(&mut v, "hc_mixer", false);
+        v.push(("mtp_prefix_conditioner.norm.weight".into(), vec![hs], Plain));
+        v.push(("mtp_prefix_conditioner.down_proj.weight".into(), vec![b.residual_rank, hs], Side));
+        v.push(("mtp_prefix_conditioner.proj.weight".into(), vec![hs, b.residual_rank], Side));
+    } else {
+        v.push(("norm.weight".into(), vec![hs], Plain));
+    }
     v.push(("candidate_selector.hidden_projection.weight".into(), vec![g.selector_rank, hs], Side));
     v.push(("candidate_selector.predecessor_codebook".into(), vec![g.vocab, g.selector_rank], Table));
     v.push(("candidate_selector.successor_codebook".into(), vec![g.vocab, g.selector_rank], Table));
     v
+}
+
+/// What a DFlash 2 config says of a drafter behind the target's MTP head (DMTP), None for a plain block. Only the shape
+/// that was published is taken: [anchor, T1, MASK...] with the head's hidden row added to T1 through a low-rank map,
+/// hyper-connected layers with an output gate and a final mix instead of a norm.
+fn dmtp_geometry(config: &serde_json::Value, d: &serde_json::Value) -> anyhow::Result<Option<cortiq_engine::dflash::Behind>> {
+    let on = |k: &str| d.get(k).and_then(|v| v.as_bool()) == Some(true);
+    if !on("mtp_prefix") && !on("mtp") {
+        return Ok(None);
+    }
+    let int = |k: &str| d.get(k).and_then(|v| v.as_u64()).map(|v| v as usize).ok_or_else(|| anyhow::anyhow!("DMTP sidecar: dflash_config has no integer {k}"));
+    let zero = |k: &str| d.pointer(&format!("/zero_centered_gamma/{k}")).and_then(|v| v.as_bool()) == Some(true);
+    let refuse = [
+        (!on("mtp_t1_residual") || on("mtp_t1_fusion") || on("mtp_drop_anchor"), "T1 as a row of its own with a low-rank residual"),
+        (on("mtp_t1_residual_norm_zero_centered_gamma"), "a residual norm stored as it is"),
+        (d.get("mtp_t1_input_slot").and_then(|v| v.as_u64()).unwrap_or(1) != 1, "T1 in the block's second row"),
+        (!on("use_hc") || !on("hc_per_branch_norm") || !on("use_final_hc_mixer") || on("hc_prev_mix"), "hyper-connected layers with a norm a stream and a final mix"),
+        (!on("use_attn_output_gate"), "an output gate on the attention"),
+        (!zero("block_norms") || !zero("hidden_norm") || !zero("hc_norm"), "norms stored around zero"),
+        (d.get("has_final_layernorm").and_then(|v| v.as_bool()) != Some(false) || on("use_post_mlp_layernorm") || on("use_pre_fc_norm"), "no further layer norms"),
+        (d.get("clip_attn_output").is_some_and(|v| !v.is_null()), "no cut of the attention's output"),
+        (d.get("feature_source").and_then(|v| v.as_str()) != Some("post_next_hc_mix"), "the target's rows after the next layer's mix"),
+    ];
+    if let Some((_, what)) = refuse.iter().find(|(bad, _)| *bad) {
+        anyhow::bail!("DMTP sidecar: only a drafter with {what} is implemented");
+    }
+    let head = config.get("head_dim").and_then(|v| v.as_u64()).ok_or_else(|| anyhow::anyhow!("DMTP sidecar: config has no head_dim"))? as f64;
+    let part = d.get("rotary_percent").or_else(|| config.get("partial_rotary_factor")).and_then(|v| v.as_f64()).unwrap_or(1.0);
+    Ok(Some(cortiq_engine::dflash::Behind {
+        streams: int("hc_count")?,
+        lowrank: int("hc_lowrank")?,
+        rotary_dims: (head * part).round() as usize,
+        residual_rank: int("mtp_t1_residual_rank")?,
+        clip: d.get("clip_mlp_output").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+        mask_run: d.get("mask_mode").and_then(|v| v.as_str()) == Some("consecutive"),
+    }))
 }
 
 /// The geometry a DFlash 2 `config.json` declares; anything this converter
@@ -7579,7 +7639,13 @@ fn dflash_geometry(config: &serde_json::Value, target_layers: usize) -> anyhow::
         "DFlash sidecar: config.json does not declare {DFLASH2_SOURCE_ARCH}"
     );
     let d = config.get("dflash_config").ok_or_else(|| anyhow::anyhow!("DFlash sidecar: config has no dflash_config"))?;
-    let rope = config.get("rope_parameters").ok_or_else(|| anyhow::anyhow!("DFlash sidecar: config has no rope_parameters"))?;
+    let behind = dmtp_geometry(config, d)?;
+    // a drafter behind the MTP head keeps `rope_theta` at the top level, beside `rope_scaling`
+    let rope = match config.get("rope_parameters") {
+        Some(r) => r,
+        None if behind.is_some() => config.get("rope_scaling").ok_or_else(|| anyhow::anyhow!("DFlash sidecar: config has no rope_scaling"))?,
+        None => anyhow::bail!("DFlash sidecar: config has no rope_parameters"),
+    };
     anyhow::ensure!(
         rope.get("rope_type").and_then(|v| v.as_str()).unwrap_or("default") == "default",
         "DFlash sidecar: only the default rotary positions are implemented"
@@ -7645,7 +7711,8 @@ fn dflash_geometry(config: &serde_json::Value, target_layers: usize) -> anyhow::
         windows,
         no_rope,
         causal,
-        rope_theta: rope.get("rope_theta").and_then(|v| v.as_f64()).ok_or_else(|| anyhow::anyhow!("DFlash sidecar: rope_parameters.rope_theta missing"))?,
+        behind,
+        rope_theta: rope.get("rope_theta").or_else(|| config.get("rope_theta")).and_then(|v| v.as_f64()).ok_or_else(|| anyhow::anyhow!("DFlash sidecar: rope_parameters.rope_theta missing"))?,
         eps: config.get("rms_norm_eps").and_then(|v| v.as_f64()).ok_or_else(|| anyhow::anyhow!("DFlash sidecar: rms_norm_eps missing"))?,
     };
     anyhow::ensure!(
@@ -7661,7 +7728,7 @@ fn dflash_geometry(config: &serde_json::Value, target_layers: usize) -> anyhow::
             && g.hidden % g.conv_group == 0
             && g.conv_kernel >= 1
             && g.selector_top >= 1
-            && (g.mask_token as usize) < g.vocab,
+            && (g.mask_token as usize) + g.behind.as_ref().map_or(0, |b| if b.mask_run { g.block - 2 } else { 0 }) < g.vocab,
         "DFlash sidecar: unsupported geometry {g:?}"
     );
     Ok(g)
@@ -7705,7 +7772,7 @@ pub fn write_dflash_sidecar(model_dir: &Path, base_output: &Path, quant: &str) -
         let t = base.tensor(name).ok_or_else(|| anyhow::anyhow!("DFlash sidecar: base has no {name}"))?;
         anyhow::ensure!(t.shape == [g.vocab, g.hidden], "DFlash sidecar: base {name} shape {:?}, expected {:?}", t.shape, [g.vocab, g.hidden]);
     }
-    let out = cortiq_engine::dflash::sidecar_path(base_output);
+    let out = if g.behind.is_some() { cortiq_engine::dflash::dmtp_path(base_output) } else { cortiq_engine::dflash::sidecar_path(base_output) };
     anyhow::ensure!(!out.exists(), "DFlash sidecar: {} already exists; refusing to overwrite it", out.display());
 
     let source = open_safetensors(&model_dir.join("model.safetensors"))?;

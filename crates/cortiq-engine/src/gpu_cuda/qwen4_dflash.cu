@@ -97,7 +97,7 @@ extern "C" __global__ void q4_df_conv(const float* __restrict__ x, const float* 
 // Vectorized float4 `q4_df_conv` (`hs % 4 == 0`, `gs % 4 == 0`, `kn <= 8`): prefetches base filter before PDL_PRO().
 extern "C" __global__ void __launch_bounds__(64) q4_df_conv4(const float* __restrict__ x, const float* __restrict__ d,
                                                              const float* __restrict__ base, float* __restrict__ y,
-                                                             int hs, int kn, int gs, int stage, int rows, int add)
+                                                             int hs, int kn, int gs, int stage, int rows, int add, float clip)
 {
     const int i4 = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
     const int hs4 = hs >> 2;
@@ -123,10 +123,15 @@ extern "C" __global__ void __launch_bounds__(64) q4_df_conv4(const float* __rest
     if (add) {
         acc.x += y0.x; acc.y += y0.y; acc.z += y0.z; acc.w += y0.w;
     }
+    if (clip > 0.0f) {
+        acc.x = fminf(fmaxf(acc.x, -clip), clip); acc.y = fminf(fmaxf(acc.y, -clip), clip);
+        acc.z = fminf(fmaxf(acc.z, -clip), clip); acc.w = fminf(fmaxf(acc.w, -clip), clip);
+    }
     ((float4*)(y + (u64)r * hs))[i4] = acc;
 }
 
-// v[0..hd) in shared memory: the RMS norm with weight w, then the NeoX rotation of position `pos` when `rotary`.
+// v[0..hd) in shared memory: the RMS norm with weight w, then the NeoX rotation of position `pos` of the first `rotary`
+// values (0: none).
 __device__ __forceinline__ float df_rot(const float* p, const float* w, const float* inv, float* buf, float* red, int hd,
                                         int pos, int rotary, float eps)
 {
@@ -142,8 +147,8 @@ __device__ __forceinline__ float df_rot(const float* p, const float* w, const fl
     if (t < hd) buf[t] = v * sc * w[t];
     __syncthreads();
     if (t >= hd) return 0.0f;
-    if (!rotary) return buf[t];
-    const int half = hd >> 1, i = t < half ? t : t - half;
+    if (t >= rotary) return buf[t];
+    const int half = rotary >> 1, i = t < half ? t : t - half;
     const float a = (float)pos * inv[i], c = cosf(a), sn = sinf(a);
     return t < half ? buf[t] * c - buf[t + half] * sn : buf[t] * c + buf[t - half] * sn;
 }
@@ -172,9 +177,12 @@ extern "C" __global__ void q4_df_qk_g(float* __restrict__ x, const float* __rest
 }
 
 // Context rows of one layer into its rings: keys k [n][kv][hd] normed and rotated, values v as they are, position
-// pos0 + row at place (position % cap) of ck / cv [kv][cap][hd]. A block a (key head, row), hd threads.
+// pos0 + row at place (position % cap) of ck / cv [kv][cap][hd], f32 or f16. A block a (key head, row), hd threads.
+__device__ __forceinline__ void df_put(float* p, float v) { *p = v; }
+__device__ __forceinline__ void df_put(u16* p, float v) { *p = f2h_sat(v); }
+template <typename R>
 __device__ __forceinline__ void df_ctx_body(const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ w,
-                                            const float* __restrict__ inv, float* __restrict__ ck, float* __restrict__ cv, int kv,
+                                            const float* __restrict__ inv, R* __restrict__ ck, R* __restrict__ cv, int kv,
                                             int hd, int cap, int pos0, int rotary, float eps)
 { PDL_PRO();
     __shared__ float red[8];
@@ -183,8 +191,8 @@ __device__ __forceinline__ void df_ctx_body(const float* __restrict__ k, const f
     const u64 src = ((u64)r * kv + g) * hd, dst = ((u64)g * cap + pos % cap) * hd;
     const float q = df_rot(k + src, w, inv, buf, red, hd, pos, rotary, eps);
     if ((int)threadIdx.x >= hd) return;
-    ck[dst + threadIdx.x] = q;
-    cv[dst + threadIdx.x] = v[src + threadIdx.x];
+    df_put(ck + dst + threadIdx.x, q);
+    df_put(cv + dst + threadIdx.x, v[src + threadIdx.x]);
 }
 
 extern "C" __global__ void q4_df_ctx(const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ w,
@@ -457,4 +465,95 @@ extern "C" __global__ void q4_df_walk_g(const u32* __restrict__ rec, const float
                                         int rows, int k, int rank, int vocab, int draw_at, u32* __restrict__ dist)
 {
     df_walk_body(rec, hp, pred, succ, ids, conf, meta[1], rows, k, rank, vocab, (const float*)(meta + draw_at), dist);
+}
+
+// ---------------------------------------------------------------- a drafter behind the MTP head (`dflash::Behind`)
+extern "C" __global__ void q4_df_ctx16(const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ w,
+                                       const float* __restrict__ inv, u16* __restrict__ ck, u16* __restrict__ cv, int kv,
+                                       int hd, int cap, int pos0, int rotary, float eps)
+{
+    df_ctx_body(k, v, w, inv, ck, cv, kv, hd, cap, pos0, rotary, eps);
+}
+
+extern "C" __global__ void q4_df_ctx16_g(const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ w,
+                                         const float* __restrict__ inv, u16* __restrict__ ck, u16* __restrict__ cv, int kv,
+                                         int hd, int cap, const int* __restrict__ meta, int rotary, float eps)
+{
+    df_ctx_body(k, v, w, inv, ck, cv, kv, hd, cap, meta[0], rotary, eps);
+}
+
+// The block's attention, four rows together, as `q4_qsa_win*` does the target's: 16 query heads of 256 over two key heads, a
+// launch block takes 32 positions of one key head. Slice 0 is the block's own rows kb / vb [rows][2][256], slice s > 0 the
+// positions lo + 32 (s - 1) .. of the f16 rings ck / cv [2][cap][256], which hold the ones before pos = meta[0]
+// (lo = meta[lo_at], cap a power of two). Row r sees the positions from pos + r + 1 - window on (window 0: every one), and
+// the block's rows all of them or, with `causal`, those up to its own. `q4_qsa_wsum` joins the slices: query head h of row
+// r is its block 16 r + h.
+extern "C" __global__ void __launch_bounds__(256) q4_df_win(const float* __restrict__ qq, const float* __restrict__ kb,
+    const float* __restrict__ vb, const u16* __restrict__ ck, const u16* __restrict__ cv, float* __restrict__ part_ml,
+    float* __restrict__ part_o, const int* __restrict__ meta, int lo_at, int rows, int ks, int cap, int window, int causal, float scale)
+{
+    extern __shared__ __align__(16) float4 sk[];
+    float4* sv = sk + 32 * 64;
+    float (*wt)[4][32] = (float (*)[4][32])(sv + 32 * 64);
+    __shared__ u32 vm[32];
+    const int tid = threadIdx.x, lane = tid & 31, g = tid >> 5, slice = blockIdx.y;
+    const int kh = blockIdx.x & 1, r0 = 4 * (int)(blockIdx.x >> 1), rn = min(4, rows - r0);
+    const int pos = meta[0], lo = meta[lo_at], p0 = lo + 32 * (slice - 1);
+    const int np = slice == 0 ? rows : min(32, pos - p0);
+    if (np <= 0) return;
+    const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 q[4][2], kv[8], vv[8];
+    // (the rings stand while a block runs: their loads need not wait for the launch before)
+    if (slice == 0) PDL_PRO();
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const int i = 256 * k + tid, j = i >> 6;
+        kv[k] = vv[k] = zero;
+        if (j >= np) continue;
+        if (slice == 0) {
+            const u64 at = (u64)(j * 2 + kh) * 64 + (i & 63);
+            kv[k] = ((const float4*)kb)[at];
+            vv[k] = ((const float4*)vb)[at];
+        } else {
+            const u64 at = ((u64)kh * cap + ((p0 + j) & (cap - 1))) * 64 + (i & 63);
+            const uint2 a = ((const uint2*)ck)[at], b = ((const uint2*)cv)[at];
+            kv[k] = make_float4(h2f((u16)a.x), h2f((u16)(a.x >> 16)), h2f((u16)a.y), h2f((u16)(a.y >> 16)));
+            vv[k] = make_float4(h2f((u16)b.x), h2f((u16)(b.x >> 16)), h2f((u16)b.y), h2f((u16)(b.y >> 16)));
+        }
+    }
+    if (slice > 0) PDL_PRO();
+#pragma unroll
+    for (int t = 0; t < 4; t++) {
+        const float4* qp = (const float4*)(qq + ((u64)((r0 + t) * 2 + kh) * 8 + g) * 256) + 2 * lane;
+        q[t][0] = t < rn ? qp[0] : zero;
+        q[t][1] = t < rn ? qp[1] : zero;
+    }
+    if (tid < 32) {
+        u32 m = 0u;
+        for (int t = 0; t < rn; t++) {
+            const int r = r0 + t;
+            const bool see = slice == 0 ? !causal || tid <= r : window <= 0 || p0 + tid > pos + r - window;
+            if (tid < np && see) m |= 1u << t;
+        }
+        vm[tid] = m;
+    }
+    win_core<4>(sk, sv, wt, vm, q, kv, vv, np, rn, ((u64)(r0 * 2 + kh) * 8 + g) * ks + slice, (u64)16 * ks, part_ml, part_o, scale);
+}
+
+// y *= sigmoid(g): the attention's output gate.
+extern "C" __global__ void q4_df_gate(float* __restrict__ y, const float* __restrict__ g, u64 n)
+{ PDL_PRO();
+    const u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] *= 1.0f / (1.0f + expf(-g[i]));
+}
+
+// The block's rows x [rows][h] into the streams of its hyper state [rows][hc][h]; row 1, the head's draft, with `add` [h].
+extern "C" __global__ void q4_df_spread(const float* __restrict__ x, const float* __restrict__ add, float* __restrict__ hyper,
+                                        int rows, int h, int hc)
+{ PDL_PRO();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * h) return;
+    const int r = i / h, c = i - r * h;
+    const float v = r == 1 ? x[i] + add[c] : x[i];
+    for (int s = 0; s < hc; s++) hyper[((u64)r * hc + s) * h + c] = v;
 }
