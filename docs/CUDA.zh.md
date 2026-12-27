@@ -604,6 +604,28 @@ RTX PRO 6000 Blackwell Server Edition，`cortiq serve`，一次一个请求，�
 
 16 GB 显卡即同一张卡限制在 16 303 MiB；引擎在其上的峰值为 15.7 GB（`16 070 MiB`，冷专家池首轮生成为 413、996 和 329 tok/s），整卡仅解码为 24.0 GB（32K 上下文为 25.3 GiB）。三个张量核心开关均设为 `=0` 时，基线整卡生成速度为 330、572 和 260 tok/s。经 8 行窗口计算的困惑度（`CMF_QWEN_CUDA_CHUNK=8`，4 个 1 024 token 窗口）：文本 5.452，代码 5.671（不用张量核心内核时为 5.434 与 5.670）。4 096 token 的分块为文本 5.432 与代码 5.671。
 
+### 12 GB 显卡上的 Qwen4-35B-A3B `q4tp`
+
+`q4tp` 文件含 15.7 GiB 专家，12 GB 显卡在放下模型其余部分之后只能容纳其中不到一半，其余留在锁页内存中（连同 n-gram 表共 28 GB；内存不足时能锁多少锁多少）。
+计算一个草稿窗口时，一层缺少的专家由总线与处理器核心分担，使两边同时结束：最近用过的经总线进入显卡并留下，其余由核心计算。读取提示时，回答将要用到的专家留在显卡上。
+
+`cortiq serve`，逐个请求，贪心，关闭思考，256 个新 token，文件旁放有草稿头与 DFlash 2 草稿模型：
+
+| tok/s | V100（限 12 GB），0.9.74 | 现在 | RTX 3060，0.9.74 | 现在 |
+|---|---:|---:|---:|---:|
+| 代码 | 117 | **172** | 99 | **144** |
+| JSON | 152 | **183** | 109 | **152** |
+| 散文 | 102 | **108** | 67 | **87** |
+| 俄语 | 92 | **95** | 55 | **79** |
+| 1 778 个 token 之后的回答 | 68 | **129** | 71 | **111** |
+| 7 349 个 token 之后的回答 | 62 | **104** | 61 | **94** |
+| 读取 1 778 个 token | 719 | **960** | 1 479 | **1 684** |
+| 读取 7 349 个 token | 933 | **1 005** | 1 958 | **1 973** |
+
+V100 接在 PCIe 3.0 x8 上，由 Xeon E5-2690 v4 的四个线程（AVX2）协助；RTX 3060 接在 PCIe 4.0 x16 上，处理器为 Core i9-11900K（AVX-512 VNNI）；0.9.74 在它上面必须设置 `CMF_QWEN_MV_F16_TC=0` 才能正常回答
+（compute capability 8.0–8.9，现已修复）。温度 0.7 时，RTX 3060 在前四项上为 144、146、81、77 tok/s。
+`CMF_QWEN_CUDA_CHUNK=4096` 使 V100 读取 7 349 个 token 的时间从 7.3 秒降到 5.2 秒；更大的缓冲区占去 4 819 个专家位置中的 326 个，之后的回答为 86 tok/s，而不是 98–104。
+
 ### 带图片的 Qwen4-35B-A3B
 
 Qwen4-35B-A3B 通过其视觉编码器读取图片：一个 27 个块、0.45 B 参数的 ViT，单独存放在模型旁边的文件中：
@@ -1068,6 +1090,20 @@ cortiq glmloop-join --config Ling-3.3-flash --parts parts --kinds common,gu4 --q
 CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF_GLM_GUESTS=16 cortiq serve glm54-q4tp.cmf
 ```
 
+`glm54-code-q2tp.cmf`（207 GB，为代码保留的 14,592 个专家）在同一台服务器上不需要磁盘：8,629 个专家在显卡上，其余在 92 GB 内存中。
+贪心解码，使用文件自带的草稿层，单个对话：
+
+| | 0.9.74 | 0.9.75 |
+|---|---|---|
+| 代码，每个回答 128 个 token | 5.7 tok/s | 8.3 tok/s |
+| 256 个 token 的文章，启动后的第一个回答 | 3.7 tok/s | 7.0 tok/s |
+
+约 65 个 token 的问题读取需 2.3 至 2.6 秒，启动后的第一个问题需 70 秒。
+
+```bash
+CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=92 CMF_GLM_SHELF=1 CMF_GLM_GUESTS=16 CMF_HYB_RESERVE_MB=384 cortiq serve glm54-code-q2tp.cmf
+```
+
 ## 选项
 
 | 变量 | 含义 |
@@ -1084,11 +1120,13 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_LOGLIK_KEEP=0` | `cortiq loglik` 的显卡打分（CUDA 和 wgpu，全注意力模型）在每个请求之后释放 K/V 行；默认情况下，同一上下文的下一个答案选项只在前一个选项留在显卡上的行之上运行自己的 token（分数与重新运行逐位一致，在 ARC/MMLU 上快 2.1–2.3 倍） |
 | `CMF_QWEN_LAT_MV2_I8=1`、`CMF_QWEN_MV_INT8=1` | 小矩阵向量乘的 int8 版本（前者用于 V100，后者任何显卡），默认关闭：在 V100 上各使解码最多快 3 %，logits 偏离 f32 参考更远 |
 | `CMF_QWEN_HC_Q8`、`CMF_QWEN_Q2_DP4A`、`CMF_QWEN_CUDA_GRAPH`（`=0\|1`） | 超连接以 q8_2f 存放；q2tp 的 gate/up 内核以 int8 输入和 `__dp4a` 运行；一步的启动以 CUDA 图重放。Qwen4-35B-A3B 默认开启（在 L4 上实测），该系列其余模型默认关闭 |
-| `CMF_QWEN_MV_TC`、`CMF_QWEN_EXP_TC`、`CMF_QWEN_HC_TC`（`=0\|1`）、`CMF_QWEN_EXP_TC_TILES` | 生成窗口的 q8_2f 矩阵向量乘（TF32/FP16）、NVFP4 专家（BF16/FP16）与 hyper-connection 混合（TF32）在张量核心上运行；对 Blackwell 上的 Qwen4-35B-A3B 默认开启。见 [16 GB 显卡上的 Qwen4-35B-A3B](#16-gb-显卡上的-qwen4-35b-a3b) |
+| `CMF_QWEN_MV_TC`、`CMF_QWEN_EXP_TC`、`CMF_QWEN_HC_TC`（`=0\|1`）、`CMF_QWEN_EXP_TC_TILES` | 生成窗口的 q8_2f 矩阵向量乘（TF32/FP16）、NVFP4 专家（BF16/FP16）与 hyper-connection 混合（TF32）在张量核心上运行；对 Blackwell 上的 Qwen4-35B-A3B 默认开启，第一项与第三项在 RTX 30（compute capability 8.6）上也默认开启，第一项在 V100 上也默认开启。见 [16 GB 显卡上的 Qwen4-35B-A3B](#16-gb-显卡上的-qwen4-35b-a3b) |
 | `CMF_QWEN_VISION=路径`、`CMF_QWEN_IMAGE_MAX_PIXELS=N`、`CMF_QWEN_VISION_KEEP=0\|1` | Qwen4-35B-A3B 图片：另一个视觉文件（为空则关闭图片）、缩放后图片的最大像素数（默认 1 048 576）、图片之后视觉塔是否留在显卡上（默认：专家池未让出空间且另有 4 GiB 空闲时保留）。[带图片的 Qwen4-35B-A3B](#带图片的-qwen4-35b-a3b) |
 | `CMF_QWEN_ELASTIC=0`、`CMF_CUDA_CARD_MB=<n>`、`CMF_QWEN_ZC_SWAPS=1` | 专家池保持大小不变；按 n MiB 的显卡规划显存；带窗口间换入的零拷贝 |
 | `CMF_QWEN_HOLD_ALL=0` | 专家区以主模型的专家数为上限、按使用填充，每层在主机上路由，与以前相同；默认在显卡有空间时容纳主模型和草稿头的全部专家 |
 | `CMF_QWEN_PROMPT_GROUPED=0` | 提示块的专家走展开的平面和 cuBLAS 批量 GEMM，与以前相同；默认直接从原始槽位做分组 f16 张量核心 GEMM（sm_80 及更新） |
+| `CMF_QWEN_PROMPT_LEAVE=0`、`CMF_QWEN_PROMPT_OVERLAP=0` | 显卡装不下全部专家时，Qwen4 与 Fast Code 栈读取提示：提示块已经过的层，其专家按最近使用时间离开显卡，而不是被选次数最少的先离开；缺少的专家还在传输时，不计算该块的其他专家 |
+| `CMF_QWEN_SHARE=0` | Qwen4 `q4tp`，显卡放不下全部专家时：一层缺少的专家不再由总线与主机核心分担，而是全部交给核心（AVX-512 VNNI）或全部走总线（AVX2）。分担时按已测得的时间让两边同时结束，因此每次运行由主机计算的专家不同，贪心回答可能与之前的不一致；只有 AVX2 时由四个线程参与，输入为 16 位（误差 0.001 %），并要求全部专家位于锁页内存。`CMF_QWEN_CPU_EXPERTS=0`：一律只走总线；设置了 `CMF_QWEN_ADMIT` 也会关闭分担 |
 | `CMF_QWEN_HOST_FALLBACK=0` | 显卡拒绝 Fast Code 栈时停止进程，而不是改在主机上运行 |
 | `CMF_QWEN_LOOPS=N`（`--loops N`） | 旁边带循环适配器的 Qwen4-35B-A3B 文件第 12–27 层的遍数；1 为原模型。默认：适配器自带的遍数 |
 | `CMF_QWEN_LOOP_KV=per_loop\|last_loop`（`--kv-cache`） | 这些层的状态每遍一套（默认，与适配器训练时一致）或只保留一套：此时提示词逐个 token 读取，且不运行草稿回合 |
@@ -1102,9 +1140,9 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_QWEN_HEAD_SCAN=0\|1` | Qwen4-35B-A3B：草稿的词先由词表头的 2 比特扫描查找，再对最好的 64 行完整重算。草稿的校验仍读取整个词表头。Blackwell 上默认 1 |
 | `CMF_QWEN_DRAFT_DRAW=P` | 不带 seed 的 Qwen4 采样轮次以请求温度的 P 倍抽取 DFlash 块的草稿，并在校验时予以修正，因此回答的分布不变。默认 0.4；0：始终取最可能的草稿 |
 | `CMF_QWEN_ROWS_TOP=0` | 采样轮次从显卡取回词表的整行，而不是截断线以上的部分和该行之和。分布相同 |
-| `CMF_QWEN_QSA_WIN=0`、`CMF_QWEN_QSA_LONG=0`、`CMF_QWEN_HC2=0`、`CMF_QWEN_EXP_ALL=0`、`CMF_QWEN_ROUTE2=0` | 解码窗口的注意力逐行计算；超过 2 051 个位置时不在录制的图中执行；窗口的超连接、专家与路由沿用 0.9.73 的启动方式。后三项仅在 Blackwell 上默认开启 |
-| `CMF_QWEN_DFLASH_KEEP=P` | 仅由 DFlash 文件起草时（见 `CMF_DFLASH_PICK`），DFlash 一轮只保留成立概率不低于该值的草稿。默认 0.4 |
-| `CMF_DFLASH_PICK=auto\|dflash\|mtp` | Qwen4-35B-A3B 每轮由谁起草：`auto` 在每轮之前选择 DFlash 块或 MTP 头：单位时间内预计产出更多 token 的一方。DFlash 块的一轮保留的草稿数以在本机上值得一行校验为限，MTP 头的一轮按 `CMF_QWEN_DRAFT_KEEP` 决定。两者的开销以及 MTP 头草稿的成立情况都在回答过程中测得，因此相同的 seed 不一定逐字重现同一回答。在 V100 或单张 Blackwell 上，显卡装得下整个文件时默认 `auto`，否则只用 DFlash 文件；`CMF_DFLASH=1` 同样表示只用 DFlash 文件 |
+| `CMF_QWEN_QSA_WIN=0`、`CMF_QWEN_QSA_LONG=0`、`CMF_QWEN_HC2=0`、`CMF_QWEN_EXP_ALL=0`、`CMF_QWEN_ROUTE2=0` | 解码窗口的注意力逐行计算；超过 2 051 个位置时不在录制的图中执行；窗口的超连接、专家与路由沿用 0.9.73 的启动方式。后三项在 Blackwell 上默认开启，`CMF_QWEN_HC2` 与 `CMF_QWEN_ROUTE2` 在 RTX 30（compute capability 8.6）上也默认开启 |
+| `CMF_QWEN_DFLASH_KEEP=P` | 仅由 DFlash 文件起草时（见 `CMF_DFLASH_PICK`），DFlash 一轮只保留成立概率不低于该值的草稿。默认 0.4；显卡装不下全部专家且未设置该变量时，每轮按已测得的时间保留划算的草稿数 |
+| `CMF_DFLASH_PICK=auto\|dflash\|mtp` | Qwen4-35B-A3B 每轮由谁起草：`auto` 在每轮之前选择 DFlash 块或 MTP 头：单位时间内预计产出更多 token 的一方。DFlash 块的一轮保留的草稿数以在本机上值得一行校验为限，MTP 头的一轮按 `CMF_QWEN_DRAFT_KEEP` 决定。两者的开销以及 MTP 头草稿的成立情况都在回答过程中测得，因此相同的 seed 不一定逐字重现同一回答。在单张 RTX 30 上，以及在 V100 或单张 Blackwell 上且显卡装得下整个文件时，默认 `auto`，否则只用 DFlash 文件；`CMF_DFLASH=1` 同样表示只用 DFlash 文件 |
 | `CMF_QWEN_MISS_SPLIT=0\|1` | Qwen4-35B-A3B 分布在多张装不下全部专家的显卡上时：缺失专家的一半经相邻显卡的总线传入，再在显卡之间转交。仅适用于锁定在内存中的专家（`CMF_QWEN_CUDA_REG`）以及能够直接互相复制的显卡。由 NVLink 相连的 V100 上默认 1 |
 | `CMF_QWEN_ROWS_AHEAD=0`、`CMF_QWEN_DRAW_POOL=1` | Qwen4 采样轮次轮到某一行时才从显卡取回该行；用全部线程而不是单线程采样。所得 token 相同 |
 | `CMF_DFLASH=0`、`CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B 不使用旁边的 DFlash 文件；由 MTP 头起草。Apple M5 上也会自动使用该文件，其他不用 CUDA 的显卡需设 `CMF_DFLASH=1` |
@@ -1131,6 +1169,8 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_NC_CACHE_AGE=N` | 整数计数（`lfu`）每个槽位每 N 次选取减半：N 越小，越快适应话题变化，搬运的专家也越多（`CMF_NC_CACHE_POLICY=lfu` 时为 160） |
 | `CMF_NC_SHARE_PLACES=0` |（`heat` 时）NemoChonk 的每一层保留启动时分到的专家位置；默认位置由所有层共用：每步之后，缺少的专家取代所有层中最冷的专家 |
 | `CMF_NC_TOPICS=0` |（`heat` 时）NemoChonk 的显卡不做预判。默认在路由画像旁保存以往回答对专家的使用情况（`<画像>.topics`，1.4 MB，随 `CMF_NC_PROFILE_SAVE` 写入，最多 96 个回答），并把与当前回答相似的那些回答所用的专家提前送到显卡，每步最多 `CMF_NC_TOPICS_AHEAD`（8）个 |
+| `CMF_NC_TOPICS_LINE=N` | 已有 N 个专家正在送往显卡时，这样的专家先等待（默认 2；0.9.74 及以前为 12） |
+| `CMF_NC_LINE=0` | NemoChonk 使用多张显卡时，所有显卡共用一条界线，低于它的专家视为已冷却并让出位置。默认每张显卡各有一条，使通往各卡的通路都得到利用 |
 | `CMF_NC_PIN=P` | 每层缓存中使用最多的 P % 专家始终留在显卡上，加载后其文件页归还系统，使页缓存保存由主机计算的专家（需要路由配置文件；默认 0：关闭） |
 | `CMF_NC_FULL_EXPERTS=1` | `cortiq convert` 保留 NemoChonk 的失效神经元。默认写入专家时去掉 `w2` 中整列为零的神经元，Flash 文件因此小 15 %，回答不变；这样的文件需要本版本或更新的版本才能打开 |
 | `CMF_HOST_AVX512=0` | 主机上的专家行不使用 AVX-512，改用原来的 AVX2 和 FMA（默认：处理器支持时使用 AVX-512） |
@@ -1159,7 +1199,9 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_GLM_MANY=N` | 提示词中从多少行起把专家解包做整块矩阵乘法：CUDA 上 GLM-5.4 为 8，专家较小的 Ling-3.3-flash 为 64；Vulkan 为 16 |
 | `CMF_GLM_UNITS=0` | Vulkan：GLM-5.4 的提示词不用显卡的矩阵单元 |
 | `CMF_GLM_PROF=N` | GLM-5.4 各计算核的用时：CUDA 上为每个提示词和每第 N 次少量行的调用，Vulkan 上取 1 为每次调用；会使调用变慢 |
-| `CMF_Q2_HOST=8`、`CMF_Q2_HOST=0` | 处理器上的 `q2tp` 行：输入取 8 位而不是 16 位（误差 0.3 %，而不是 0.001 %）；用通用计算核代替专门的计算核 |
+| `CMF_Q2_HOST=8`、`CMF_Q2_HOST=0` | 处理器上的 `q2tp` 行：输入取 8 位而不是 16 位（误差 0.3 %，而不是 0.001 %）；用通用计算核代替专门的计算核。AVX-512 与 AVX2 |
+| `CMF_Q4_HOST=0` | 处理器上 GLM-5.4 的 `q4tp` 矩阵：用精确输入和通用计算核，代替 16 位输入（误差 0.001 %）和专门的计算核（AVX2） |
+| `CMF_GLM_DUO=0` | CUDA，计算能力 7：一至四行时，GLM-5.4 的专家及其注意力的输出乘积用通用计算核，而不是一次读取矩阵行全部分组的计算核；结果逐位相同 |
 | `CMF_GLM_DRAFTS=N`、`CMF_GLM_SPEC=0` | 每轮由 GLM-5.4 自己的草稿层给出 N 个草稿；不用草稿。默认情况下，只要草稿层自身的把握抵得过一个草稿和一行校验的开销就继续，两项开销都在回答时测量 |
 | `CMF_NEMOCHONK_VISION=<路径>` | NemoChonk 的图片文件不在模型旁边时使用；`0` 关闭图片 |
 | `CMF_NC_IMAGE_MAX_SIZE=N` | 图片最长边的像素数，默认 1024 |

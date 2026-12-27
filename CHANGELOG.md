@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- GLM-5.4 on four Tesla V100 (`glm54-code-q2tp`, CUDA) answers faster. One conversation, greedy, the file's own drafts, 92 GB of the memory
+  for the experts beside 8,629 of 14,592 on the cards:
+
+  | | 0.9.74 | now |
+  |---|---|---|
+  | code, answers of 128 tokens | 5.7 tok/s | 8.3 tok/s |
+  | an article of 256 tokens, the first answer after the start | 3.7 tok/s | 7.0 tok/s |
+
+  - Experts the processor computes have AVX2 kernels of their own for `q2tp` and `q4tp`, as AVX-512 had. Their inputs are 16-bit: on AVX2 the
+    `q2tp` ones were 8-bit before, the `q4tp` ones exact (now 0.001 % off). `CMF_Q2_HOST=8` / `0` and `CMF_Q4_HOST=0` go back.
+  - A `q2tp` expert that went cold on a card trades places with a warmer one of the memory, as `q4tp` ones did.
+  - How many drafts a round takes follows the price of a row between neighbouring rounds, not an average over the warming up.
+  - Compute capability 7: kernels for up to four rows that read all groups of a matrix row at once (`CMF_GLM_DUO=0`: the general ones).
+- Qwen4-35B-A3B on a card that does not hold every expert (CUDA):
+  - While a prompt is read, the experts of the layers it has passed leave the card first, the least picked before the others, and those of
+    the answer stay (`CMF_QWEN_PROMPT_LEAVE=0`). Experts on the card are computed while the missing ones are on their way
+    (`CMF_QWEN_PROMPT_OVERLAP=0`).
+  - Where the DFlash file drafts alone, a round keeps as many drafts as pay for their rows (a set `CMF_QWEN_DFLASH_KEEP` holds as before).
+  - The experts a layer misses are shared between the bus and the processor so that both end together: the ones asked for lately come over the
+    bus and stay on the card, the cores compute the others (`CMF_QWEN_SHARE=0`: as before). Which way an expert takes changes from run to run,
+    so a greedy answer can part from an earlier one. On AVX2 the cores take 16-bit inputs, as on AVX-512.
+  - A prompt goes through the layers one after the other with a draft head beside the file, too.
+  - The gate and up kernels of `q4tp` experts take a third of the shared memory they took, so that more of their blocks run at a time.
+  - RTX 30 (compute capability 8.6): the small matrices, the hyper-connections and the routing on the tensor cores, and the draft head and the
+    DFlash drafter share the rounds, by default. Elsewhere on 8.x: `CMF_QWEN_MV_TC=1`, `CMF_QWEN_HC_TC=1`, `CMF_QWEN_HC2=1`,
+    `CMF_QWEN_ROUTE2=1`, `CMF_DFLASH_PICK=auto`; not measured there.
+
+  `qwen4-35b-a3b-q4tp` with both drafters beside it, answers of up to 256 tokens, thinking off, tok/s. The RTX 3060 has a Core i9-11900K beside
+  it; its 0.9.74 ran with `CMF_QWEN_MV_F16_TC=0`, see below. The V100 was kept to 12 GB, with four threads of a Xeon E5-2690 v4:
+
+  | | RTX 3060, 0.9.74 | now | V100, 0.9.74 | now |
+  |---|---|---|---|---|
+  | code | 99 | 144 | 117 | 172 |
+  | JSON | 109 | 152 | 152 | 183 |
+  | prose | 67 | 87 | 102 | 108 |
+  | Russian | 55 | 79 | 92 | 95 |
+  | an answer after 1,778 tokens | 71 | 111 | 68 | 129 |
+  | an answer after 7,349 tokens | 61 | 94 | 62 | 104 |
+  | reading 1,778 tokens | 1,479 | 1,684 | 719 | 960 |
+  | reading 7,349 tokens | 1,958 | 1,973 | 933 | 1,005 |
+- NemoChonk on four Tesla V100 answers faster: 72 tok/s where 0.9.74 gave 67 (the compact Flash `q4tp`, sampled answers of 300 tokens to
+  questions the routing profile has not seen, one conversation).
+  - Each card has a line of its own under which its experts count as cold (`CMF_NC_LINE=0`: one for all, as before). Under the common one
+    nearly every place given up was the first card's, and the ways to the others lay idle.
+  - Dropped drafts are taken back without a replay: every row of a check leaves its recurrent state behind.
+  - Experts guessed from the topic wait while two others are on their way to a card (`CMF_NC_TOPICS_LINE=12`: as before).
+
+### Fixed
+- Qwen4-35B-A3B on CUDA wrote a first word and then only `!` on cards of compute capability 8.0 to 8.9 (RTX 30 and 40, A100, L4): the GDN
+  layers' small matrices lay there in a form the kernels these cards run by default do not read. All releases from 0.9.47 to 0.9.74 have
+  it; `CMF_QWEN_MV_F16_TC=0` helps there.
+- Qwen4-35B-A3B with a loop adapter on a card that does not hold every expert: a later pass over a layer could give an expert the place of
+  another one the same layer had just found there.
+
 ## [0.9.74] — 2026-12-27
 
 ### Added

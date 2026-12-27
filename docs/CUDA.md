@@ -739,6 +739,32 @@ context). With the three tensor-core switches at `=0` the baseline whole card de
 Perplexity through 8-row windows (`CMF_QWEN_CUDA_CHUNK=8`, 4 windows of 1 024 tokens): 5.452 on text and 5.671 on code
 (against 5.434 and 5.670 without tensor cores). Chunks of 4 096 tokens give 5.432 on text and 5.671 on code.
 
+### Qwen4-35B-A3B `q4tp` on a 12 GB card
+
+The `q4tp` file has 15.7 GiB of experts, and a 12 GB card holds a little less than half of them beside the rest of the model. The others
+stay in page-locked RAM (28 GB with the n-gram table; without that much the engine pins what fits). While a window of drafts is
+computed, the experts a layer misses are shared between the bus and the processor's cores so that both end together: the ones asked for
+most lately come over the bus and stay on the card, the cores compute the others. While a prompt is read, what the answer will need stays
+on the card.
+
+`cortiq serve`, one request at a time, greedy, thinking off, 256 new tokens, the draft head and the DFlash 2 drafter beside the file:
+
+| tok/s | V100, 12 GB of it, 0.9.74 | now | RTX 3060, 0.9.74 | now |
+|---|---:|---:|---:|---:|
+| code | 117 | **172** | 99 | **144** |
+| JSON | 152 | **183** | 109 | **152** |
+| prose | 102 | **108** | 67 | **87** |
+| Russian | 92 | **95** | 55 | **79** |
+| an answer after 1 778 tokens | 68 | **129** | 71 | **111** |
+| an answer after 7 349 tokens | 62 | **104** | 61 | **94** |
+| reading 1 778 tokens | 719 | **960** | 1 479 | **1 684** |
+| reading 7 349 tokens | 933 | **1 005** | 1 958 | **1 973** |
+
+The V100 sits on PCIe 3.0 x8 with four threads of a Xeon E5-2690 v4 (AVX2) taking part, the RTX 3060 on PCIe 4.0 x16 with a Core
+i9-11900K (AVX-512 VNNI); its 0.9.74 needed `CMF_QWEN_MV_F16_TC=0` to answer at all (compute capability 8.0 to 8.9, fixed since). At
+temperature 0.7 the RTX 3060 gives 144, 146, 81 and 77 tok/s on the first four. `CMF_QWEN_CUDA_CHUNK=4096` reads the 7 349 tokens in 5.2 s instead of 7.3 on the V100; its larger buffers take
+326 of the card's 4 819 experts, and the answer after them comes at 86 tok/s instead of 98–104.
+
 ### Qwen4-35B-A3B with images
 
 Qwen4-35B-A3B reads pictures through its vision encoder, a 27-block ViT of 0.45 B parameters kept in a file of its own
@@ -1295,6 +1321,20 @@ more in memory save some 4 % of it. A prompt asks for nearly every expert once, 
 CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF_GLM_GUESTS=16 cortiq serve glm54-q4tp.cmf
 ```
 
+`glm54-code-q2tp.cmf` (207 GB, the 14,592 experts kept for code) has a place there without the disk: 8,629 experts on the cards, the others in
+92 GB of the memory. Greedy answers with the file's own drafts, one conversation:
+
+| | 0.9.74 | 0.9.75 |
+|---|---|---|
+| code, answers of 128 tokens | 5.7 tok/s | 8.3 tok/s |
+| an article of 256 tokens, the first answer after the start | 3.7 tok/s | 7.0 tok/s |
+
+A question of some 65 tokens is read in 2.3 to 2.6 s, the first one after the start in 70 s.
+
+```bash
+CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=92 CMF_GLM_SHELF=1 CMF_GLM_GUESTS=16 CMF_HYB_RESERVE_MB=384 cortiq serve glm54-code-q2tp.cmf
+```
+
 ## Options
 
 | variable | meaning |
@@ -1311,11 +1351,13 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_LOGLIK_KEEP=0` | the device scorer of `cortiq loglik` (CUDA and wgpu, full-attention models) frees the K/V rows after every request; by default the next answer choice of one context runs only its own tokens over the rows the previous one left on the card (scores bit for bit those of a fresh run, 2.1–2.3× faster on ARC/MMLU) |
 | `CMF_QWEN_LAT_MV2_I8=1`, `CMF_QWEN_MV_INT8=1` | int8 forms of the small matvecs (the first on a V100, the second on any card), off by default: up to 3 % more decode speed each on a V100, logits further from the f32 reference |
 | `CMF_QWEN_HC_Q8`, `CMF_QWEN_Q2_DP4A`, `CMF_QWEN_CUDA_GRAPH` (`=0\|1`) | hyper-connections held as q8_2f; the q2tp gate/up kernel on int8 inputs with `__dp4a`; a step's launches replayed as CUDA graphs. On by default for Qwen4-35B-A3B (measured on an L4), off for the rest of the family |
-| `CMF_QWEN_MV_TC`, `CMF_QWEN_EXP_TC`, `CMF_QWEN_HC_TC` (`=0\|1`), `CMF_QWEN_EXP_TC_TILES` | a decode window's q8_2f matvecs (TF32/FP16), NVFP4 experts (BF16/FP16) and hyper-connection mix (TF32) on the tensor cores; on by default for Qwen4-35B-A3B on Blackwell. [Qwen4-35B-A3B on a 16 GB card](#qwen4-35b-a3b-on-a-16-gb-card) |
+| `CMF_QWEN_MV_TC`, `CMF_QWEN_EXP_TC`, `CMF_QWEN_HC_TC` (`=0\|1`), `CMF_QWEN_EXP_TC_TILES` | a decode window's q8_2f matvecs (TF32/FP16), NVFP4 experts (BF16/FP16) and hyper-connection mix (TF32) on the tensor cores; on by default for Qwen4-35B-A3B on Blackwell, the first and the third on RTX 30 (compute capability 8.6) too, the first on V100 cards. [Qwen4-35B-A3B on a 16 GB card](#qwen4-35b-a3b-on-a-16-gb-card) |
 | `CMF_QWEN_VISION=PATH`, `CMF_QWEN_IMAGE_MAX_PIXELS=N`, `CMF_QWEN_VISION_KEEP=0\|1` | Qwen4-35B-A3B pictures: another vision file (empty: none), the largest picture after resizing (default 1 048 576), whether the tower stays on the card after a picture (default: when the arena did not give way and 4 GiB more are free). [Qwen4-35B-A3B with images](#qwen4-35b-a3b-with-images) |
 | `CMF_QWEN_ELASTIC=0`, `CMF_CUDA_CARD_MB=<n>`, `CMF_QWEN_ZC_SWAPS=1` | the expert arena keeps its size; plan for a card of n MiB; zero copy with swaps between windows |
 | `CMF_QWEN_HOLD_ALL=0` | the expert arena capped at the backbone's experts and filled by use, the route on the host at every layer, as before; by default it holds every expert of the backbone and the draft head when the card has the room |
 | `CMF_QWEN_PROMPT_GROUPED=0` | a prompt chunk's experts through expanded planes and cuBLAS' batched GEMMs, as before; by default grouped f16 tensor-core GEMMs from the raw slots (sm_80 and later) |
+| `CMF_QWEN_PROMPT_LEAVE=0`, `CMF_QWEN_PROMPT_OVERLAP=0` | Qwen4 and the Fast Code stack on a card that does not hold every expert, while a prompt is read: the experts of the layers a chunk is through with leave the card by their last use, not the least picked ones first; a chunk's experts are not computed while the missing ones are on their way |
+| `CMF_QWEN_SHARE=0` | Qwen4 `q4tp` on a card that does not hold every expert: a layer's missing experts are not shared between the bus and the host's cores. All of them go to the cores (AVX-512 VNNI), or over the bus (AVX2). Shared, both ways end together by the times measured so far, so which experts the host computes changes from run to run, and a greedy answer may part from an earlier one; with AVX2 alone four threads take part, with 16-bit inputs (0.001 % off), once every expert is in page-locked memory. `CMF_QWEN_CPU_EXPERTS=0`: the bus alone everywhere; a set `CMF_QWEN_ADMIT` turns the sharing off too |
 | `CMF_QWEN_HOST_FALLBACK=0` | a Fast Code stack the cards refuse stops the process instead of running on the host |
 | `CMF_QWEN_LOOPS=N` (`--loops N`) | passes of layers 12–27 for a Qwen4-35B-A3B file with a loop sidecar beside it; 1: the plain model. Default: the sidecar's count |
 | `CMF_QWEN_LOOP_KV=per_loop\|last_loop` (`--kv-cache`) | the state of those layers per pass (default, as the adapter was trained) or one set, which reads a prompt token by token and runs no draft round |
@@ -1329,9 +1371,9 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_QWEN_HEAD_SCAN=0\|1` | Qwen4-35B-A3B: a draft's word is looked for by a 2-bit scan of the vocabulary head, and the 64 best rows are counted again in full. The check of the drafts reads the whole head as before. Default 1 on Blackwell |
 | `CMF_QWEN_DRAFT_DRAW=P` | a sampled Qwen4 round without a seed draws the DFlash block's drafts at P of the request's temperature and corrects for it in the check, so the answer keeps its distribution. Default 0.4; 0: always the likeliest draft |
 | `CMF_QWEN_ROWS_TOP=0` | a sampled round brings whole rows of the vocabulary down, not the part above the cut and the row's sum. The distribution is the same |
-| `CMF_QWEN_QSA_WIN=0`, `CMF_QWEN_QSA_LONG=0`, `CMF_QWEN_HC2=0`, `CMF_QWEN_EXP_ALL=0`, `CMF_QWEN_ROUTE2=0` | a decode window's attention a row at a time; past 2,051 positions outside the recorded graph; its hyper-connections, experts and routing in the launches of 0.9.73. The last three are on by default on Blackwell only |
-| `CMF_QWEN_DFLASH_KEEP=P` | a DFlash round keeps the drafts likely to stand with at least this chance, where the DFlash file drafts alone (see `CMF_DFLASH_PICK`). Default 0.4 |
-| `CMF_DFLASH_PICK=auto\|dflash\|mtp` | Qwen4-35B-A3B, who drafts a round: `auto` takes, before each one, the DFlash block or the MTP head, whichever promises more tokens for its time. A block's round keeps as many drafts as are worth a row of the check on this machine, a head's round goes by `CMF_QWEN_DRAFT_KEEP`. The prices of both and how often the head's drafts have held are measured as it answers, so the same seed need not repeat an answer to the letter. Default `auto` on V100 cards or one Blackwell card that hold the whole file, else the DFlash file alone; `CMF_DFLASH=1` also means the DFlash file alone |
+| `CMF_QWEN_QSA_WIN=0`, `CMF_QWEN_QSA_LONG=0`, `CMF_QWEN_HC2=0`, `CMF_QWEN_EXP_ALL=0`, `CMF_QWEN_ROUTE2=0` | a decode window's attention a row at a time; past 2,051 positions outside the recorded graph; its hyper-connections, experts and routing in the launches of 0.9.73. The last three are on by default on Blackwell, `CMF_QWEN_HC2` and `CMF_QWEN_ROUTE2` on RTX 30 (compute capability 8.6) too |
+| `CMF_QWEN_DFLASH_KEEP=P` | a DFlash round keeps the drafts likely to stand with at least this chance, where the DFlash file drafts alone (see `CMF_DFLASH_PICK`). Default 0.4; on cards that do not hold every expert, unset, a round keeps as many as pay for their rows by the times measured so far |
+| `CMF_DFLASH_PICK=auto\|dflash\|mtp` | Qwen4-35B-A3B, who drafts a round: `auto` takes, before each one, the DFlash block or the MTP head, whichever promises more tokens for its time. A block's round keeps as many drafts as are worth a row of the check on this machine, a head's round goes by `CMF_QWEN_DRAFT_KEEP`. The prices of both and how often the head's drafts have held are measured as it answers, so the same seed need not repeat an answer to the letter. Default `auto` on V100 cards or one Blackwell card that hold the whole file and on one RTX 30 card, else the DFlash file alone; `CMF_DFLASH=1` also means the DFlash file alone |
 | `CMF_QWEN_MISS_SPLIT=0\|1` | Qwen4-35B-A3B over several cards that do not hold every expert: half of an absent expert crosses the bus of the neighbouring card and comes over between the cards. Only for experts pinned in RAM (`CMF_QWEN_CUDA_REG`) and cards that can copy to each other directly. Default 1 on V100 cards joined by NVLink |
 | `CMF_QWEN_ROWS_AHEAD=0`, `CMF_QWEN_DRAW_POOL=1` | a sampled Qwen4 round fetches a row of the window only when it draws from it; draws on all the threads and not on one. The tokens are the same |
 | `CMF_DFLASH=0`, `CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B without the DFlash file that lies beside it; the MTP head drafts instead. On an Apple M5 the file is taken too, on other cards without CUDA only with `CMF_DFLASH=1` |
@@ -1358,6 +1400,8 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_NC_CACHE_AGE=N` | whole counts (`lfu`) halved every N picks a slot: a smaller N follows a change of subject sooner and moves more experts (160 with `CMF_NC_CACHE_POLICY=lfu`) |
 | `CMF_NC_SHARE_PLACES=0` | (with `heat`) every layer of NemoChonk keeps the places for experts it had at the start; by default they belong to all layers: after a step the experts it missed take the places of the coldest of all |
 | `CMF_NC_TOPICS=0` | (with `heat`) NemoChonk's cards do not look ahead. By default the use past answers made of the experts is kept beside the profile (`<profile>.topics`, 1.4 MB, written with `CMF_NC_PROFILE_SAVE`, 96 answers at most), and the experts of those an answer resembles so far are brought to the cards before it asks for them, `CMF_NC_TOPICS_AHEAD` (8) a step at most |
+| `CMF_NC_TOPICS_LINE=N` | such an expert waits while N others are on their way to a card (2; 12 up to 0.9.74) |
+| `CMF_NC_LINE=0` | NemoChonk over several cards: one line for all of them under which an expert counts as cold and gives up its place. By default each card has its own, so that all ways to the cards are used |
 | `CMF_NC_PIN=P` | the P % most used experts of each layer's cache stay on the cards for good, and their pages of the file go back to the system once they are there, so that the page cache holds the experts the host computes (needs a routing profile; default 0: off) |
 | `CMF_NC_FULL_EXPERTS=1` | `cortiq convert` keeps NemoChonk's dead neurons. By default an expert is written without the neurons whose column of `w2` is zero, which makes the Flash files 15 % smaller; the answers do not change, and such a file needs this version or a newer one |
 | `CMF_HOST_AVX512=0` | no AVX-512 kernels for the host's expert rows: AVX2 and FMA, as before (default: AVX-512 where the processor has it) |
@@ -1388,7 +1432,9 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_GLM_MANY=N` | rows of a prompt from which an expert is unpacked for whole matrix products: on CUDA 8 for GLM-5.4, 64 for the smaller experts of Ling-3.3-flash; 16 on Vulkan |
 | `CMF_GLM_UNITS=0` | Vulkan: GLM-5.4's prompts without the card's matrix units |
 | `CMF_GLM_PROF=N` | the time of GLM-5.4's kernels, of each prompt and of each Nth call of a few rows on CUDA, of every call with 1 on Vulkan; it slows the calls down |
-| `CMF_Q2_HOST=8`, `CMF_Q2_HOST=0` | the host's `q2tp` rows with 8-bit inputs instead of 16-bit ones (0.3 % off instead of 0.001 %); by the general kernels instead of those made for them |
+| `CMF_Q2_HOST=8`, `CMF_Q2_HOST=0` | the host's `q2tp` rows with 8-bit inputs instead of 16-bit ones (0.3 % off instead of 0.001 %); by the general kernels instead of those made for them. AVX-512 and AVX2 |
+| `CMF_Q4_HOST=0` | GLM-5.4's `q4tp` matrices on the host with exact inputs, by the general kernels, instead of 16-bit ones (0.001 % off) by those made for them (AVX2) |
+| `CMF_GLM_DUO=0` | CUDA, compute capability 7: GLM-5.4's experts and its attention's output product for up to four rows by the general kernels instead of those that read all of a matrix row's groups at once; the same bits |
 | `CMF_GLM_DRAFTS=N`, `CMF_GLM_SPEC=0` | N drafts a round from GLM-5.4's own draft layer; no drafts. By default the layer goes on while its chances are worth what a draft and a row of the check cost, both measured as it answers |
 | `CMF_NEMOCHONK_VISION=<path>` | NemoChonk's image file when it does not lie beside the model; `0` turns images off |
 | `CMF_NC_IMAGE_MAX_SIZE=N` | the longest side of an image in pixels, 1024 by default |
