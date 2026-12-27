@@ -557,3 +557,189 @@ extern "C" __global__ void q4_df_spread(const float* __restrict__ x, const float
     const float v = r == 1 ? x[i] + add[c] : x[i];
     for (int s = 0; s < hc; s++) hyper[((u64)r * hc + s) * h + c] = v;
 }
+
+// ---------------------------------------------------------------- the block's attention over the rings, on tensor cores
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void df_mma16(float* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1)
+{
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ float df_ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+__device__ __forceinline__ u32 df_pair(float a, float b) { return (u32)f2h_sat(a) | (u32)f2h_sat(b) << 16; }
+
+// `q4_df_attn4` with all rows and the eight query heads of a key head together: a launch block takes DF_AP positions of one
+// key head, so that a key is read once for the 64 queries that meet it. 16 query heads of 128 over two key heads. Slice 0 is
+// the block's own rows kb / vb [rows][2][128], slice s > 0 the positions from lo + DF_AP (s - 1) on of the f16 rings ck / cv
+// [2][cap][128], which hold the ones before pos = meta[0] (lo = meta[2 + li], cap a power of two). Row r sees the positions
+// from pos + r + 1 - window on, and the block's rows all of them or, with `causal`, those up to its own. A warp takes two
+// rows, 32 positions at a time: their scores, as they lie, are the left side of its product with the values. A slice leaves
+// each query's largest score, the sum of its weights against that one, and its output (`q4_df_att_sum`).
+#ifndef DF_AP
+#define DF_AP 64
+#endif
+#define DF_AS (2048 / DF_AP + 1)
+extern "C" __global__ void __launch_bounds__(128) q4_df_att(const float* __restrict__ qx, const float* __restrict__ kb,
+    const float* __restrict__ vb, const u16* __restrict__ ck, const u16* __restrict__ cv, float* __restrict__ part_ml,
+    float* __restrict__ part_o, const int* __restrict__ meta, int li, int rows, int ks, int cap, int window, int causal, float scale)
+{
+    // (rows a few words longer than their values: the lanes of a read then meet 32 different banks, not four or eight)
+    __shared__ __align__(16) u32 sk[32][64 + 4];     // keys: a position's 128 values in pairs
+    __shared__ __align__(16) u32 sv[16][128 + 8];    // values: positions 2 p and 2 p + 1 of a dimension
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+    const int kh = blockIdx.x, slice = blockIdx.y, r0 = 2 * warp;
+    const int pos = meta[0], lo = meta[2 + li], p0 = slice == 0 ? 0 : lo + DF_AP * (slice - 1), np = slice == 0 ? rows : min(DF_AP, pos - p0);
+    if (np <= 0) return;
+    const uint4 none = make_uint4(0u, 0u, 0u, 0u);
+    const float unit = scale * 1.44269504f;     // the scores in powers of two
+    uint4 k4[4], v4[4];
+    // a thread's four parts of 32 positions of keys: position (i >> 4), its values 8 (i & 15) ..; of values: positions 2 p
+    // and 2 p + 1 of the same eight dimensions, one after the other
+    auto load = [&](int c0) {
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const int i = 128 * k + tid, jk = c0 + (i >> 4), dk = i & 15;
+            const int iv = 128 * (k >> 1) + tid, jv = c0 + 2 * (iv >> 4) + (k & 1), dv = iv & 15;
+            k4[k] = v4[k] = none;
+            if (slice == 0) {
+                if (jk < np) {
+                    const float* a = kb + ((u64)(jk * 2 + kh) * 16 + dk) * 8;
+                    k4[k] = make_uint4(df_pair(a[0], a[1]), df_pair(a[2], a[3]), df_pair(a[4], a[5]), df_pair(a[6], a[7]));
+                }
+                if (jv < np) {
+                    const float* a = vb + ((u64)(jv * 2 + kh) * 16 + dv) * 8;
+                    v4[k] = make_uint4(df_pair(a[0], a[1]), df_pair(a[2], a[3]), df_pair(a[4], a[5]), df_pair(a[6], a[7]));
+                }
+            } else {
+                if (jk < np) k4[k] = ((const uint4*)ck)[((u64)kh * cap + ((p0 + jk) & (cap - 1))) * 16 + dk];
+                if (jv < np) v4[k] = ((const uint4*)cv)[((u64)kh * cap + ((p0 + jv) & (cap - 1))) * 16 + dv];
+            }
+        }
+    };
+    // (the rings stand while a block runs: their loads need not wait for the launch before)
+    if (slice > 0) load(0);
+    PDL_PRO();
+    // the warp's queries: row g of the left side is head g of row r0, row g + 8 the same head of the next one
+    u32 qa[8][4];
+    float2 q2[2][16];
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        const float2* a = (const float2*)(qx + (((u64)(r0 + h) * 2 + kh) * 8 + g) * 128) + t;
+#pragma unroll
+        for (int k = 0; k < 16; k++) q2[h][k] = r0 + h < rows ? a[4 * k] : make_float2(0.0f, 0.0f);
+    }
+    if (slice == 0) load(0);
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        qa[k][0] = df_pair(q2[0][2 * k].x, q2[0][2 * k].y);         qa[k][1] = df_pair(q2[1][2 * k].x, q2[1][2 * k].y);
+        qa[k][2] = df_pair(q2[0][2 * k + 1].x, q2[0][2 * k + 1].y); qa[k][3] = df_pair(q2[1][2 * k + 1].x, q2[1][2 * k + 1].y);
+    }
+    float m[2] = {-1e30f, -1e30f}, l[2] = {0.0f, 0.0f}, o[16][4];
+#pragma unroll
+    for (int b = 0; b < 16; b++) o[b][0] = o[b][1] = o[b][2] = o[b][3] = 0.0f;
+    for (int c0 = 0; c0 < np; c0 += 32) {
+        if (c0 > 0) __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const int i = 128 * k + tid;
+            *(uint4*)&sk[i >> 4][4 * (i & 15)] = k4[k];
+        }
+#pragma unroll
+        for (int k = 0; k < 2; k++) {
+            const int i = 128 * k + tid;
+            const uint4 a = v4[2 * k], b = v4[2 * k + 1];
+            uint4* p = (uint4*)&sv[i >> 4][8 * (i & 15)];
+            p[0] = make_uint4((a.x & 0xFFFFu) | b.x << 16, a.x >> 16 | (b.x & 0xFFFF0000u), (a.y & 0xFFFFu) | b.y << 16, a.y >> 16 | (b.y & 0xFFFF0000u));
+            p[1] = make_uint4((a.z & 0xFFFFu) | b.z << 16, a.z >> 16 | (b.z & 0xFFFF0000u), (a.w & 0xFFFFu) | b.w << 16, a.w >> 16 | (b.w & 0xFFFF0000u));
+        }
+        if (c0 + 32 < np) load(c0 + 32);
+        __syncthreads();
+        float s[4][4];
+#pragma unroll
+        for (int n = 0; n < 4; n++) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
+        // (a product waits for the one before it on the same sums: the four stand between them)
+#pragma unroll
+        for (int k = 0; k < 8; k++)
+#pragma unroll
+            for (int n = 0; n < 4; n++)
+                df_mma16(s[n], qa[k][0], qa[k][1], qa[k][2], qa[k][3], sk[8 * n + g][8 * k + t], sk[8 * n + g][8 * k + 4 + t]);
+        float mx[2] = {-1e30f, -1e30f};
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int r = r0 + (e >> 1), j = c0 + 8 * n + 2 * t + (e & 1);
+                const bool see = j < np && r < rows && (slice == 0 ? !causal || j <= r : window <= 0 || p0 + j > pos + r - window);
+                s[n][e] = see ? s[n][e] * unit : -1e30f;
+                mx[e >> 1] = fmaxf(mx[e >> 1], s[n][e]);
+            }
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffffu, mx[h], 1));
+            mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xffffffffu, mx[h], 2));
+            mx[h] = fmaxf(mx[h], m[h]);
+            // what is there so far, against the new largest score
+            const float f = m[h] > -1e29f ? df_ex2(m[h] - mx[h]) : 0.0f;
+            m[h] = mx[h];
+            l[h] *= f;
+#pragma unroll
+            for (int b = 0; b < 16; b++) { o[b][2 * h] *= f; o[b][2 * h + 1] *= f; }
+        }
+        u32 w[4][2];
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const float a = s[n][2 * h] > -1e29f ? df_ex2(s[n][2 * h] - m[h]) : 0.0f, b = s[n][2 * h + 1] > -1e29f ? df_ex2(s[n][2 * h + 1] - m[h]) : 0.0f;
+                l[h] += a + b;
+                w[n][h] = df_pair(a, b);
+            }
+#pragma unroll
+        for (int k = 0; k < 2; k++)
+#pragma unroll
+            for (int b = 0; b < 16; b++)
+                df_mma16(o[b], w[2 * k][0], w[2 * k][1], w[2 * k + 1][0], w[2 * k + 1][1], sv[8 * k + t][8 * b + g], sv[8 * k + 4 + t][8 * b + g]);
+    }
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        if (r0 + h >= rows) break;
+        const u64 base = (((u64)(r0 + h) * 2 + kh) * 8 + g) * ks + slice;
+        float a = l[h];
+        a += __shfl_xor_sync(0xffffffffu, a, 1);
+        a += __shfl_xor_sync(0xffffffffu, a, 2);
+        if (t == 0) { part_ml[2 * base] = m[h]; part_ml[2 * base + 1] = a; }
+        float2* p = (float2*)(part_o + base * 128) + t;
+#pragma unroll
+        for (int b = 0; b < 16; b++) p[4 * b] = make_float2(o[b][2 * h], o[b][2 * h + 1]);
+    }
+}
+
+// The slices of a query joined, y [rows * heads][128]: a block of 32 threads a query, a lane a float4 of it. `ks` slices were made room
+// for, those of the positions lo .. pos - 1 ran.
+extern "C" __global__ void __launch_bounds__(32) q4_df_att_sum(const float* __restrict__ part_ml, const float* __restrict__ part_o,
+                                                               float* __restrict__ y, const int* __restrict__ meta, int li, int n, int ks)
+{
+    const int lane = threadIdx.x, i = blockIdx.x;
+    const int used = 1 + (meta[0] - meta[2 + li] + DF_AP - 1) / DF_AP;
+    PDL_PRO();
+    if (i >= n) return;
+    const u64 base = (u64)i * ks;
+    float2 ml[DF_AS];
+    float4 v[DF_AS];
+#pragma unroll
+    for (int s = 0; s < DF_AS; s++) if (s < used) { ml[s] = ((const float2*)part_ml)[base + s]; v[s] = ((const float4*)part_o)[(base + s) * 32 + lane]; }
+    float mx = -1e30f, sum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < DF_AS; s++) if (s < used && ml[s].y > 0.0f) mx = fmaxf(mx, ml[s].x);
+    float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int s = 0; s < DF_AS; s++)
+        if (s < used && ml[s].y > 0.0f) {
+            const float e = df_ex2(ml[s].x - mx);
+            sum += e * ml[s].y;
+            a.x += e * v[s].x; a.y += e * v[s].y; a.z += e * v[s].z; a.w += e * v[s].w;
+        }
+    const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+    ((float4*)y)[(u64)i * 32 + lane] = make_float4(a.x * inv, a.y * inv, a.z * inv, a.w * inv);
+}
+#endif

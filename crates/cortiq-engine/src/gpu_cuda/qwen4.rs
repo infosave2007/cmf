@@ -316,10 +316,10 @@ macro_rules! qfuncs {
                 if let Ok(v) = std::env::var("CMF_QWEN_DEFS") {
                     defs.extend(v.split_whitespace().map(str::to_string));
                 }
-                // `CMF_QWEN_CU_FILE=<path>`: the kernels' source (qwen4.cu, then its parts: _gdn, _qsa, _hc, _fp4 and _dflash, in one file) from that
+                // `CMF_QWEN_CU_FILE=<path>`: the kernels' source (qwen4.cu, then its parts: _gdn, _qsa, _hc, _fp4, _dflash and _head, in one file) from that
                 // file instead of the built-in one (kernel work without a rebuild; the launches must still match)
                 let file = std::env::var("CMF_QWEN_CU_FILE").ok().and_then(|p| std::fs::read_to_string(p).ok());
-                let src = file.as_deref().unwrap_or(concat!(include_str!("qwen4.cu"), include_str!("qwen4_gdn.cu"), include_str!("qwen4_qsa.cu"), include_str!("qwen4_hc.cu"), include_str!("qwen4_fp4.cu"), include_str!("qwen4_dflash.cu")));
+                let src = file.as_deref().unwrap_or(concat!(include_str!("qwen4.cu"), include_str!("qwen4_gdn.cu"), include_str!("qwen4_qsa.cu"), include_str!("qwen4_hc.cu"), include_str!("qwen4_fp4.cu"), include_str!("qwen4_dflash.cu"), include_str!("qwen4_head.cu")));
                 // the block-scaled `mma` of the FP4 tensor cores is no part of the plain Blackwell target, only of its
                 // own one (`compute_120a`); an NVRTC that does not know that target leaves the f16 form
                 let own = (arch_num(c) == 120 && prompt_fp4() > 0).then(|| {
@@ -395,6 +395,10 @@ struct QSmall {
     qsa_win: Option<[cs::CUfunction; 4]>,
     /// The same for the block of a drafter behind the MTP head (`Flash::is_behind`).
     df_win: Option<cs::CUfunction>,
+    /// The plain block's attention on tensor cores, and the kernel that joins its slices (`Flash::parts`).
+    df_att: Option<[cs::CUfunction; 2]>,
+    /// The two-step vocabulary head of the drafts (`qwen4/head.rs`).
+    scan: Option<head::ScanFuncs>,
     exp_gu: cs::CUfunction,
     /// The same for q2tp gate/up.
     exp_gu2: cs::CUfunction,
@@ -527,6 +531,8 @@ impl QSmall {
             Ok((f, unsafe { cu::function::set_function_attribute(f, what, QSA_WIN_SMEM as i32) }.is_ok()))
         };
         let df_win = Some(roomy("q4_df_win")?).filter(|f| f.1).map(|f| f.0);
+        let df_att = if arch_num(c) >= 80 { Some([func(module, "q4_df_att")?, func(module, "q4_df_att_sum")?]) } else { None };
+        let scan = head::ScanFuncs::load(c, |name| func(module, name))?;
         let qsa_win = if qsa_win_on() {
             let mut v = [std::ptr::null_mut(); 4];
             let mut room = true;
@@ -573,6 +579,8 @@ impl QSmall {
             hc_ufh,
             qsa_win,
             df_win,
+            df_att,
+            scan,
             exp_gu,
             exp_gu2,
             exp_d,
@@ -776,6 +784,7 @@ macro_rules! go {
 }
 
 mod dflash;
+mod head;
 
 /// `CMF_QWEN_MV_INT8=1`: the small path's q8_2f matvecs on int8-quantized inputs (`q4_mvq*`, fast precision
 /// only; the vocabulary head keeps the f32 dot). Off by default: unlike the expert kernels these matvecs are not
@@ -1539,20 +1548,20 @@ pub(crate) struct DraftDraw {
 
 /// How many of the first token ids the draft chooses among. `CMF_QWEN_DRAFT_VOCAB=<n>` fixes it (0 = all). By
 /// default it adapts: the first 98 304 ids (the draft's vocabulary matvec reads two fifths of the head) while at
-/// most 10 % of the recent tokens lie beyond them (English prose and code: 3-5 %), all ids otherwise (text whose
-/// tokens sit high in the vocabulary, Cyrillic or CJK, would never be drafted right).
-fn draft_vocab(recent: &[u32], vocab: usize) -> usize {
+/// most 10 % of the recent tokens lie beyond them (English prose and code: 3-5 %), None otherwise (text whose
+/// tokens sit high in the vocabulary, Cyrillic or CJK, would never be drafted right: `Core::draft_ids`).
+fn draft_vocab(recent: &[u32], vocab: usize) -> Option<usize> {
     // (Qwen4-35B-A3B's answers of 1000 tokens on databases: 5.5 % of the tokens lie between 65 536 and 98 304, a name of
     // the text's subject most of them, and 0.4 % above; a round wrote 6 % more tokens with them than without)
-    const PREFIX: usize = 98304;
+    use head::PREFIX;
     static V: OnceLock<Option<usize>> = OnceLock::new();
     if let Some(n) = *V.get_or_init(|| std::env::var("CMF_QWEN_DRAFT_VOCAB").ok().and_then(|v| v.trim().parse().ok())) {
-        return n;
+        return Some(n);
     }
     // the chat template's special tokens sit at the top of the vocabulary and are not text: they do not count
     let top = vocab.saturating_sub(1024);
     let out = recent.iter().filter(|&&t| (PREFIX..top).contains(&(t as usize))).count();
-    if recent.len() >= 16 && out * 10 <= recent.len() { PREFIX } else { 0 }
+    (recent.len() >= 16 && out * 10 <= recent.len()).then_some(PREFIX)
 }
 
 /// Tokens of a run of the block scan, and the floats of its control matrices (`GDN_B`, `GDN_CTL` of `qwen4_gdn.cu`).
@@ -4422,6 +4431,7 @@ impl Build {
             e: self.zeroed(d.h)?,
             rn: self.zeroed(d.w)?,
             hs: self.zeroed(d.w)?,
+            cells: self.buf(SMALL_ROWS * 4)?,
         })
     }
 
@@ -4888,6 +4898,8 @@ struct MtpW {
     e: Buf,
     rn: Buf,
     hs: Buf,
+    /// The positions of a chain's cells (`qsa_row`).
+    cells: Buf,
 }
 
 /// Everything a layer step needs besides the layer's own state.
@@ -4918,6 +4930,8 @@ struct Core {
     /// `CMF_QWEN_ROUTE_TAIL`: picks lighter than this share of the picked
     /// weight are dropped from a decode step's routing (not the exact model).
     tail: f32,
+    /// The small copy of the vocabulary head that the drafts read (`Core::head_best`).
+    scan: Option<head::HeadScan>,
     /// Rows of a window's tape.
     tape: usize,
     /// Rows of an expert sub-batch, experts of one, bytes of the attention score scratch and
@@ -5722,6 +5736,11 @@ impl Seg {
             let (r, lr) = f.ranks();
             (r_max, lr_max) = (r_max.max(r), lr_max.max(lr));
         }
+        // the drafts' own small copy of the vocabulary head
+        let scan = lm.as_ref().filter(|_| mtp_w.is_some() || flash_w.is_some()).and_then(|m| {
+            let file = layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc());
+            b.head_scan(m, file.as_ref().and_then(|f| f.vocab.as_deref()))
+        });
         let tap_tx = if !last && looped.is_none() {
             flash.and_then(|(p, _)| {
                 let held = b.held;
@@ -6299,6 +6318,7 @@ impl Seg {
                 ds: ds_b,
                 mid: !std::env::var("CMF_QWEN_CUDA_MID").is_ok_and(|v| v.trim() == "0"),
                 tail: std::env::var("CMF_QWEN_ROUTE_TAIL").ok().and_then(|v| v.trim().parse::<f32>().ok()).map_or(0.0, |t| t.clamp(0.0, 0.5)),
+                scan,
                 tape,
                 head_jobs: head_jobs.as_ref().map_or(0, |b| b.ptr),
                 up,
@@ -6846,8 +6866,10 @@ impl Seg {
             let first = [tok0 as i32];
             unsafe { cu::memcpy_htod_async(s.ids.ptr, &first, c.stream) }.map_err(derr)?;
             let _ = emb_m;
+            let cells: Vec<i32> = (0..SMALL_ROWS).map(|j| (pos - 1 + j) as i32).collect();
+            k.put_pin(m.cells.ptr, &cells)?;
             for j in 0..kmax {
-                Self::draft_cell(k, arena, maskb, held, m, head, lm, j, pos - 1 + j, draft_vocab(recent, d.vocab))?;
+                Self::draft_cell(k, arena, maskb, held, m, head, lm, j, pos - 1 + j, k.draft_ids(recent), None)?;
             }
             let mut got = vec![0i32; kmax];
             unsafe { cu::memcpy_dtoh_async(got.as_mut_slice(), s.ids.ptr + 4, c.stream) }.map_err(derr)?;
@@ -6878,7 +6900,7 @@ impl Seg {
                 k.moe(&m.lw.moe, head, m.li, arena, 1, false)?;
                 k.inject(1)?;
                 let mut ids: Vec<u32> = Vec::new();
-                k.head_rows_v(&m.mixer, lm, 1, &mut ids, draft_vocab(recent, d.vocab), true)?;
+                k.head_rows_v(&m.mixer, lm, 1, &mut ids, draft_vocab(recent, d.vocab).unwrap_or(0), true)?;
                 tok = ids.first().copied().unwrap_or(0);
                 out.push(tok);
             }
@@ -6897,9 +6919,11 @@ impl Seg {
     }
 
     /// Cell `j` of the head's chain on the card, at position `cell`: from the token `s.ids[j]` its draft into
-    /// `s.ids[j + 1]`, chosen among the first `vocab` ids. The row the head read stays in `s.folded`, its logits in `s.out`.
+    /// `s.ids[j + 1]`, chosen among `ids`. The row the head read stays in `s.folded`, its logits in `s.out`;
+    /// where drafts read the head in two steps (`Core::head_best`) and `top` is set (an address, a count), the record of the
+    /// best ones goes there instead of both.
     #[allow(clippy::too_many_arguments)]
-    fn draft_cell(k: &Core, arena: &mut Arena, maskb: &mut Buf, held: &mut u64, m: &mut MtpW, head: &Layer, lm: &DevMat, j: usize, cell: usize, vocab: usize) -> Res<()> {
+    fn draft_cell(k: &Core, arena: &mut Arena, maskb: &mut Buf, held: &mut u64, m: &mut MtpW, head: &Layer, lm: &DevMat, j: usize, cell: usize, ids: head::Ids, top: Option<(u64, usize)>) -> Res<()> {
         let (d, s, c, q) = (&k.d, &k.s, k.c, k.q);
         let emb_m = m.embed.as_ref().ok_or("qwen4 cuda: the MTP head has no embedding table on the card")?;
         go!(c, q.embed_q8, (1u32, 1), 256;
@@ -6912,14 +6936,21 @@ impl Seg {
         go!(c, q.mtp_fuse, (blocks(d.w), 1), 256; m.hs.ptr, m.e.ptr, s.hyper.ptr, d.h as i32, d.hc as i32, 1i32);
         k.hc_mix(&m.lw.attn, s.hyper.ptr, 1)?;
         if let Mix::Qsa(a) = &mut m.lw.mix {
-            let grown = k.qsa(a, maskb, cell, 1)?;
+            let grown = k.qsa_row(a, maskb, cell, m.cells.ptr + (j * 4) as u64)?;
             *held += grown;
             c.resident.fetch_add(grown, std::sync::atomic::Ordering::Relaxed);
         }
         k.hc_mix_inj(&m.lw.mlp, s.hyper.ptr, 1, true)?;
         k.moe(&m.lw.moe, head, m.li, arena, 1, false)?;
         k.inject(1)?;
-        k.head_rows_dev(&m.mixer, lm, s.ids.ptr + ((j + 1) * 4) as u64, vocab, true)
+        let id = s.ids.ptr + ((j + 1) * 4) as u64;
+        k.hc_mix(&m.mixer, s.hyper.ptr, 1)?;
+        // (a record of one id is three words: the next cells write over the two after the id)
+        let (rec, n) = top.unwrap_or((id, 1));
+        if (top.is_some() || (j + 4) * 4 <= s.ids.bytes) && k.head_best(lm, s.folded.ptr, d.h, 1, ids, n, rec)? {
+            return Ok(());
+        }
+        k.head_id_dev(lm, id, ids.plain(d.vocab), true)
     }
 
     /// Up to `kmax` drafts after `anchor` (the token at `pos`, its embedding row `emb`): the MTP head's, then those of the
@@ -6950,11 +6981,9 @@ impl Seg {
         k.c.current()?;
         arena.pass += 1;
         unsafe { cu::memcpy_htod_async(k.s.ids.ptr, &[anchor as i32], k.c.stream) }.map_err(derr)?;
-        let vocab = match draft_vocab(recent, k.d.vocab) {
-            v if v > 0 && v < k.d.vocab => v,
-            _ => k.d.vocab,
-        };
-        Self::draft_cell(k, arena, maskb, held, m, head, lm, 0, pos - 1, vocab)?;
+        k.put_pin(m.cells.ptr, &[pos as i32 - 1])?;
+        let vocab = k.draft_ids(recent);
+        Self::draft_cell(k, arena, maskb, held, m, head, lm, 0, pos - 1, vocab, Some(f.first_row()))?;
         m.filled = m.filled.max(pos);
         let embed = m.embed.as_ref().ok_or("qwen4 cuda: the MTP head has no embedding table on the card")?;
         k.flash_draft_behind(f, lm, embed, anchor, emb, pos, kmax, vocab, draw, out, conf, dist)?;
@@ -7609,6 +7638,13 @@ impl Dev {
             k.c.current()?;
             k.flash_draft(f, lm, anchor, emb, pos, kmax, recent, draw, out, conf, dist)
         })
+    }
+
+    /// Whether another drafter writes the rounds from here on (`Flash::rest`).
+    pub(crate) fn flash_rest(&mut self, rest: bool) {
+        if let Some(f) = self.last_mut().flash.as_mut() {
+            f.rest(rest);
+        }
     }
 
     /// Leave the block drafter out from now on.
@@ -9677,9 +9713,30 @@ impl Core {
         .then_some(cap)
     }
 
-    /// Graph-capturable QSA pass reading `pos0` from `s.qsa_pos`: every position (dense causal), or with `long` the
+    /// `qsa` of one row at `pos0` in the launches of a window's (`qsa_graph`), where they fit: the indexer's and the
+    /// attention's cost then hardly grow with the context. `at`: where the card reads `pos0`.
+    fn qsa_row(&self, a: &mut QsaW, maskb: &mut Buf, pos0: usize, at: u64) -> Res<u64> {
+        let (d, s) = (&self.d, &self.s);
+        let dense = pos0 + 1 < (d.keep + 1) * d.cr;
+        let long = if dense { None } else { self.qsa_long(pos0 + 1, 1) };
+        let fits = self.small(1)
+            && qsa_graph_on()
+            && (dense || long.is_some())
+            && self.qsa_slices(1, long).is_some()
+            && d.idim * 4 <= s.qo.bytes
+            && d.kvh * d.hd * 4 <= s.z.bytes
+            && [&a.q, &a.k, &a.v, &a.iqk, &a.o].iter().all(|m| m.mv().is_some());
+        if !fits {
+            return self.qsa(a, maskb, pos0, 1);
+        }
+        let grown = self.qsa_room(a, pos0, 1)?;
+        self.qsa_graph(a, 1, long, at)?;
+        Ok(grown)
+    }
+
+    /// Graph-capturable QSA pass reading `pos0` from the card (address `at`): every position (dense causal), or with `long` the
     /// blocks the indexer keeps out of that many.
-    fn qsa_graph(&self, a: &QsaW, n: usize, long: Option<usize>) -> Res<()> {
+    fn qsa_graph(&self, a: &QsaW, n: usize, long: Option<usize>, at: u64) -> Res<()> {
         let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
         let (kv, qi) = (d.kvh * d.hd, d.ih * d.idim);
         let (Some(mq), Some(mk), Some(mv), Some(mi), Some(mo)) = (a.q.mv(), a.k.mv(), a.v.mv(), a.iqk.mv(), a.o.mv()) else {
@@ -9690,31 +9747,31 @@ impl Core {
         let ops = [SOp::mat(mq, s.s1.ptr), SOp::mat(mk, s.kraw.ptr), SOp::mat(mv, s.z.ptr), ik, iq];
         self.mvb(&ops[..if long.is_some() { 5 } else { 4 }], s.folded.ptr, d.h, d.h, n)?;
         go!(c, q.qsa_scatter_g, (blocks(n * (kv + d.idim)), 1), 256;
-            s.z.ptr, s.qo.ptr, a.vals.ptr, a.ikraw.ptr, s.qsa_pos.ptr, n as i32, kv as i32, d.idim as i32);
+            s.z.ptr, s.qo.ptr, a.vals.ptr, a.ikraw.ptr, at, n as i32, kv as i32, d.idim as i32);
         go!(c, q.norm_rope_g, ((n * d.nh) as u32, 1), d.hd.next_power_of_two() as u32;
             s.s1.ptr, s.qq.ptr, a.q_norm.ptr, self.invf.ptr, d.nh as i32, d.hd as i32,
             (d.nh * 2 * d.hd) as u64, (2 * d.hd) as u64, (d.groups * d.hd) as u64, d.hd as u64, d.groups as i32,
-            (n * d.groups * d.hd) as u64, d.rot as i32, d.nfreq as i32, s.qsa_pos.ptr, 0u64, 1i32, 1i32, d.eps, self.mpos.ptr, self.msec);
+            (n * d.groups * d.hd) as u64, d.rot as i32, d.nfreq as i32, at, 0u64, 1i32, 1i32, d.eps, self.mpos.ptr, self.msec);
         go!(c, q.norm_rope_g, ((n * d.kvh) as u32, 1), d.hd.next_power_of_two() as u32;
             s.kraw.ptr, a.keys.ptr, a.k_norm.ptr, self.invf.ptr, d.kvh as i32, d.hd as i32,
             kv as u64, d.hd as u64, kv as u64, d.hd as u64, d.kvh as i32, 0u64,
-            d.rot as i32, d.nfreq as i32, s.qsa_pos.ptr, kv as u64, 1i32, 1i32, d.eps, self.mpos.ptr, self.msec);
+            d.rot as i32, d.nfreq as i32, at, kv as u64, 1i32, 1i32, d.eps, self.mpos.ptr, self.msec);
         go!(c, q.qsa_bkey_g, ((n / d.cr + 1) as u32, 1), d.idim.next_power_of_two() as u32;
             a.ikraw.ptr, a.bkey.ptr, a.ik_norm.ptr, self.invf.ptr, d.idim as i32, d.rot as i32, d.nfreq as i32,
-            s.qsa_pos.ptr, n as i32, d.cr as i32, d.eps, self.mpos.ptr, self.msec);
+            at, n as i32, d.cr as i32, d.eps, self.mpos.ptr, self.msec);
         let kept = s.qsa_keep.ptr + (n * long.unwrap_or(0) / 8) as u64;
         if let Some(cap) = long {
             go!(c, q.norm_rope_g, ((n * d.ih) as u32, 1), d.idim.next_power_of_two() as u32;
                 s.mix.ptr, s.iq.ptr, a.iq_norm.ptr, self.invf.ptr, d.ih as i32, d.idim as i32,
                 qi as u64, d.idim as u64, qi as u64, d.idim as u64, d.ih as i32, 0u64,
-                d.rot as i32, d.nfreq as i32, s.qsa_pos.ptr, 0u64, 1i32, 1i32, d.eps, self.mpos.ptr, self.msec);
+                d.rot as i32, d.nfreq as i32, at, 0u64, 1i32, 1i32, d.eps, self.mpos.ptr, self.msec);
             go!(c, q.idx_score_g, ((cap / 16) as u32, 1), 64;
-                s.iq.ptr, a.bkey.ptr, s.sc.ptr, s.qsa_pos.ptr, n as i32, d.cr as i32, cap as i32, 1.0 / (d.idim as f32).sqrt());
+                s.iq.ptr, a.bkey.ptr, s.sc.ptr, at, n as i32, d.cr as i32, cap as i32, 1.0 / (d.idim as f32).sqrt());
             let (bits, th) = if cap <= 8192 { (q.idx_bits8, 512) } else { (q.idx_bits32, 1024) };
             go!(c, bits, (n as u32, 1), th;
-                s.sc.ptr, s.qsa_keep.ptr, s.qsa_pos.ptr, d.cr as i32, d.keep as i32, cap as i32);
+                s.sc.ptr, s.qsa_keep.ptr, at, d.cr as i32, d.keep as i32, cap as i32);
             go!(c, q.idx_union_g, (1u32, 1), 256;
-                s.qsa_keep.ptr, kept, s.qsa_pos.ptr, n as i32, (cap / 32) as i32);
+                s.qsa_keep.ptr, kept, at, n as i32, (cap / 32) as i32);
         }
         if let (Some(win), Some(ks)) = (&self.q.sm.qsa_win, self.qsa_slices(n, long)) {
             // the slices' maxima and sums, then their outputs
@@ -9722,12 +9779,12 @@ impl Core {
             let (ent, bits) = if long.is_some() { (kept, s.qsa_keep.ptr) } else { (0u64, 0u64) };
             unsafe {
                 c.launch(win[n.min(4) - 1], ((d.kvh * n.div_ceil(4)) as u32, ks as u32), 256, QSA_WIN_SMEM,
-                    kargs!(s.qq.ptr, a.keys.ptr, a.vals.ptr, ent, bits, part_ml, part_o, s.qsa_pos.ptr, n as i32,
+                    kargs!(s.qq.ptr, a.keys.ptr, a.vals.ptr, ent, bits, part_ml, part_o, at, n as i32,
                            (long.unwrap_or(0) / 32) as i32, ks as i32, 1.0 / (d.hd as f32).sqrt()))
             }?;
-            go!(c, q.qsa_wsum, ((n * d.nh) as u32, 1), 256; part_ml, part_o, s.qo.ptr, ent, s.qsa_pos.ptr, ks as i32);
+            go!(c, q.qsa_wsum, ((n * d.nh) as u32, 1), 256; part_ml, part_o, s.qo.ptr, ent, at, ks as i32);
         } else {
-            self.qsa_rows(a, n)?;
+            self.qsa_rows(a, n, at)?;
         }
         go!(c, q.qsa_merge, (blocks(n * d.nh * d.hd), 1), 256;
             s.qo.ptr, s.s1.ptr, s.ofh.ptr, n as i32, d.nh as i32, d.groups as i32, d.hd as i32, 0i32);
@@ -9735,7 +9792,7 @@ impl Core {
     }
 
     /// The same window's dense causal attention a row at a time (`q4_qsa_dec_part_g`): `s.qq` to `s.qo`.
-    fn qsa_rows(&self, a: &QsaW, n: usize) -> Res<()> {
+    fn qsa_rows(&self, a: &QsaW, n: usize, at: u64) -> Res<()> {
         let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
         let kv = d.kvh * d.hd;
         let mut ks = qsa_ks();
@@ -9768,7 +9825,7 @@ impl Core {
                     d.groups as i32,
                     d.hd as i32,
                     kv as i32,
-                    s.qsa_pos.ptr,
+                    at,
                     scale,
                     ks as i32
                 ),
@@ -11883,14 +11940,12 @@ impl Core {
         Ok(())
     }
 
-    /// Single-row `head_rows_v` writing the winning id straight to `dst_id_ptr` on the device stream.
-    fn head_rows_dev(&self, head: &Hc, lm: &DevMat, dst_id_ptr: u64, vp: usize, draft: bool) -> Res<()> {
-        let (d, s, ..) = (&self.d, &self.s, self.c, self.q);
+    /// The likeliest of the first `vp` ids for the row in `s.folded`, its id straight to `dst_id_ptr` on the device stream.
+    fn head_id_dev(&self, lm: &DevMat, dst_id_ptr: u64, vp: usize, draft: bool) -> Res<()> {
+        let (d, s) = (&self.d, &self.s);
         if lm.kind != 7 || !self.small {
-            return Err("head_rows_dev requires q8_2f lm_head and small path".into());
+            return Err("head_id_dev requires q8_2f lm_head and small path".into());
         }
-        let vp = if vp > 0 && vp < d.vocab { vp } else { d.vocab };
-        self.hc_mix(head, s.hyper.ptr, 1)?;
         let mut op = SOp::q8(lm, s.out.ptr);
         op.rows = vp;
         self.mvb_x(&[op], s.folded.ptr, d.h, d.h, 1, !draft)?;
@@ -12391,6 +12446,9 @@ impl Seg {
         }
         let _st = c.st.lock().unwrap();
         c.current()?;
+        if let Some(f) = flash.as_mut() {
+            k.flash_late(f)?;
+        }
         let kv_n = n + 64;
         if arena.buf.vm.is_some() {
             if pos0 == 0 {
@@ -12655,6 +12713,12 @@ impl Seg {
         }
         let _st = c.st.lock().unwrap();
         c.current()?;
+        // a prompt goes on from an answer: its taps come where those that wait would pass through
+        if n > SMALL_ROWS
+            && let Some(f) = flash.as_mut()
+        {
+            k.flash_late(f)?;
+        }
         if tap_slot == 0
             && let Some(tr) = tap_tx.as_ref()
             && tr.ack_armed.swap(false, std::sync::atomic::Ordering::AcqRel)
@@ -13007,7 +13071,7 @@ impl Seg {
                 Mix::Qsa(a) => {
                     if qsa_fast {
                         if gr.go(graphs)? {
-                            k.qsa_graph(a, n, qsa_long)?;
+                            k.qsa_graph(a, n, qsa_long, s.qsa_pos.ptr)?;
                         }
                     } else {
                         // its launches depend on the position

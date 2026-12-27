@@ -5789,9 +5789,13 @@ fn cuda_spec_round(
     // what each of the block's drafts was drawn from, where they were drawn
     let mut drawn: Vec<crate::sampler::Sparse> = Vec::new();
     let race = state.cuda.as_ref().is_some_and(|d| d.flash_len() > 0 && d.has_mtp() && !d.flash_behind()) && !draft_trace();
+    let asked = !race || (drafts.is_empty() && budget > 0 && state.cuda_race.asks(next_pos));
+    if race && let Some(dev) = state.cuda.as_mut() {
+        dev.flash_rest(!asked);
+    }
     if drafts.is_empty()
         && budget > 0
-        && (!race || state.cuda_race.asks(next_pos))
+        && asked
         && let Some(dev) = state.cuda.as_mut()
         && dev.flash_len() > 0
     {
@@ -6649,14 +6653,18 @@ fn flash_beside(layers: &[Layer]) -> bool {
 }
 
 /// Whether the MTP head and the DFlash drafter share the rounds of an answer (`DraftRace`): `CMF_DFLASH_PICK=auto`, and
-/// unset on a V100, where it was measured. `dflash` and `mtp` pin one of them, `CMF_DFLASH=1` (the web panel's "DFlash")
-/// the block.
+/// unset where it was measured, on V100 and on one Blackwell card (a PRO 6000, the NVFP4 file, sampled: 593 tok/s with
+/// both, 554 with the block alone, 551 with the head alone; Russian 428, 368, 463). `dflash` and `mtp` pin one of them,
+/// `CMF_DFLASH=1` (the web panel's "DFlash") the block.
 #[cfg(feature = "cuda")]
 fn race_on() -> bool {
     match std::env::var("CMF_DFLASH_PICK").as_deref().map(str::trim) {
         Ok("auto") => true,
         Ok("dflash" | "mtp") => false,
-        _ => crate::gpu_cuda::volta() && std::env::var("CMF_DFLASH").as_deref().map(str::trim) != Ok("1"),
+        _ => {
+            (crate::gpu_cuda::volta() || (crate::gpu_cuda::cc_major() == 12 && crate::gpu_cuda::spread_ords().0.len() <= 1))
+                && std::env::var("CMF_DFLASH").as_deref().map(str::trim) != Ok("1")
+        }
     }
 }
 
