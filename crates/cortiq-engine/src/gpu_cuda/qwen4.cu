@@ -14,6 +14,13 @@ typedef unsigned char u8;
 // Q4_V100: the kernels measured on compute capability 7.0 (Tesla V100) only. Every other card compiles the
 // text under `#else`, the kernels it was measured with.
 #define Q4_V100 (__CUDA_ARCH__ == 700)
+// A word of weights read once in a launch. On the V100 through the L1 as streaming data (`__ldcs`): 24 MB of experts,
+// gate and up 42.4 -> 38.6 us, down 24.0 -> 21.5 us, and nothing else changes. Elsewhere the plain load, as measured.
+#if Q4_V100
+#define LDW(p) __ldcs(p)
+#else
+#define LDW(p) (*(p))
+#endif
 
 // Programmatic dependent launch (CMF_QWEN_PDL=1): a kernel may start while its predecessor drains. It first waits for the
 // predecessor to finish and flush (griddepcontrol.wait), then lets its own successor launch. Without the attribute on
@@ -3811,7 +3818,7 @@ template <int K>
 __device__ __forceinline__ void hc_ld(uint4* w, const uint4* __restrict__ W, int c, int st, int n) {
 #pragma unroll
     for (int j = 0; j < K; j++)
-        if (c + st * j < n) w[j] = W[c + st * j];
+        if (c + st * j < n) w[j] = LDW(W + c + st * j);
 }
 
 // hc_di_t in one wave. Grid (G, nch): block (g, ch) stages chunk ch of the inputs once, and its warps take the rows
@@ -4343,6 +4350,51 @@ __device__ __forceinline__ void mvh_q8_v100(const MvJob& jb, int bx, const float
         }
     }
 }
+// A small f32 plane beside the q8_2f jobs of a launch (the GDN's 64 gate rows): a block a row, its columns over all
+// 256 threads. On their own the rows were eight blocks of a second launch, a warp a row, 28 us of latency a layer.
+template <int NB>
+__device__ __forceinline__ void mvh_f32_v100(const MvJob& jb, int bx, const float* __restrict__ x, int xstride, int cols)
+{
+    __shared__ float part[8][NB];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, c4 = cols >> 2;
+    const int row = bx - jb.blk0;
+    if (row >= jb.rows) return;
+    const float4* W = (const float4*)((const float*)jb.w + (size_t)row * cols);
+    const float4* xp = (const float4*)x;
+    const int xs = xstride >> 2;
+    float acc[NB];
+    for (int b = 0; b < NB; b++) acc[b] = 0.0f;
+    for (int c0 = tid; c0 < c4; c0 += 512) {
+        const int c1 = c0 + 256;
+        const bool two = c1 < c4;
+        const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 w0 = LDW(W + c0), w1 = two ? LDW(W + c1) : z;
+        float4 x0[NB], x1[NB];
+#pragma unroll
+        for (int b = 0; b < NB; b++) {
+            x0[b] = xp[(size_t)b * xs + c0];
+            x1[b] = two ? xp[(size_t)b * xs + c1] : z;
+        }
+#pragma unroll
+        for (int b = 0; b < NB; b++) {
+            acc[b] = fmaf(w0.x, x0[b].x, fmaf(w0.y, x0[b].y, fmaf(w0.z, x0[b].z, fmaf(w0.w, x0[b].w, acc[b]))));
+            acc[b] = fmaf(w1.x, x1[b].x, fmaf(w1.y, x1[b].y, fmaf(w1.z, x1[b].z, fmaf(w1.w, x1[b].w, acc[b]))));
+        }
+    }
+#pragma unroll
+    for (int b = 0; b < NB; b++) {
+        float a = acc[b];
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        if (lane == 0) part[warp][b] = a;
+    }
+    __syncthreads();
+    if (tid < NB) {
+        float a = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; k++) a += part[k][tid];
+        ((float*)jb.y)[(size_t)tid * jb.rows + row] = a;
+    }
+}
 #endif
 template <int NB>
 __device__ __forceinline__ void mvh_t(MvJob j0, MvJob j1, MvJob j2, MvJob j3, MvJob j4, int njobs,
@@ -4372,6 +4424,11 @@ __device__ __forceinline__ void mvh_t(MvJob j0, MvJob j1, MvJob j2, MvJob j3, Mv
     if (njobs > 4 && bx >= j4.blk0) jb = j4;
     if (jb.kind == 7 && (cols & 63) == 0 && ((xstride & 3) == 0) && (((size_t)x | (size_t)jb.aux1) & 15) == 0) {
         mvh_q8_v100<NB>(jb, bx, x, xstride, cols);
+        return;
+    }
+    if (jb.kind == 4) {
+        // the host sends it here only with `cols` and `xstride` multiples of 4, `x` 16-byte aligned, a row a block
+        mvh_f32_v100<NB>(jb, bx, x, xstride, cols);
         return;
     }
 #endif
@@ -6905,10 +6962,10 @@ __device__ __forceinline__ void tube_gu_dp4a_body(const signed char* __restrict_
         float ag1[CNT > 0 ? CNT : 8], au1[CNT > 0 ? CNT : 8];
         for (int j = 0; j < nj; j++) { ag0[j] = 0.0f; au0[j] = 0.0f; ag1[j] = 0.0f; au1[j] = 0.0f; }
         for (int c = lane; c < nch; c += 32) {
-            const uint4 wg0 = Wg0[c];
-            const uint4 wu0 = Wu0[c];
-            const uint4 wg1 = has2 ? Wg1[c] : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 wu1 = has2 ? Wu1[c] : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 wg0 = LDW(Wg0 + c);
+            const uint4 wu0 = LDW(Wu0 + c);
+            const uint4 wg1 = has2 ? LDW(Wg1 + c) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 wu1 = has2 ? LDW(Wu1 + c) : make_uint4(0u, 0u, 0u, 0u);
             for (int j = 0; j < nj; j++) {
                 const int4 qg = xg_q[(size_t)j * nch + c];
                 const float sg = xg_s[(size_t)j * nch + c];
@@ -7037,8 +7094,8 @@ __device__ __forceinline__ void tube_d_dp4a_body(const signed char* __restrict__
         float acc0[CNT > 0 ? CNT : 8], acc1[CNT > 0 ? CNT : 8];
         for (int j = 0; j < nj; j++) { acc0[j] = 0.0f; acc1[j] = 0.0f; }
         for (int c = lane; c < nch; c += 32) {
-            const uint4 w0 = W0[c];
-            const uint4 w1 = has2 ? W1[c] : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 w0 = LDW(W0 + c);
+            const uint4 w1 = has2 ? LDW(W1 + c) : make_uint4(0u, 0u, 0u, 0u);
             for (int j = 0; j < nj; j++) {
                 const int4 qa = xa_q[(size_t)j * nch + c];
                 const float sa = xa_s[(size_t)j * nch + c];
@@ -7140,10 +7197,10 @@ __device__ __forceinline__ void q8_gu_dp4a_body(const signed char* __restrict__ 
         float ag1[CNT > 0 ? CNT : 8], au1[CNT > 0 ? CNT : 8];
         for (int j = 0; j < nj; j++) { ag0[j] = 0.0f; au0[j] = 0.0f; ag1[j] = 0.0f; au1[j] = 0.0f; }
         for (int c = lane; c < nch; c += 32) {
-            const uint4 wg0 = Wg0[c];
-            const uint4 wu0 = Wu0[c];
-            const uint4 wg1 = has2 ? Wg1[c] : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 wu1 = has2 ? Wu1[c] : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 wg0 = LDW(Wg0 + c);
+            const uint4 wu0 = LDW(Wu0 + c);
+            const uint4 wg1 = has2 ? LDW(Wg1 + c) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 wu1 = has2 ? LDW(Wu1 + c) : make_uint4(0u, 0u, 0u, 0u);
             for (int j = 0; j < nj; j++) {
                 const int4 qg = xg_q[(size_t)j * nch + c];
                 const float sg = xg_s[(size_t)j * nch + c];
@@ -7276,8 +7333,8 @@ __device__ __forceinline__ void q8_d_dp4a_body(const signed char* __restrict__ d
         float acc0[CNT > 0 ? CNT : 8], acc1[CNT > 0 ? CNT : 8];
         for (int j = 0; j < nj; j++) { acc0[j] = 0.0f; acc1[j] = 0.0f; }
         for (int c = lane; c < nch; c += 32) {
-            const uint4 w0 = W0[c];
-            const uint4 w1 = has2 ? W1[c] : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 w0 = LDW(W0 + c);
+            const uint4 w1 = has2 ? LDW(W1 + c) : make_uint4(0u, 0u, 0u, 0u);
             for (int j = 0; j < nj; j++) {
                 const int4 qa = xa_q[(size_t)j * nch + c];
                 const float sa = xa_s[(size_t)j * nch + c];

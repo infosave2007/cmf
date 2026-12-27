@@ -774,8 +774,11 @@ const HC_TC_CW: usize = 1024;
 
 /// Rows a block of `q4_mvh*` takes of a q8_2f job: 16 rows a warp, the 8 warps of a block over 128 rows of a large
 /// matrix down to 16 rows (and the columns split 8 ways) of a small one, so that a launch has blocks for the card.
-fn mvh_rpb(rows: usize) -> usize {
+/// A V100 has 80 multiprocessors for them and does best with 32 rows of any large matrix (12288 x 2048: 45.0 -> 40.2
+/// us against 64 rows, 40.6 with 16; 4096 x 2048: 18.1 us, 20.1 with 16).
+fn mvh_rpb(rows: usize, volta: bool) -> usize {
     match rows {
+        r if volta && r >= 4096 => 32,
         r if r >= 16384 => 128,
         r if r >= 8192 => 64,
         r if r >= 4096 => 32,
@@ -1225,15 +1228,13 @@ fn tube_dp4a_on() -> bool {
 }
 
 /// `CMF_QWEN_PROMPT_DP4A_MAX=<n>`: in prompt chunks, experts routed to at most `n` tokens run straight through
-/// the `__dp4a` int8 kernels without expanding 3 MB weights to 6 MB FP16 for cuBLAS (0 = off).
-fn prompt_dp4a_max() -> usize {
-    static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("CMF_QWEN_PROMPT_DP4A_MAX")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(24)
-    })
+/// the `__dp4a` int8 kernels without expanding 3 MB weights to 6 MB FP16 for cuBLAS (0 = off). The kernels round
+/// an expert's input to int8 as a decode step does, so a prompt's low bits differ from the f16 GEMM's: on by
+/// default only on Volta (24), where it was measured; the other cards keep the GEMM.
+fn prompt_dp4a_max(volta: bool) -> usize {
+    static V: OnceLock<Option<usize>> = OnceLock::new();
+    V.get_or_init(|| std::env::var("CMF_QWEN_PROMPT_DP4A_MAX").ok().and_then(|v| v.trim().parse::<usize>().ok()))
+        .unwrap_or(if volta { 24 } else { 0 })
 }
 
 fn qsa_ks() -> usize {
@@ -2789,7 +2790,7 @@ struct Pins {
 
 impl Pins {
     /// `ranges[li]` = the page-aligned, disjoint (address, bytes) of layer `li`.
-    fn start(c: &'static Ctx, sel: Vec<Vec<bool>>, ranges: Vec<Vec<(usize, usize)>>, wait: bool) -> Self {
+    fn start(c: &'static Ctx, sel: Vec<Vec<bool>>, ranges: Vec<Vec<(usize, usize)>>, wait: bool, shared: bool) -> Self {
         let ready: Arc<Vec<AtomicBool>> = Arc::new((0..ranges.len()).map(|_| AtomicBool::new(false)).collect());
         let done = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -2806,8 +2807,10 @@ impl Pins {
                     if s2.load(Ordering::Acquire) {
                         break 'layers;
                     }
-                    // flag 8: the pages are read-only to the card; 2: mapped into its address space (zero copy)
-                    let rc = unsafe { cs::cuMemHostRegister_v2(at as *mut c_void, len, if zero_copy() { 8 | 2 } else { 8 }) };
+                    // flag 8: the pages are read-only to the card; 2: mapped into its address space (zero copy); 1: page-locked
+                    // for every card (`Mate`)
+                    let flags = 8 | if zero_copy() { 2 } else { 0 } | u32::from(shared);
+                    let rc = unsafe { cs::cuMemHostRegister_v2(at as *mut c_void, len, flags) };
                     if rc == cs::cudaError_enum::CUDA_SUCCESS {
                         d2.lock().unwrap().push((at, len));
                         bytes += len;
@@ -2969,6 +2972,8 @@ struct Arena {
     pairs: u64,
     /// The pinned file pages of the experts (`CMF_QWEN_CUDA_REG`).
     pins: Option<Pins>,
+    /// The neighbour's link for half of an absent expert.
+    mate: Option<Mate>,
     /// Experts of the layers from this index on (the MTP head's) are never evicted.
     sticky_from: u32,
     /// Slots whose expert a refill chose for the request: evicted only when nothing else can be.
@@ -3779,6 +3784,25 @@ impl Arena {
             if self.pins.as_ref().is_some_and(|p| p.has(li, e)) {
                 let parts = expert_parts(&experts[e], d)?;
                 let base = self.buf.ptr + (s as usize * slot) as u64;
+                if let Some(mate) = self.mate.as_mut().filter(|m| !m.off) {
+                    // the first half over the own link, the second by way of the neighbour
+                    let half = parts[1].len() / 2;
+                    let (a, b) = parts[1].split_at(half);
+                    let split = (|| {
+                        mate.send(base + (sgu + half) as u64, b, stream)?;
+                        unsafe { cu::memcpy_htod_async(base, parts[0], stream) }.map_err(derr)?;
+                        unsafe { cu::memcpy_htod_async(base + sgu as u64, a, stream) }.map_err(derr)?;
+                        mate.send(base + 2 * sgu as u64, parts[2], stream)
+                    })();
+                    match split {
+                        Ok(()) => continue,
+                        Err(e) => {
+                            eprintln!("qwen4 cuda: an expert did not come by way of the other card ({e}); its link is left alone from now on");
+                            mate.off = true;
+                            c.current()?;
+                        }
+                    }
+                }
                 unsafe {
                     cu::memcpy_htod_async(base, parts[0], stream).map_err(derr)?;
                     cu::memcpy_htod_async(base + sgu as u64, parts[1], stream).map_err(derr)?;
@@ -4825,6 +4849,135 @@ impl Drop for DmaPipe {
     }
 }
 
+/// The second way of an absent expert into a card's arena: half of its bytes cross the bus of the neighbour, whose
+/// link lies idle while this card has the window, and come over between the cards. Two V100 on x8 slots: 6.5 GB/s a
+/// link, 11.4 both at once, 47.6 between the cards; an expert in 330 us instead of 500, four in 1.2 ms instead of 2.0.
+/// Only page-locked experts go this way. `CMF_QWEN_MISS_SPLIT=0`: the card's own link alone.
+struct Mate {
+    c: &'static Ctx,
+    own: &'static Ctx,
+    /// The neighbour's: the pieces go to its places `buf` (`cap` bytes each) in turn.
+    stream: cs::CUstream,
+    buf: Option<Buf>,
+    cap: usize,
+    at: usize,
+    /// A place holds its piece (`up`, on the neighbour's stream), and the piece has left it (`down`, on the taker's).
+    up: Vec<cs::CUevent>,
+    down: Vec<cs::CUevent>,
+    used: Vec<bool>,
+    /// A copy failed: the experts come over the own link from now on.
+    off: bool,
+}
+
+// SAFETY: driver handles, used by the thread that has the device.
+unsafe impl Send for Mate {}
+unsafe impl Sync for Mate {}
+
+impl Mate {
+    const PLACES: usize = 6;
+
+    /// For the arena of `own`, by way of `c`; None where the cards do not reach each other.
+    fn new(own: &'static Ctx, c: &'static Ctx, cap: usize) -> Option<Self> {
+        if !own.peer_with(c) {
+            return None;
+        }
+        let event = || cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr);
+        let events = || (0..Self::PLACES).map(|_| event()).collect::<Res<Vec<_>>>();
+        let there = super::on_card(c, || -> Res<_> {
+            c.current()?;
+            Ok((Buf::new(cap * Self::PLACES)?, cu::stream::create(cu::stream::StreamKind::NonBlocking).map_err(derr)?, events()?))
+        });
+        let here = super::on_card(own, || own.current().and_then(|_| events()));
+        match (there, here) {
+            (Ok((buf, stream, up)), Ok(down)) => {
+                Some(Self { c, own, stream, buf: Some(buf), cap, at: 0, up, down, used: vec![false; Self::PLACES], off: false })
+            }
+            _ => None,
+        }
+    }
+
+    /// `src` (page-locked for both cards) to `dst` on the own card, in the order of `stream`. The own context is current
+    /// before and after.
+    fn send(&mut self, dst: u64, src: &[u8], stream: cs::CUstream) -> Res<()> {
+        let Some(buf) = self.buf.as_ref().filter(|_| src.len() <= self.cap) else { return Err("a piece too long".into()) };
+        let i = self.at;
+        self.at = (i + 1) % Self::PLACES;
+        let at = buf.ptr + (i * self.cap) as u64;
+        let wait = |s: cs::CUstream, e: cs::CUevent| unsafe { cs::cuStreamWaitEvent(s, e, 0) }.result().map_err(derr);
+        self.c.current()?;
+        let there = (|| {
+            if self.used[i] {
+                wait(self.stream, self.down[i])?;
+            }
+            unsafe { cu::memcpy_htod_async(at, src, self.stream) }.map_err(derr)?;
+            unsafe { cu::event::record(self.up[i], self.stream) }.map_err(derr)
+        })();
+        self.own.current()?;
+        there?;
+        wait(stream, self.up[i])?;
+        unsafe { cs::cuMemcpyPeerAsync(dst, self.own.cuctx, at, self.c.cuctx, src.len(), stream) }.result().map_err(derr)?;
+        unsafe { cu::event::record(self.down[i], stream) }.map_err(derr)?;
+        self.used[i] = true;
+        Ok(())
+    }
+}
+
+impl Drop for Mate {
+    fn drop(&mut self) {
+        let _ = super::on_card(self.c, || {
+            let _ = unsafe { cs::cuStreamSynchronize(self.stream) };
+            self.buf = None;
+            self.up.iter().for_each(|&e| drop(unsafe { cu::event::destroy(e) }));
+            let _ = unsafe { cu::stream::destroy(self.stream) };
+        });
+        super::on_card(self.own, || self.down.iter().for_each(|&e| drop(unsafe { cu::event::destroy(e) })));
+    }
+}
+
+/// `CMF_QWEN_MISS_SPLIT` (`Mate`): on where it was measured, a pair of V100; `1` turns it on elsewhere, `0` off.
+fn miss_split(c: &Ctx) -> bool {
+    match std::env::var("CMF_QWEN_MISS_SPLIT").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => c.is_volta(),
+    }
+}
+
+/// The logits of a sampled window's rows, page-locked: all of them follow the head's launch on the DMA stream, so the
+/// host draws from row `r` while the later ones are on the bus, and nothing is copied a second time.
+struct RowsPin {
+    pin: Pinned,
+    /// Signalled when the row is on the host.
+    ev: Vec<cs::CUevent>,
+    /// Rows of the last window here (0: none).
+    n: usize,
+}
+
+impl RowsPin {
+    fn new(vocab: usize) -> Option<Self> {
+        let pin = Pinned::new(ROWS_KEPT * vocab * 4)?;
+        let mut s = Self { pin, ev: Vec::with_capacity(ROWS_KEPT), n: 0 };
+        for _ in 0..ROWS_KEPT {
+            s.ev.push(cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).ok()?);
+        }
+        Some(s)
+    }
+}
+
+impl Drop for RowsPin {
+    fn drop(&mut self) {
+        for &e in &self.ev {
+            let _ = unsafe { cu::event::destroy(e) };
+        }
+    }
+}
+
+/// `CMF_QWEN_ROWS_AHEAD=0`: a sampled round fetches its rows one by one, as it draws.
+fn rows_ahead_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_default_on("CMF_QWEN_ROWS_AHEAD"))
+}
+
 /// Slots of `UpPin`: a step uploads its embedding rows, n-gram rows, QSA/DFlash metadata, and settle staging.
 const UP_SLOTS: usize = 32;
 
@@ -5064,6 +5217,10 @@ struct Seg {
     logits_pin: Option<Pinned>,
     /// Pinned host bounce buffer for small-window predicted token ids D2H on the last card.
     ids_pin: Option<Pinned>,
+    /// A sampled round's rows on their way to the host (`RowsPin`), made by the first such round.
+    rows_pin: Option<RowsPin>,
+    /// The next window's rows are drawn from on the host: send them down as soon as the head is through.
+    want_rows: bool,
     /// Slot index in `s.ple_all` for each layer that carries PLE weights.
     ple_slot: Vec<Option<usize>>,
     /// Elements per layer slot in `s.ple_all` (`SMALL_ROWS * pin_max`).
@@ -5699,6 +5856,7 @@ impl Seg {
             units: 0,
             pairs: 0,
             pins: None,
+            mate: None,
             sticky_from: u32::MAX,
             prot: vec![false; slots],
             hist: vec![0; layers.len() * ne],
@@ -5968,6 +6126,8 @@ impl Seg {
             head_ev,
             logits_pin,
             ids_pin,
+            rows_pin: None,
+            want_rows: false,
             ple_slot,
             ple_stride: SMALL_ROWS * pin_max,
             teacher,
@@ -6544,7 +6704,9 @@ impl Seg {
 
     /// Fill the arena with the experts a profile ranks hottest, `(layer,
     /// expert)`: the first tokens meet a warm arena. Returns how many went in.
-    pub(crate) fn prefill(&mut self, layers: &[Layer], ranked: &[(usize, usize)]) -> Res<usize> {
+    /// `ram`: the bytes of RAM still free for pinned pages and those of the n-gram table, one account for all
+    /// cards (`Dev::prefill`); what this card pins is taken off the first.
+    fn prefill(&mut self, layers: &[Layer], ranked: &[(usize, usize)], ram: &mut (usize, usize)) -> Res<usize> {
         let Self { k, arena, .. } = self;
         let (d, c) = (&k.d, k.c);
         if layers.len() != self.layers.len() {
@@ -6618,13 +6780,14 @@ impl Seg {
                 }
             };
             if reg_all && reg_all_env.is_none() {
-                let (avail, table) = (crate::qwen4_exp::mem_available(), crate::qwen4_exp::ple_table_bytes(layers));
+                let (avail, table) = *ram;
                 let all_arena: usize = layers
                     .iter()
                     .flat_map(|l| l.moe.experts.iter())
                     .filter(|f| is_arena_exp(f, d))
                     .count();
-                if all_arena * slot_bytes(d) + table + (8 << 30) > avail {
+                // 0: the RAM is not known here (Windows, macOS): as before the check
+                if avail > 0 && all_arena * slot_bytes(d) + table + (8 << 30) > avail {
                     reg_all = false;
                 }
             }
@@ -6636,16 +6799,21 @@ impl Seg {
                 // routing left the aquarium's window as it was (35.4 vs 35.0 ms)
                 if zero_copy() && !layers.iter().any(|l| l.moe.experts.iter().any(|f| !is_arena_exp(f, d))) {
                     let outside: usize = sel.iter().map(|v| v.iter().filter(|&&b| b).count()).sum();
-                    let (avail, table) = (crate::qwen4_exp::mem_available(), crate::qwen4_exp::ple_table_bytes(layers));
+                    let (avail, table) = *ram;
                     let room = avail.saturating_sub(table + (8 << 30) + outside * slot_bytes(d)) / slot_bytes(d).max(1);
                     // under swaps the arena's experts go out again: as many as the RAM holds stay readable in place
                     let cap = std::env::var("CMF_QWEN_ZC_SPARE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(if zc_swaps() { usize::MAX } else { 0 });
                     let mut extra = 0usize;
-                    let held: Vec<(usize, usize)> = ranked
+                    // the arena's experts, hottest first where a profile ranked them
+                    let mut held: Vec<(usize, usize)> = ranked
                         .iter()
                         .copied()
                         .filter(|&(l, e)| l < sel.len() && e < d.ne && arena.map.contains_key(&(((l as u32) << 16) | e as u32)))
                         .collect();
+                    if ranked.is_empty() {
+                        held = arena.map.keys().map(|&k| ((k >> 16) as usize, (k & 0xffff) as usize)).filter(|&(l, e)| l < sel.len() && e < d.ne).collect();
+                        held.sort_unstable_by_key(|&(l, e)| (e, l));
+                    }
                     for &(l, e) in held.iter().rev().take(room.min(cap)) {
                         sel[l][e] = true;
                         extra += 1;
@@ -6660,7 +6828,7 @@ impl Seg {
             // RAM holds beside the n-gram table with 4 GB to spare, the profile's hottest experts first
             let mut host_pins = false;
             if reg.is_none() && cpu_experts() {
-                let (avail, table) = (crate::qwen4_exp::mem_available(), crate::qwen4_exp::ple_table_bytes(layers));
+                let (avail, table) = *ram;
                 let outside: usize = sel.iter().map(|v| v.iter().filter(|&&b| b).count()).sum();
                 let room = avail.saturating_sub(table + (4 << 30)) / slot_bytes(d).max(1);
                 if room < outside {
@@ -6723,8 +6891,9 @@ impl Seg {
                 }
                 ranges.push(merged.into_iter().map(|(a, b)| (a, b - a)).collect::<Vec<_>>());
             }
+            let (ram_free, table) = *ram;
             let fits = || {
-                let (avail, table) = (crate::qwen4_exp::mem_available(), crate::qwen4_exp::ple_table_bytes(layers));
+                let avail = ram_free;
                 let ok = avail >= total + table + (8 << 30);
                 eprintln!(
                     "qwen4 cuda: {:.1} GB of experts outside the arena, the n-gram table {:.1} GB, {:.1} GB of RAM available: {}",
@@ -6736,9 +6905,14 @@ impl Seg {
                 ok
             };
             if reg.as_deref() == Some("1") || host_pins || fits() {
-                let zc_on = zero_copy() && !layers.iter().any(|l| l.moe.experts.iter().any(|f| !is_arena_exp(f, d)));
+                if ram.0 > 0 {
+                    // (0 stands for a host that does not tell; an account used up is not that)
+                    ram.0 = ram.0.saturating_sub(total).max(1);
+                }
+                // an arena filled by index has to learn what is hot, which zero copy stops unless the swaps do it
+                let zc_on = zero_copy() && (!ranked.is_empty() || zc_swaps()) && !layers.iter().any(|l| l.moe.experts.iter().any(|f| !is_arena_exp(f, d)));
                 // zero copy waits for the pins: a prompt that came first would evict experts nobody maps
-                arena.pins = Some(Pins::start(c, sel, ranges, zc_on));
+                arena.pins = Some(Pins::start(c, sel, ranges, zc_on, arena.mate.is_some()));
                 if zc_on {
                     let n = zc.len();
                     let cand: usize = zc.iter().map(|v| v.iter().filter(|p| p[0] != 0).count()).sum();
@@ -6768,9 +6942,11 @@ impl Seg {
         Ok(n)
     }
 
-    /// Whether this segment has arena-backed experts outside VRAM without pinned host pages.
+    /// Whether this segment has arena-backed experts outside VRAM without pinned host pages (not a latent stack:
+    /// its experts lie in a bank of their own, `LatBank`, and the arena holds only the MTP head's).
     fn has_unpinned_spill(&self) -> bool {
-        !self.arena.holds_main()
+        self.lat.is_none()
+            && !self.arena.holds_main()
             && !self.layers.iter().all(|l| l.moe.all_tubes)
             && self.arena.pins.is_none()
     }
@@ -6972,6 +7148,14 @@ impl Dev {
                 segs.last_mut().unwrap().tap_rx = rx;
             }
         }
+        for i in 0..segs.len() {
+            // two by two, so that a link serves one neighbour
+            let j = if i ^ 1 < segs.len() { i ^ 1 } else { i.wrapping_sub(1) };
+            if j < segs.len() && miss_split(segs[i].k.c) && !segs[i].layers.iter().all(|l| l.moe.all_tubes) {
+                let (own, other) = (segs[i].k.c, segs[j].k.c);
+                segs[i].arena.mate = Mate::new(own, other, segs[i].k.d.sgu.max(segs[i].k.d.sd));
+            }
+        }
         let mut direct = false;
         if segs.len() > 1 {
             direct = true;
@@ -7155,10 +7339,12 @@ impl Dev {
     /// `(layer, expert)` over the whole model). Returns how many went in.
     pub(crate) fn prefill(&mut self, layers: &[Layer], ranked: &[(usize, usize)]) -> Res<usize> {
         let mut placed = 0;
+        // read once: a card's pages may still be on their way into the driver when the next one asks
+        let mut ram = (crate::qwen4_exp::mem_available(), crate::qwen4_exp::ple_table_bytes(layers));
         for (i, seg) in self.segs.iter_mut().enumerate() {
             let (lo, hi) = (self.cut[i], self.cut[i + 1]);
             let own: Vec<(usize, usize)> = ranked.iter().filter(|&&(l, _)| l >= lo && l < hi).map(|&(l, e)| (l - lo, e)).collect();
-            placed += super::on_card(seg.k.c, || seg.prefill(&layers[lo..hi], &own))?;
+            placed += super::on_card(seg.k.c, || seg.prefill(&layers[lo..hi], &own, &mut ram))?;
         }
         Ok(placed)
     }
@@ -7519,9 +7705,22 @@ impl Dev {
 
     /// The logits of row `r` of the window `spec` ran (up to `ROWS_KEPT` rows), before it is settled: a sampled
     /// round draws from them.
-    pub(crate) fn window_row(&mut self, r: usize, logits: &mut Vec<f32>) -> Res<()> {
+    pub(crate) fn window_row<'a>(&'a mut self, r: usize, logits: &'a mut Vec<f32>) -> Res<&'a [f32]> {
         let seg = self.segs.last_mut().ok_or("qwen4 cuda: no card")?;
         let c = seg.k.c;
+        if let (Some(rp), Some((_, n))) = (seg.rows_pin.as_ref(), seg.pending)
+            && rp.n == n
+            && r < n
+        {
+            let v = seg.k.d.vocab;
+            super::on_card(c, || {
+                c.current()?;
+                unsafe { cu::event::synchronize(rp.ev[r]) }.map_err(derr)
+            })?;
+            // SAFETY: the block holds `ROWS_KEPT` rows, this one is down, and the next window that writes it
+            // needs `&mut self`
+            return Ok(unsafe { std::slice::from_raw_parts((rp.pin.ptr as *const f32).add(r * v), v) });
+        }
         super::on_card(c, || {
             let _st = c.st.lock().unwrap();
             c.current()?;
@@ -7531,7 +7730,16 @@ impl Dev {
                 }
                 _ => Err("qwen4 cuda: no such window row".into()),
             }
-        })
+        })?;
+        Ok(logits)
+    }
+
+    /// Whether the next window's rows are drawn from on the host (`window_row`): they then start their way down
+    /// with the window.
+    pub(crate) fn rows_ahead(&mut self, on: bool) {
+        if let Some(seg) = self.segs.last_mut() {
+            seg.want_rows = on && rows_ahead_on();
+        }
     }
 
     /// Keep the first `m` rows of the window `spec` ran: the recurrent state
@@ -7829,8 +8037,11 @@ impl Core {
         let sm = &self.q.sm;
         let q4 = ops.iter().any(|o| o.kind == 13);
         let use_q = !exact && !q4 && mv_int8();
-        let tc_kind = |k: i32| k == 7 || (mv_f16_tc() && k == 17);
-        let all_tc = ops.iter().all(|o| tc_kind(o.kind));
+        // on the V100 a small f32 plane (the GDN's gate rows) goes along with the q8_2f jobs, a block a row
+        // (`mvh_f32_v100`): one launch, and 1 us of the card where its own launch took 28
+        let along = self.c.is_volta() && ops.iter().any(|o| o.kind == 7);
+        let tc_kind = |o: &SOp| o.kind == 7 || (mv_f16_tc() && o.kind == 17) || (along && o.kind == 4 && o.rows <= 256);
+        let all_tc = ops.iter().all(tc_kind);
         // the tensor-core launches: the q8_2f (and kind-17 f16) jobs in one launch of their own (no staged rows), the others after it
         // in the f32 code and its staging
         let tc = !exact
@@ -7841,13 +8052,13 @@ impl Core {
             && cols.is_multiple_of(64)
             && xstride.is_multiple_of(4)
             && x.is_multiple_of(16)
-            && ops.iter().any(|o| tc_kind(o.kind));
+            && ops.iter().any(tc_kind);
         if tc {
             if ops.len() > 5 {
                 return Err(format!("qwen4 cuda: a small matvec of {} jobs over {cols} columns", ops.len()));
             }
             if !all_tc {
-                let (tc_ops, rest): (Vec<SOp>, Vec<SOp>) = ops.iter().partition(|o| tc_kind(o.kind));
+                let (tc_ops, rest): (Vec<SOp>, Vec<SOp>) = ops.iter().partition(|o| tc_kind(o));
                 self.mvb_x(&tc_ops, x, xstride, cols, n, exact)?;
                 return self.mvb_x_f32(&rest, x, xstride, cols, n, exact);
             }
@@ -7857,7 +8068,7 @@ impl Core {
                 let nb = (n - t0).min(SMALL_ROWS);
                 let mut blk = 0u32;
                 for (j, o) in jobs.iter_mut().zip(ops) {
-                    let rpb = mvh_rpb(o.rows);
+                    let rpb = if o.kind == 4 { 1 } else { mvh_rpb(o.rows, self.c.is_volta()) };
                     *j = MvJob {
                         w: o.w,
                         aux0: o.aux0,
@@ -9962,7 +10173,7 @@ impl Core {
     ) -> Res<bool> {
         let (d, s, c, q, sm) = (&self.d, &self.s, self.c, self.q, &self.q.sm);
         let topk = lw.topk;
-        let dp4a_max = prompt_dp4a_max();
+        let dp4a_max = prompt_dp4a_max(self.c.is_volta());
         let (tsh_gu, tsh_d) = (2 * unit_rows() * (d.h / 16) * 20, unit_rows() * (d.inter / 16) * 20);
         let dp4a_ok = dp4a_max > 0
             && tube_dp4a_on()
@@ -11939,7 +12150,7 @@ impl Seg {
     /// then go on with its next part.
     #[allow(clippy::too_many_arguments)]
     fn run(&mut self, layers: &[Layer], input: In, ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, hold: bool, out: Out, taken: Option<&dyn Fn()>, tap_slot: usize) -> Res<()> {
-        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, l0, flash, tap_tx, tap_rx, launch_ms, lat, done_ev, head_ev, logits_pin, ids_pin, ple_slot, ple_stride, graphs, lean_rows, teacher, sched, lp, .. } =
+        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, l0, flash, tap_tx, tap_rx, launch_ms, lat, done_ev, head_ev, logits_pin, ids_pin, rows_pin, want_rows, ple_slot, ple_stride, graphs, lean_rows, teacher, sched, lp, .. } =
             self;
         let t_run = Instant::now();
         let k = &*k;
@@ -12022,6 +12233,9 @@ impl Seg {
                     }
                 }
             }
+        }
+        if let Some(rp) = rows_pin.as_mut() {
+            rp.n = 0;
         }
         if pending.take().is_some() {
             // a window nobody settled: its results are void
@@ -12425,6 +12639,23 @@ impl Seg {
                     unsafe { cu::memcpy_dtoh_async(dst, s.ids.ptr, c.stream) }.map_err(derr)?;
                     unsafe { cu::event::record(*head_ev, c.stream) }.map_err(derr)?;
                     deferred_ids = Some(ids);
+                    if *want_rows && hold && n <= ROWS_KEPT {
+                        if rows_pin.is_none() {
+                            *rows_pin = RowsPin::new(d.vocab);
+                        }
+                        if let Some(rp) = rows_pin.as_mut() {
+                            // off the main stream, which goes on to the drafter's cache; a row nobody drew from may be
+                            // overwritten by the next draft while it is copied, and the next window sends its own
+                            unsafe { cs::cuStreamWaitEvent(k.dma.stream, *head_ev, 0) }.result().map_err(derr)?;
+                            for r in 0..n {
+                                // SAFETY: row r of the block; the copies of the window before ended ahead of these on the same stream
+                                let dst = unsafe { std::slice::from_raw_parts_mut((rp.pin.ptr as *mut f32).add(r * d.vocab), d.vocab) };
+                                unsafe { cu::memcpy_dtoh_async(dst, s.out.ptr + (r * d.vocab * 4) as u64, k.dma.stream) }.map_err(derr)?;
+                                unsafe { cu::event::record(rp.ev[r], k.dma.stream) }.map_err(derr)?;
+                            }
+                            rp.n = n;
+                        }
+                    }
                 } else {
                     let mut got = vec![0i32; n];
                     unsafe { cu::memcpy_dtoh_async(got.as_mut_slice(), s.ids.ptr, c.stream) }.map_err(derr)?;

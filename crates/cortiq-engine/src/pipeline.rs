@@ -9942,6 +9942,8 @@ impl Pipeline {
                 let pool = self.pool.as_deref();
                 let inv_freq = &self.inv_freq;
                 let (scfg, rng, scratch) = (&self.sampler_config, &mut self.rng, &mut self.sampler_scratch);
+                // (a round of a fast card draws from a few rows: `SamplerScratch::alone`)
+                scratch.alone = crate::gpu::cuda_active() && !draw_pool();
                 let committed = &all_ids[penalty_from..];
                 let mut past: Vec<u32> = Vec::new();
                 // the plain loop's draw (`sample_with_scratch_pool`) over the row, with the
@@ -29083,6 +29085,13 @@ fn metal_moe_graph_parts(m: &MoeFfn, hidden: usize) -> Option<crate::gpu::GpuMoe
         shared_gated,
         detached,
     })
+}
+
+/// `CMF_QWEN_DRAW_POOL=1`: a sampled Qwen4 round on CUDA draws from its rows on the pool's threads and not on one.
+#[cfg(feature = "gpu")]
+fn draw_pool() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_QWEN_DRAW_POOL").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Sampled configs (temperature, penalties) through the Qwen4 MTP rounds, each row drawn by the plain sampler

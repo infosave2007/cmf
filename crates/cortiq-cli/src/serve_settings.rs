@@ -41,7 +41,7 @@ fn window(kind: Option<&str>, var: impl Fn(&str) -> Option<String>) -> Option<us
 /// What this start was given by the environment.
 fn given(model: &Path) -> Engine {
     let is = |k: &str, want: &str| var(k).as_deref() == Some(want);
-    let drafts = if is("CMF_DFLASH", "1") {
+    let drafts = if is("CMF_DFLASH", "1") || (is("CMF_DFLASH_PICK", "dflash") && !is("CMF_DFLASH", "0")) {
         Some("dflash")
     } else if is("CMF_NC_SPEC", "0") || is("CMF_MTP", "0") || is("CMF_QWEN_MTP", "0") {
         Some("off")

@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Qwen4-35B-A3B on two Tesla V100 (`q8_2f`, CUDA) answers and reads faster. Answers of up to 256 tokens (code, JSON, prose, Russian), the
+  harmonic mean of their speeds, two rounds of 0.9.72 and three of this one:
+
+  | | 0.9.72 | now |
+  |---|---|---|
+  | 2 × 32 GB, sampled (temperature 0.7, top-p 0.95) | 124.5 tok/s | 178.4 tok/s |
+  | 2 × 32 GB, greedy | 174.6 tok/s | 193.6 tok/s |
+  | 2 × 32 GB, first word after 397 / 1,778 / 7,349 tokens | 309 / 780 / 2,134 ms | 209 / 543 / 1,687 ms |
+  | 2 × 16 GB (32 GB cards kept to it), window 262,144, sampled | 112.0 tok/s | 144.5 tok/s |
+  | the same, greedy | 148.7 tok/s | 156.6 tok/s |
+  | the same, first word after 397 / 1,778 / 7,349 tokens | 528 / 1,064 / 2,703 ms | 290 / 675 / 2,002 ms |
+
+  - Prompts: a tensor form of the GDN scan for compute capability 7.0, the experts' int8 dot products straight from the slots, layers in
+    step over two cards (#333).
+  - The DFlash block and the MTP head share the rounds where the cards hold the whole file: before each one, the drafter that promises
+    more tokens for its time, and of a block as many drafts as pay for their rows (`CMF_DFLASH_PICK=auto`, the default on a V100).
+    Prices are measured while it answers, so a seed need not repeat an answer to the letter; `CMF_DFLASH_PICK=dflash` does.
+  - A sampled round's rows come down to the host while the card is still at the later ones, and are drawn from on one thread with vectors:
+    0.3 ms a row. The tokens of a seed are the same (`CMF_QWEN_ROWS_AHEAD=0`, `CMF_QWEN_DRAW_POOL=1` go back).
+  - Where the experts do not all fit, half of an absent one comes over the other card's bus and the link between the cards
+    (`CMF_QWEN_MISS_SPLIT=0`: over its own card's alone): 330 us an expert and not 500.
+  - The matrix kernels read weights as streaming loads, and the GDN's gate rows go along with the other planes of the layer.
+
 ## [0.9.73] — 2026-12-26
 
 ### Changed
