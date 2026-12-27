@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.75] — 2026-12-27
+
 ### Changed
 - GLM-5.4 on four Tesla V100 (`glm54-code-q2tp`, CUDA) answers faster. One conversation, greedy, the file's own drafts, 92 GB of the memory
   for the experts beside 8,629 of 14,592 on the cards:
