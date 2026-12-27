@@ -9950,7 +9950,11 @@ impl Pipeline {
                 // round's accepted drafts after the committed tokens as its history
                 // (read only by the repetition and presence penalties)
                 let pen = scfg.repetition_penalty != 1.0 || scfg.presence_penalty != 0.0;
-                let mut draw = |row: &[f32], held: &[u32]| -> u32 {
+                let mut draw = |row: sampler::Row<'_>, held: &[u32], from: Option<(&[(u32, f32)], u32)>| -> Option<u32> {
+                    let row = match row {
+                        sampler::Row::Whole(row) => row,
+                        sampler::Row::Top { cand, lmax, sum } => return sampler::sample_top(cand, lmax, sum, scfg, from, rng, scratch),
+                    };
                     let hist = if pen && !held.is_empty() {
                         past.clear();
                         past.extend_from_slice(committed);
@@ -9959,19 +9963,19 @@ impl Pipeline {
                     } else {
                         committed
                     };
-                    sampler::sample_with_scratch_pool(
-                        row,
-                        scfg,
-                        scfg.penalty_past(hist, bounded_native),
-                        rng,
-                        scratch,
-                        pool,
-                    )
+                    let hist = scfg.penalty_past(hist, bounded_native);
+                    Some(match from {
+                        Some((q, d)) => sampler::sample_beside(row, scfg, hist, q, d, rng, scratch, pool),
+                        None => sampler::sample_with_scratch_pool(row, scfg, hist, rng, scratch, pool),
+                    })
                 };
                 let r = match &mut self.qwen4_exp {
                     Some(b) => {
                         // a copy frame drafts no further than the request goes
                         b.3.set_draft_budget(max_tokens - generated - 1);
+                        b.3.set_draft_draw(q4_pick.then_some(scfg.temperature), scfg.seed.is_some());
+                        #[cfg(feature = "cuda")]
+                        b.3.set_top_ask((q4_pick && sampler::cuts_rows(scfg)).then_some(scfg.temperature), &scfg.suppress_tokens);
                         let barred = &scfg.suppress_tokens;
                         let is_stop = |id: u32| (!ignore_eos && tok.is_eos(id)) || barred.contains(&id);
                         crate::qwen4_exp::spec_round(

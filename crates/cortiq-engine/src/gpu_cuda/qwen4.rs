@@ -343,8 +343,8 @@ macro_rules! qfuncs {
 }
 qfuncs!(
     tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, hist_batch, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_conv_prep4, gdn_scan, gdn_scan_c, gdn_settle_p, gdn_ctl, gdn_blk, gdn_tc, gdn_out, gdn_out4, norm_rope, idx_reduce,
-    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_dec_part_g, qsa_dec_sum, qsa_half, qsa_uni, qsa_uatt, qsa_scatter_g, norm_rope_g, qsa_bkey_g, hc_uf, exp_sumh, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, route_units, router_f16, expand_exp, expand_exp_q8, expand_q8, expand_tubes, expand_q4t, h16_f32, h17_f32, to_wt, zero, gather, act,
-    scatter, shared_add, argmax, argmax_p, argmax_m, score, mtp_fuse, embed_q8, units, zc_note, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge, df_tk_part, df_tk_merge,
+    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_dec_part_g, qsa_dec_sum, qsa_half, qsa_uni, qsa_uatt, qsa_scatter_g, norm_rope_g, qsa_bkey_g, idx_score_g, idx_bits8, idx_bits32, idx_union_g, qsa_wsum, hc_uf, exp_sumh, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, route_units, router_f16, expand_exp, expand_exp_q8, expand_q8, expand_tubes, expand_q4t, h16_f32, h17_f32, to_wt, zero, gather, act,
+    scatter, shared_add, argmax, argmax_p, argmax_m, rows_top, score, mtp_fuse, embed_q8, units, zc_note, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge, df_tk_part, df_tk_merge,
     df_tap, df_tap_scatter, df_norm, df_norm4, df_conv, df_conv4, df_qk, df_qk_g, df_ctx, df_ctx_g, df_attn, df_attn4, df_attn4_g, df_glu, df_walk, df_walk_g,
 );
 unsafe impl Send for QFuncs {}
@@ -384,6 +384,15 @@ struct QSmall {
     /// Those two on the TF32 tensor cores (`hc_tc`).
     hc_dqh: Option<[cs::CUfunction; SMALL_ROWS]>,
     hc_uqh4: Option<[cs::CUfunction; SMALL_ROWS]>,
+    /// The whole mix, norm and inject included, in two launches for windows of up to `HC2_ROWS` rows (`hc2`).
+    hc_nd: Option<[cs::CUfunction; HC2_ROWS]>,
+    hc_uf: Option<[cs::CUfunction; HC2_ROWS]>,
+    /// The same with half a stream's columns a block, for `HC2_HALVES..=SMALL_ROWS` rows (the first places are empty).
+    hc_ndh: Option<[cs::CUfunction; SMALL_ROWS]>,
+    hc_ufh: Option<[cs::CUfunction; SMALL_ROWS]>,
+    /// A window's attention with its rows together, blocks of 1..=4 rows (`qsa_win_on`); None where a block may not have
+    /// `QSA_WIN_SMEM` bytes of shared memory.
+    qsa_win: Option<[cs::CUfunction; 4]>,
     exp_gu: cs::CUfunction,
     /// The same for q2tp gate/up.
     exp_gu2: cs::CUfunction,
@@ -396,6 +405,11 @@ struct QSmall {
     /// The same on the BF16 tensor cores (`CMF_QWEN_EXP_TC`).
     exp_gu6: cs::CUfunction,
     exp_d6: cs::CUfunction,
+    /// The same with a block's reads all in flight together (`exp_all`).
+    exp_gu7: cs::CUfunction,
+    exp_d7: cs::CUfunction,
+    /// The router's choice and the unit list from its logits (`route2`).
+    route_units2: cs::CUfunction,
     /// Raw q8_2f Arena / ZeroCopy experts (inline f16 row/col scales, __dp4a).
     exp_gu8: cs::CUfunction,
     exp_d8: cs::CUfunction,
@@ -447,6 +461,8 @@ impl QSmall {
         let exp_d4 = func(module, "q4_exp_d4")?;
         let (exp_gu5, exp_d5) = (func(module, "q4_exp_gu5")?, func(module, "q4_exp_d5")?);
         let (exp_gu6, exp_d6) = (func(module, "q4_exp_gu6")?, func(module, "q4_exp_d6")?);
+        let (exp_gu7, exp_d7) = (func(module, "q4_exp_gu7")?, func(module, "q4_exp_d7")?);
+        let route_units2 = func(module, "q4_route_units2")?;
         let (exp_gu8, exp_d8) = (func(module, "q4_exp_gu_q8")?, func(module, "q4_exp_d_q8")?);
         let (tube_gu, tube_d) = (func(module, "q4_tube_gu")?, func(module, "q4_tube_d")?);
         let (tube_gu_dp4a, tube_d_dp4a) = (func(module, "q4_tube_gu_dp4a")?, func(module, "q4_tube_d_dp4a")?);
@@ -478,6 +494,42 @@ impl QSmall {
         let (hc_dq, hc_uq4) = if hc_q8() { (Some(set("hc_dq")?), Some(set("hc_uq4_")?)) } else { (None, None) };
         let (hc_dqw, hc_uqw4) = if hc_q8() { (Some(set("hc_dqw")?), Some(set("hc_uqw4_")?)) } else { (None, None) };
         let (hc_dqh, hc_uqh4) = if hc_q8() && hc_tc() { (Some(set("hc_dqh")?), Some(set("hc_uqh4_")?)) } else { (None, None) };
+        let (hc_nd, hc_uf) = if hc_dqh.is_some() && hc2() {
+            let few = |stem: &str| -> Res<[cs::CUfunction; HC2_ROWS]> {
+                let mut v = [std::ptr::null_mut(); HC2_ROWS];
+                for (b, f) in v.iter_mut().enumerate() {
+                    *f = func(module, &format!("q4_{stem}{}", b + 1))?;
+                }
+                Ok(v)
+            };
+            (Some(few("hc_nd")?), Some(few("hc_uf")?))
+        } else {
+            (None, None)
+        };
+        let (hc_ndh, hc_ufh) = if hc_nd.is_some() && hc2_halves() {
+            let many = |stem: &str| -> Res<[cs::CUfunction; SMALL_ROWS]> {
+                let mut v = [std::ptr::null_mut(); SMALL_ROWS];
+                for (b, f) in v.iter_mut().enumerate().skip(HC2_HALVES - 1) {
+                    *f = func(module, &format!("q4_{stem}{}", b + 1))?;
+                }
+                Ok(v)
+            };
+            (Some(many("hc_ndh")?), Some(many("hc_ufh")?))
+        } else {
+            (None, None)
+        };
+        let qsa_win = if qsa_win_on() {
+            let mut v = [std::ptr::null_mut(); 4];
+            let mut room = true;
+            for (b, f) in v.iter_mut().enumerate() {
+                *f = func(module, &format!("q4_qsa_win{}", b + 1))?;
+                let what = cs::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
+                room &= unsafe { cu::function::set_function_attribute(*f, what, QSA_WIN_SMEM as i32) }.is_ok();
+            }
+            room.then_some(v)
+        } else {
+            None
+        };
         let hcq_max = match (&hc_dq, &hc_uq4, &hc_dqw, &hc_uqw4) {
             (Some(a), Some(b), Some(cq), Some(d)) => family(&[a.as_slice(), b.as_slice(), cq.as_slice(), d.as_slice()].concat()),
             _ => 0,
@@ -506,6 +558,11 @@ impl QSmall {
             hc_uqw4,
             hc_dqh,
             hc_uqh4,
+            hc_nd,
+            hc_uf,
+            hc_ndh,
+            hc_ufh,
+            qsa_win,
             exp_gu,
             exp_gu2,
             exp_d,
@@ -514,6 +571,9 @@ impl QSmall {
             exp_d5,
             exp_gu6,
             exp_d6,
+            exp_gu7,
+            exp_d7,
+            route_units2,
             exp_gu8,
             exp_d8,
             tube_gu,
@@ -769,18 +829,57 @@ fn hc_tc() -> bool {
     *V.get_or_init(|| tc_switch("CMF_QWEN_HC_TC"))
 }
 
+/// The most rows of a window whose mix takes two launches (`q4_hc_nd*`, `q4_hc_uf*`): at 2 rows 7.3 -> 5.6 us beside
+/// three launches, at 4 10.3 -> 8.9, at 8 10.2 -> 12.3 (RTX PRO 6000 Blackwell), so wider ones keep the three.
+const HC2_ROWS: usize = 4;
+
+/// The fewest rows of a window whose two launches take half a stream's columns a block (`q4_hc_ndh*`, `q4_hc_ufh*`):
+/// at 4 rows 8.8 -> 5.3 us, at 8 rows 10.7 (three launches) -> 8.8, at 2 no better than whole streams.
+const HC2_HALVES: usize = 3;
+
+/// `CMF_QWEN_HC2_HALVES=0`: the wider windows' mix without them.
+fn hc2_halves() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_default_on("CMF_QWEN_HC2_HALVES"))
+}
+
+/// `CMF_QWEN_EXP_ALL`: the experts' gate and up and down with all of a block's reads in flight together (`q4_exp_gu7`,
+/// `q4_exp_d7`), for experts of 2048 x 512 on the f16 tensor cores; by default on Blackwell.
+fn exp_all() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| {
+        tc_switch("CMF_QWEN_EXP_ALL") && nv_tc_f16() && exp_act16_on() && exp_x16_on() && nv_fast_deq_on() && !nv_tc_xs() && exp_tc_tiles() == (1, 4)
+    })
+}
+
+/// The fewest rows of a window whose gate and up go that way: at 2 the plain kernel already fills the bus.
+const EXP_ALL_ROWS: usize = 3;
+
+/// `CMF_QWEN_ROUTE2`: the router's choice and the unit list in one launch of their own that works on the logits
+/// (`q4_route_units2`); by default on Blackwell.
+fn route2() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| tc_switch("CMF_QWEN_ROUTE2"))
+}
+
+/// `CMF_QWEN_HC2`: those two launches; by default where `hc_tc` is on by default (Blackwell).
+fn hc2() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| tc_switch("CMF_QWEN_HC2"))
+}
+
 /// The column chunk of `q4_hc_dqh*`: a block's 16 rows over 1024 columns, its warps two 64-column steps each.
 const HC_TC_CW: usize = 1024;
 
 /// Rows a block of `q4_mvh*` takes of a q8_2f job: 16 rows a warp, the 8 warps of a block over 128 rows of a large
 /// matrix down to 16 rows (and the columns split 8 ways) of a small one, so that a launch has blocks for the card.
 /// A V100 has 80 multiprocessors for them and does best with 32 rows of any large matrix (12288 x 2048: 45.0 -> 40.2
-/// us against 64 rows, 40.6 with 16; 4096 x 2048: 18.1 us, 20.1 with 16).
+/// us against 64 rows, 40.6 with 16; 4096 x 2048: 18.1 us, 20.1 with 16). So does an RTX PRO 6000 Blackwell with its
+/// 188 (12288 x 2048: 20.2 -> 18.2 us at 2 input rows, 22.5 -> 19.1 at 8).
 fn mvh_rpb(rows: usize, volta: bool) -> usize {
     match rows {
         r if volta && r >= 4096 => 32,
         r if r >= 16384 => 128,
-        r if r >= 8192 => 64,
         r if r >= 4096 => 32,
         _ => 16,
     }
@@ -1207,6 +1306,26 @@ fn qsa_graph_on() -> bool {
     *V.get_or_init(|| prec().0 == Gemm::Half && env_default_on("CMF_QWEN_QSA_GRAPH"))
 }
 
+/// The most index blocks a captured window looks through (131,072 positions).
+const QSA_BLOCKS: usize = 32768;
+
+/// The shared memory of a `q4_qsa_win*` block: 32 positions of keys and of values (heads of 256), and the weights of four
+/// rows' eight query heads.
+const QSA_WIN_SMEM: usize = 2 * 32 * 256 * 4 + 4 * 8 * 32 * 4;
+
+/// `CMF_QWEN_QSA_WIN=0`: a decode window's attention a row at a time (`q4_qsa_dec_part_g`) instead of its rows together
+/// (`q4_qsa_win*`): at 2,040 positions 41.6 -> 9.7 us a layer for 2 rows, 49.5 -> 20.5 for 8 (RTX PRO 6000 Blackwell).
+fn qsa_win_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_default_on("CMF_QWEN_QSA_WIN"))
+}
+
+/// `CMF_QWEN_QSA_LONG=0`: past the index budget (2,051 positions) a window's attention leaves the graph again.
+fn qsa_long_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_default_on("CMF_QWEN_QSA_LONG"))
+}
+
 /// `CMF_QWEN_MULTI_DFLASH=0`: keep DFlash 2 limited to single-GPU stacks (multi-GPU stacks fall back to MTP).
 pub(crate) fn multi_dflash_on() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
@@ -1398,12 +1517,24 @@ fn cpu_expert_rows(moe: &MoeFfn, miss: &[usize], by_expert: &[Vec<usize>], kk: u
     true
 }
 
+/// The block drafter's drafts drawn from its own shares instead of the best of each row: `sharp` is one over the
+/// temperature of the draw, `at` a number of [0, 1) for each row. A draft that was drawn from shares `q` stands with
+/// the chance min(1, p / q) where the model's own are `p`, and what is drawn in its place comes from what `p` has over
+/// `q` (`sampler::sample_beside`): the answer is distributed as the model's, and more drafts stand than when the best
+/// one has to be the model's own draw.
+pub(crate) struct DraftDraw {
+    pub sharp: f32,
+    pub at: [f32; SMALL_ROWS],
+}
+
 /// How many of the first token ids the draft chooses among. `CMF_QWEN_DRAFT_VOCAB=<n>` fixes it (0 = all). By
-/// default it adapts: the first 65 536 ids (the draft's vocabulary matvec reads a quarter of the head) while at
+/// default it adapts: the first 98 304 ids (the draft's vocabulary matvec reads two fifths of the head) while at
 /// most 10 % of the recent tokens lie beyond them (English prose and code: 3-5 %), all ids otherwise (text whose
 /// tokens sit high in the vocabulary, Cyrillic or CJK, would never be drafted right).
 fn draft_vocab(recent: &[u32], vocab: usize) -> usize {
-    const PREFIX: usize = 65536;
+    // (Qwen4-35B-A3B's answers of 1000 tokens on databases: 5.5 % of the tokens lie between 65 536 and 98 304, a name of
+    // the text's subject most of them, and 0.4 % above; a round wrote 6 % more tokens with them than without)
+    const PREFIX: usize = 98304;
     static V: OnceLock<Option<usize>> = OnceLock::new();
     if let Some(n) = *V.get_or_init(|| std::env::var("CMF_QWEN_DRAFT_VOCAB").ok().and_then(|v| v.trim().parse().ok())) {
         return n;
@@ -2457,6 +2588,9 @@ struct Scratch {
     gb: Buf,
     kraw: Buf,
     qsa_pos: Buf,
+    /// The index blocks a window past the budget keeps: bits a row (`q4_idx_bits*`), then the rows' blocks together
+    /// (`q4_idx_union_g`).
+    qsa_keep: Buf,
     iq: Buf,
     sbuf: Buf,
     sc: Buf,
@@ -4974,6 +5108,60 @@ impl Drop for RowsPin {
     }
 }
 
+/// Values of a row that come down at the most, and the parts its sum comes in (`q4_rows_top`).
+const TOP_CAP: usize = 256;
+const TOP_PARTS: usize = 64;
+
+/// What a sampled round's draws need to know before the window's rows are cut on the card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TopAsk {
+    pub temperature: f32,
+    /// Tokens that may not be drawn, -1 behind the last.
+    pub bar: [i32; 4],
+}
+
+/// A row's end of `q4_rows_top` (`RowTopOut` there).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TopRow {
+    count: u64,
+    lmax: f32,
+    bar: [f32; 4],
+    pad: u32,
+    sum: [f32; TOP_PARTS],
+    id: [i32; TOP_CAP],
+    val: [f32; TOP_CAP],
+}
+
+/// The few values of a window's rows that a sampler draws from, found on the card (`q4_rows_top`): 2.4 KB a row beside
+/// the 1 MB of the row, and no pass over the vocabulary on the host. A row whose cut lies deeper is fetched whole.
+struct RowsTop {
+    dev: Buf,
+    pin: Pinned,
+    /// Rows of the last window here (0: none), and what they were cut for.
+    n: usize,
+    ask: TopAsk,
+    /// Counts the launches (`tag`).
+    tag: u32,
+    /// How far below its largest a row's values are taken, in temperatures.
+    deep: f32,
+}
+
+impl RowsTop {
+    fn new() -> Option<Self> {
+        let bytes = ROWS_KEPT * std::mem::size_of::<TopRow>();
+        let dev = Buf::direct(bytes).ok()?;
+        unsafe { cu::memset_d8_sync(dev.ptr, 0, bytes) }.ok()?;
+        Some(Self { dev, pin: Pinned::new(bytes)?, n: 0, ask: TopAsk { temperature: 1.0, bar: [-1; 4] }, tag: 0, deep: 8.0 })
+    }
+}
+
+/// `CMF_QWEN_ROWS_TOP=0`: a sampled round draws from whole rows.
+fn rows_top_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_default_on("CMF_QWEN_ROWS_TOP"))
+}
+
 /// `CMF_QWEN_ROWS_AHEAD=0`: a sampled round fetches its rows one by one, as it draws.
 fn rows_ahead_on() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
@@ -5223,6 +5411,9 @@ struct Seg {
     rows_pin: Option<RowsPin>,
     /// The next window's rows are drawn from on the host: send them down as soon as the head is through.
     want_rows: bool,
+    /// The same rows cut to what a draw needs, and what the next window's draws ask for (`None`: whole rows).
+    rows_top: Option<RowsTop>,
+    want_top: Option<TopAsk>,
     /// Slot index in `s.ple_all` for each layer that carries PLE weights.
     ple_slot: Vec<Option<usize>>,
     /// Elements per layer slot in `s.ple_all` (`SMALL_ROWS * pin_max`).
@@ -5573,7 +5764,8 @@ impl Seg {
             hcp: {
                 let cw0 = if hc_q8() { hcq_cw(&tune).min(tune.cw) } else { tune.cw };
                 let cw_min = if hc_q8() && hc_tc() { cw0.min(HC_TC_CW) } else { cw0 }.min(d.w);
-                b.buf(d.w.div_ceil(cw_min) * n.min(SMALL_ROWS) * r_max * 4)?
+                // (and the norms and inject weights behind the parts of `hc_mix_two`)
+                b.buf((d.w.div_ceil(cw_min) * r_max + 4 * d.hc) * n.min(SMALL_ROWS) * 4)?
             },
             iw: b.buf(n * d.hc * 4)?,
             tick: b.zeroed(1024)?,
@@ -5590,6 +5782,7 @@ impl Seg {
             gb: b.buf(n * 2 * d.nv * 4)?,
             kraw: b.buf(n * d.kvh * d.hd * 4)?,
             qsa_pos: b.buf(16)?,
+            qsa_keep: b.buf(QSA_BLOCKS / 8 * SMALL_ROWS + (QSA_BLOCKS + 1) * 4)?,
             iq: b.buf(n * d.ih * d.idim * 4)?,
             sbuf: b.buf(sbuf_b)?,
             sc: b.buf(ds_b / d.ih + 4096)?,
@@ -6130,6 +6323,8 @@ impl Seg {
             ids_pin,
             rows_pin: None,
             want_rows: false,
+            rows_top: None,
+            want_top: None,
             ple_slot,
             ple_stride: SMALL_ROWS * pin_max,
             teacher,
@@ -7304,9 +7499,20 @@ impl Dev {
 
     /// Up to `kmax` drafts of the block drafter after `anchor` (the token at `pos`, its embedding row `emb`) and each
     /// one's share of its row's candidates. `recent`: the last accepted tokens (`draft_vocab`). `Ok(false)`: its
-    /// context does not reach `pos`.
+    /// context does not reach `pos`. `draw`: see `DraftDraw`; `dist` stays empty where the best candidates were taken.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn flash_draft(&mut self, anchor: u32, emb: &[f32], pos: usize, kmax: usize, recent: &[u32], out: &mut Vec<u32>, conf: &mut Vec<f32>) -> Res<bool> {
+    pub(crate) fn flash_draft(
+        &mut self,
+        anchor: u32,
+        emb: &[f32],
+        pos: usize,
+        kmax: usize,
+        recent: &[u32],
+        draw: Option<&DraftDraw>,
+        out: &mut Vec<u32>,
+        conf: &mut Vec<f32>,
+        dist: &mut Vec<crate::sampler::Sparse>,
+    ) -> Res<bool> {
         let Seg { k, flash, lm, pos: at, .. } = self.last_mut();
         let (Some(f), Some(lm)) = (flash.as_mut(), lm.as_ref()) else { return Ok(false) };
         if *at != pos {
@@ -7315,7 +7521,7 @@ impl Dev {
         super::on_card(k.c, || {
             let _st = k.c.st.lock().unwrap();
             k.c.current()?;
-            k.flash_draft(f, lm, anchor, emb, pos, kmax, recent, out, conf)
+            k.flash_draft(f, lm, anchor, emb, pos, kmax, recent, draw, out, conf, dist)
         })
     }
 
@@ -7738,9 +7944,48 @@ impl Dev {
 
     /// Whether the next window's rows are drawn from on the host (`window_row`): they then start their way down
     /// with the window.
-    pub(crate) fn rows_ahead(&mut self, on: bool) {
+    pub(crate) fn rows_ahead(&mut self, on: bool, top: Option<TopAsk>) {
         if let Some(seg) = self.segs.last_mut() {
             seg.want_rows = on && rows_ahead_on();
+            seg.want_top = top.filter(|t| on && rows_top_on() && t.temperature > 0.0 && seg.k.d.vocab.is_multiple_of(4 * TOP_PARTS));
+        }
+    }
+
+    /// Row `r` of the window `spec` ran as far as a draw needs it: its values from some depth up in `cand` (any order,
+    /// no barred ones), the largest and the sum of exp((x - largest) / t) over the row. `None`: only the whole row
+    /// (`window_row`) will do.
+    pub(crate) fn window_top(&mut self, r: usize, cand: &mut Vec<(u32, f32)>) -> Option<(f32, f32)> {
+        let seg = self.segs.last_mut()?;
+        let n = seg.pending?.1;
+        let rt = seg.rows_top.as_mut().filter(|t| t.n == n && r < n)?;
+        // SAFETY: the block holds `ROWS_KEPT` rows, the first `n` came down with the window's ids; the next window that
+        // writes them needs `&mut self`
+        let row = unsafe { &*(rt.pin.ptr as *const TopRow).add(r) };
+        let found = if (row.count >> 32) as u32 == rt.tag { row.count as u32 as usize } else { 0 };
+        if found > TOP_CAP {
+            // a flat row: the next ones less deep
+            rt.deep = (rt.deep * 0.85).max(3.0);
+            return None;
+        }
+        if found == 0 || !row.lmax.is_finite() {
+            return None;
+        }
+        let barred = |id: i32| rt.ask.bar.contains(&id);
+        let mut sum: f64 = row.sum.iter().map(|&s| s as f64).sum();
+        for v in row.bar.iter().filter(|v| v.is_finite()) {
+            sum -= ((v - row.lmax) as f64 / rt.ask.temperature as f64).exp();
+        }
+        cand.clear();
+        cand.extend(row.id[..found].iter().zip(&row.val[..found]).filter(|c| !barred(*c.0)).map(|(&i, &v)| (i as u32, v)));
+        // the largest is a barred token: what is left has another one
+        let there = cand.iter().any(|c| c.1 == row.lmax);
+        (there && sum > 0.0).then_some((row.lmax, sum as f32))
+    }
+
+    /// A draw did not find its row's cut among `window_top`'s values: the next windows take more of them.
+    pub(crate) fn top_short(&mut self) {
+        if let Some(rt) = self.segs.last_mut().and_then(|s| s.rows_top.as_mut()) {
+            rt.deep = (rt.deep * 1.2).min(14.0);
         }
     }
 
@@ -8235,6 +8480,9 @@ impl Core {
     fn hc_mix_inj(&self, hc: &Hc, hyper: u64, n: usize, inj: bool) -> Res<()> {
         let (d, s) = (&self.d, &self.s);
         let nh = if hc_skip_h() && !self.range && self.hc_small_will_fit(hc, n) { 0u64 } else { s.normed_h.ptr };
+        if nh == 0 && self.hc_mix_two(hc, hyper, n, inj)? {
+            return Ok(());
+        }
         // one float4 a thread: rows of up to 4096 values, aligned (CMF_QWEN_GRMS4=0 keeps the 256-thread kernels)
         let t4 = d.h.div_ceil(4).next_multiple_of(32);
         if d.h.is_multiple_of(4) && t4 <= 1024 && grms4() {
@@ -8444,6 +8692,51 @@ impl Core {
         }
     }
 
+    /// The mix of a window with its norm and the inject before it in two launches (`q4_hc_nd*`, `q4_hc_uf*`, and from
+    /// `HC2_HALVES` rows on `q4_hc_ndh*`, `q4_hc_ufh*`), the streams updated by the second; false where the shapes are not those kernels'.
+    fn hc_mix_two(&self, hc: &Hc, hyper: u64, n: usize, inj: bool) -> Res<bool> {
+        let (d, s) = (&self.d, &self.s);
+        let sm = &self.q.sm;
+        let (Some(nd), Some(uf)) = (&sm.hc_nd, &sm.hc_uf) else { return Ok(false) };
+        let HcW::Q8 { down, up, inj: rows } = &hc.w else { return Ok(false) };
+        let half = if (HC2_HALVES..=SMALL_ROWS).contains(&n) && hc.lr == 256 && (2 * d.hc * n * hc.r + 3 * d.hc * n) * 4 <= s.hcp.bytes {
+            sm.hc_ndh.as_ref().zip(sm.hc_ufh.as_ref())
+        } else {
+            None
+        };
+        let fits = (n <= HC2_ROWS || half.is_some())
+            && self.small(n)
+            && self.hi != 0
+            && arch_num(self.c) >= 90
+            && (d.hc, d.h, d.w) == (4, 2048, 8192)
+            && hc.lr.is_multiple_of(64)
+            && (64..=320).contains(&hc.lr)
+            && (hc.r == hc.lr || hc.r == hc.lr + d.hc)
+            && rows.is_some() == (hc.r > hc.lr)
+            && (d.hc * n * hc.r + 2 * d.hc * n) * 4 <= s.hcp.bytes;
+        if !fits {
+            return Ok(false);
+        }
+        let blk = if inj { s.blk.ptr } else { 0u64 };
+        let tiles = hc.lr / 16 + usize::from(hc.r > hc.lr);
+        if let Some((nd, uf)) = half {
+            go!(self.c, nd[n - 1], (tiles as u32, 2 * d.hc as u32), 256;
+                down.w.ptr, down.aux0(), down.aux1(), rows.as_ref().map_or(0u64, |b| b.ptr), hyper, blk, s.iw.ptr, hc.norm.ptr,
+                s.hcp.ptr, hc.r as i32, hc.lr as i32, d.w as i32, d.h as i32, d.eps as f32);
+            go!(self.c, uf[n - 1], ((d.h / 16) as u32, 1), 256;
+                up.w.ptr, up.aux0(), up.aux1(), s.hcp.ptr, hyper, blk, hc.norm.ptr, s.iw.ptr, s.folded.ptr,
+                self.small_folded_h_ptr(n), d.h as i32, hc.lr as i32, hc.r as i32, self.hi, d.eps as f32);
+            return Ok(true);
+        }
+        go!(self.c, nd[n - 1], (tiles as u32, d.hc as u32), 256;
+            down.w.ptr, down.aux0(), down.aux1(), rows.as_ref().map_or(0u64, |b| b.ptr), hyper, blk, s.iw.ptr, hc.norm.ptr,
+            s.hcp.ptr, hc.r as i32, hc.lr as i32, d.w as i32, d.h as i32, d.eps as f32);
+        go!(self.c, uf[n - 1], ((d.h / 16) as u32, 1), 256;
+            up.w.ptr, up.aux0(), up.aux1(), s.hcp.ptr, hyper, blk, hc.norm.ptr, s.iw.ptr, s.folded.ptr,
+            self.small_folded_h_ptr(n), d.h as i32, hc.lr as i32, hc.r as i32, self.hi);
+        Ok(true)
+    }
+
     /// The mix on q8 rows (`CMF_QWEN_HC_Q8=1`), after the norm: up to `SMALL_ROWS` rows in two launches
     /// (`q4_hc_dq*`, then the four-stream fold `q4_hc_uq4_*`; the head's mix, which has no inject rows, too). A
     /// prompt chunk, or a shape those kernels refuse, expands the rows into the scratch plane (the inject rows
@@ -8629,6 +8922,11 @@ impl Core {
             && (!nv_tc_xs() || unit_rows() * d.h.max(d.inter) * 2 <= (48 << 10))
     }
 
+    /// Whether the experts have the shape of `exp_all`'s kernels.
+    fn exp_all_fits(&self) -> bool {
+        exp_all() && arch_num(self.c) >= 90 && self.hi != 0 && (self.d.h, self.d.inter) == (2048, 512)
+    }
+
     /// Gate and up of `nu` units (`s.folded` -> `s.g`).
     fn exp_gate_up(&self, nu: usize, gsh: usize, meta: u64) -> Res<()> {
         self.exp_gate_up_at(0, nu, gsh, meta)
@@ -8640,9 +8938,11 @@ impl Core {
         let g_p = s.g.ptr + (base_u * unit_rows() * d.inter * 4) as u64;
         if self.exp_tc_on() {
             let x_p = if nv_tc_f16() && exp_x16_on() && self.hi != 0 { s.folded_h.ptr } else { s.folded.ptr };
+            // (a unit list has room for every pick of the window: its length tells the rows)
+            let all = self.exp_all_fits() && nu > (EXP_ALL_ROWS - 1) * 8 + 1;
             return unsafe {
                 c.launch(
-                    self.q.sm.exp_gu6,
+                    if all { self.q.sm.exp_gu7 } else { self.q.sm.exp_gu6 },
                     ((d.inter / exp_tc_grows()) as u32, nu as u32),
                     256,
                     if nv_tc_xs() { unit_rows() * d.h * 2 } else { 0 },
@@ -8687,7 +8987,7 @@ impl Core {
         if self.exp_tc_on() {
             return unsafe {
                 c.launch(
-                    sm.exp_d6,
+                    if self.exp_all_fits() { sm.exp_d7 } else { sm.exp_d6 },
                     ((d.h / exp_tc_drows()) as u32, nu as u32),
                     256,
                     if nv_tc_xs() { unit_rows() * d.inter * 2 } else { 0 },
@@ -9265,16 +9565,44 @@ impl Core {
         Ok(grown)
     }
 
-    /// Graph-capturable dense causal QSA pass reading `pos0` from `s.qsa_pos`.
-    fn qsa_graph(&self, a: &QsaW, n: usize) -> Res<()> {
+    /// The slices of a window of `n` rows in `q4_qsa_win*`: eight index blocks each and one for its unfinished end, for every
+    /// block the rows can keep out of `cap`. None where the shapes are not those kernels' or the slices have no room.
+    fn qsa_slices(&self, n: usize, cap: Option<usize>) -> Option<usize> {
+        let d = &self.d;
+        let ks = cap.map_or(d.keep, |c| c.min(n * d.keep)).div_ceil(8) + 1;
+        (self.q.sm.qsa_win.is_some()
+            && (d.kvh, d.groups, d.hd, d.cr) == (2, 8, 256, 4)
+            && ks <= 1024
+            && n * d.nh * ks * (2 + d.hd) * 4 <= self.sbuf)
+            .then_some(ks)
+    }
+
+    /// The bucket of index blocks a captured window that ends at `end` is made for, when its attention can look
+    /// through the indexer inside the graph (`q4_idx_score_g`, `q4_idx_bits*`, `q4_idx_union_g`, `q4_qsa_win*`).
+    fn qsa_long(&self, end: usize, n: usize) -> Option<usize> {
+        let (d, s) = (&self.d, &self.s);
+        let cap = (end / d.cr + 1).next_power_of_two().max(1024);
+        (qsa_long_on()
+            && (d.ih, d.idim) == (4, 128)
+            && cap <= QSA_BLOCKS
+            && n * cap * 4 <= s.sc.bytes
+            && n * d.ih * d.idim * 4 <= s.mix.bytes
+            && self.qsa_slices(n, Some(cap)).is_some())
+        .then_some(cap)
+    }
+
+    /// Graph-capturable QSA pass reading `pos0` from `s.qsa_pos`: every position (dense causal), or with `long` the
+    /// blocks the indexer keeps out of that many.
+    fn qsa_graph(&self, a: &QsaW, n: usize, long: Option<usize>) -> Res<()> {
         let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
         let (kv, qi) = (d.kvh * d.hd, d.ih * d.idim);
         let (Some(mq), Some(mk), Some(mv), Some(mi), Some(mo)) = (a.q.mv(), a.k.mv(), a.v.mv(), a.iqk.mv(), a.o.mv()) else {
             return Err("qwen4 cuda: qsa_graph requires small mv matrices".into());
         };
         let ik = SOp::rows_of(mi, qi, d.idim, s.qo.ptr);
-        let ops = [SOp::mat(mq, s.s1.ptr), SOp::mat(mk, s.kraw.ptr), SOp::mat(mv, s.z.ptr), ik];
-        self.mvb(&ops, s.folded.ptr, d.h, d.h, n)?;
+        let iq = SOp::rows_of(mi, 0, qi, s.mix.ptr);
+        let ops = [SOp::mat(mq, s.s1.ptr), SOp::mat(mk, s.kraw.ptr), SOp::mat(mv, s.z.ptr), ik, iq];
+        self.mvb(&ops[..if long.is_some() { 5 } else { 4 }], s.folded.ptr, d.h, d.h, n)?;
         go!(c, q.qsa_scatter_g, (blocks(n * (kv + d.idim)), 1), 256;
             s.z.ptr, s.qo.ptr, a.vals.ptr, a.ikraw.ptr, s.qsa_pos.ptr, n as i32, kv as i32, d.idim as i32);
         go!(c, q.norm_rope_g, ((n * d.nh) as u32, 1), d.hd.next_power_of_two() as u32;
@@ -9288,6 +9616,42 @@ impl Core {
         go!(c, q.qsa_bkey_g, ((n / d.cr + 1) as u32, 1), d.idim.next_power_of_two() as u32;
             a.ikraw.ptr, a.bkey.ptr, a.ik_norm.ptr, self.invf.ptr, d.idim as i32, d.rot as i32, d.nfreq as i32,
             s.qsa_pos.ptr, n as i32, d.cr as i32, d.eps, self.mpos.ptr, self.msec);
+        let kept = s.qsa_keep.ptr + (n * long.unwrap_or(0) / 8) as u64;
+        if let Some(cap) = long {
+            go!(c, q.norm_rope_g, ((n * d.ih) as u32, 1), d.idim.next_power_of_two() as u32;
+                s.mix.ptr, s.iq.ptr, a.iq_norm.ptr, self.invf.ptr, d.ih as i32, d.idim as i32,
+                qi as u64, d.idim as u64, qi as u64, d.idim as u64, d.ih as i32, 0u64,
+                d.rot as i32, d.nfreq as i32, s.qsa_pos.ptr, 0u64, 1i32, 1i32, d.eps, self.mpos.ptr, self.msec);
+            go!(c, q.idx_score_g, ((cap / 16) as u32, 1), 64;
+                s.iq.ptr, a.bkey.ptr, s.sc.ptr, s.qsa_pos.ptr, n as i32, d.cr as i32, cap as i32, 1.0 / (d.idim as f32).sqrt());
+            let (bits, th) = if cap <= 8192 { (q.idx_bits8, 512) } else { (q.idx_bits32, 1024) };
+            go!(c, bits, (n as u32, 1), th;
+                s.sc.ptr, s.qsa_keep.ptr, s.qsa_pos.ptr, d.cr as i32, d.keep as i32, cap as i32);
+            go!(c, q.idx_union_g, (1u32, 1), 256;
+                s.qsa_keep.ptr, kept, s.qsa_pos.ptr, n as i32, (cap / 32) as i32);
+        }
+        if let (Some(win), Some(ks)) = (&self.q.sm.qsa_win, self.qsa_slices(n, long)) {
+            // the slices' maxima and sums, then their outputs
+            let (part_ml, part_o) = (s.sbuf.ptr, s.sbuf.ptr + (n * d.nh * ks * 8) as u64);
+            let (ent, bits) = if long.is_some() { (kept, s.qsa_keep.ptr) } else { (0u64, 0u64) };
+            unsafe {
+                c.launch(win[n.min(4) - 1], ((d.kvh * n.div_ceil(4)) as u32, ks as u32), 256, QSA_WIN_SMEM,
+                    kargs!(s.qq.ptr, a.keys.ptr, a.vals.ptr, ent, bits, part_ml, part_o, s.qsa_pos.ptr, n as i32,
+                           (long.unwrap_or(0) / 32) as i32, ks as i32, 1.0 / (d.hd as f32).sqrt()))
+            }?;
+            go!(c, q.qsa_wsum, ((n * d.nh) as u32, 1), 256; part_ml, part_o, s.qo.ptr, ent, s.qsa_pos.ptr, ks as i32);
+        } else {
+            self.qsa_rows(a, n)?;
+        }
+        go!(c, q.qsa_merge, (blocks(n * d.nh * d.hd), 1), 256;
+            s.qo.ptr, s.s1.ptr, s.ofh.ptr, n as i32, d.nh as i32, d.groups as i32, d.hd as i32, 0i32);
+        self.mvb(&[SOp::mat(mo, s.blk.ptr)], s.ofh.ptr, d.nh * d.hd, d.nh * d.hd, n)
+    }
+
+    /// The same window's dense causal attention a row at a time (`q4_qsa_dec_part_g`): `s.qq` to `s.qo`.
+    fn qsa_rows(&self, a: &QsaW, n: usize) -> Res<()> {
+        let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
+        let kv = d.kvh * d.hd;
         let mut ks = qsa_ks();
         while ks > 1 {
             let ml_b = (d.kvh * n * d.groups * ks * 8).next_multiple_of(64);
@@ -9328,9 +9692,7 @@ impl Core {
             go!(c, q.qsa_dec_sum, ((d.kvh * n * d.groups) as u32, 1), (d.hd / 4) as u32;
                 part_ml, part_o, s.qo.ptr, n as i32, d.kvh as i32, d.groups as i32, d.hd as i32, ks as i32);
         }
-        go!(c, q.qsa_merge, (blocks(n * d.nh * d.hd), 1), 256;
-            s.qo.ptr, s.s1.ptr, s.ofh.ptr, n as i32, d.nh as i32, d.groups as i32, d.hd as i32, 0i32);
-        self.mvb(&[SOp::mat(mo, s.blk.ptr)], s.ofh.ptr, d.nh * d.hd, d.nh * d.hd, n)
+        Ok(())
     }
 
     /// The n-gram side input of a layer, added to `hyper`; `rows[token]` are
@@ -9487,7 +9849,20 @@ impl Core {
                     lw.shared.as_ref().map_or(0u64, |b| b.ptr)
                 };
                 if small && router_units_on() && lw.router.kind == 17 && d.h.is_multiple_of(8) {
-                    if fused_route && s.tick.bytes >= 4 {
+                    if fused_route && topk == 8 && route2() {
+                        unsafe {
+                            c.launch(
+                                sm.router_f16_4r[n - 1],
+                                (lw.r.div_ceil(4) as u32, 1),
+                                256,
+                                0,
+                                kargs!(lw.router.buf.ptr, s.folded.ptr, s.logits.ptr, lw.r as i32, d.h as i32),
+                            )
+                        }?;
+                        go!(c, sm.route_units2, (1u32, 1), 256;
+                            s.logits.ptr, s.picks.ptr, s.wts.ptr, mask_p, tbl_p, shared_at, s.slots.ptr, refs_at,
+                            n as i32, lw.ne as i32, lw.r as i32, self.tail, kk as i32, nu as i32, nsh as i32, s.units_meta.ptr);
+                    } else if fused_route && s.tick.bytes >= 4 {
                         unsafe {
                             c.launch(
                                 self.q.sm.router_units_f16[n - 1],
@@ -12152,7 +12527,7 @@ impl Seg {
     /// then go on with its next part.
     #[allow(clippy::too_many_arguments)]
     fn run(&mut self, layers: &[Layer], input: In, ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, hold: bool, out: Out, taken: Option<&dyn Fn()>, tap_slot: usize) -> Res<()> {
-        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, l0, flash, tap_tx, tap_rx, launch_ms, lat, done_ev, head_ev, logits_pin, ids_pin, rows_pin, want_rows, ple_slot, ple_stride, graphs, lean_rows, teacher, sched, lp, .. } =
+        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, l0, flash, tap_tx, tap_rx, launch_ms, lat, done_ev, head_ev, logits_pin, ids_pin, rows_pin, want_rows, rows_top, want_top, ple_slot, ple_stride, graphs, lean_rows, teacher, sched, lp, .. } =
             self;
         let t_run = Instant::now();
         let k = &*k;
@@ -12239,6 +12614,9 @@ impl Seg {
         if let Some(rp) = rows_pin.as_mut() {
             rp.n = 0;
         }
+        if let Some(rt) = rows_top.as_mut() {
+            rt.n = 0;
+        }
         if pending.take().is_some() {
             // a window nobody settled: its results are void
             for lw in lws.iter_mut() {
@@ -12300,6 +12678,7 @@ impl Seg {
                     && (!l.moe.has_tubes || tubes_lean)
                     && !matches!(&l.mix, Mix::Gdn(g) if g.qkv.q8().is_none() || g.z.q8().is_none() || g.out.q8().is_none())
             });
+        let qsa_long = if k.small(n) && pos0 + n >= (d.keep + 1) * d.cr { k.qsa_long(pos0 + n, n) } else { None };
         let qsa_fast = k.small(n)
             && !tr
             && !k.range
@@ -12308,7 +12687,7 @@ impl Seg {
             && d.hd <= 256
             && d.hd.is_multiple_of(32)
             && (d.kvh * d.hd).is_multiple_of(4)
-            && (pos0 + n) <= ((d.keep + 1) * d.cr - 1)
+            && (pos0 + n < (d.keep + 1) * d.cr || (graph && qsa_long.is_some()))
             && n * d.idim * 4 <= s.qo.bytes
             && n * d.kvh * d.hd * 4 <= s.z.bytes
             && lws.iter().all(|l| match &l.mix {
@@ -12329,7 +12708,7 @@ impl Seg {
             // the address table is current before a capture: its refresh is a pageable upload
             arena.refresh_table(c)?;
             if qsa_fast {
-                gr.sig.push((1u64 << 61) | 1);
+                gr.sig.push((1u64 << 61) | 1 | (qsa_long.unwrap_or(0) as u64) << 1);
             }
             if tile_in_graph {
                 gr.sig.push((1u64 << 60) | 1);
@@ -12536,7 +12915,7 @@ impl Seg {
                 Mix::Qsa(a) => {
                     if qsa_fast {
                         if gr.go(graphs)? {
-                            k.qsa_graph(a, n)?;
+                            k.qsa_graph(a, n, qsa_long)?;
                         }
                     } else {
                         // its launches depend on the position
@@ -12638,10 +13017,26 @@ impl Seg {
                 if n <= SMALL_ROWS && teacher.is_none() && !tr && k.prof.is_none() && let Some(pin) = ids_pin.as_ref() {
                     // SAFETY: `pin` is owned by `Seg`, holds `SMALL_ROWS * 4` pinned bytes, and `head_ev` is synchronized below before `ids` is read.
                     let dst = unsafe { std::slice::from_raw_parts_mut(pin.ptr as *mut i32, n) };
+                    if let Some(ask) = want_top.filter(|_| hold && n <= ROWS_KEPT) {
+                        if rows_top.is_none() {
+                            *rows_top = RowsTop::new();
+                        }
+                        if let Some(rt) = rows_top.as_mut() {
+                            rt.tag += 1;
+                            let (t, [b0, b1, b2, b3]) = (ask.temperature, ask.bar);
+                            go!(c, k.q.rows_top, (TOP_PARTS as u32, n as u32), 256;
+                                s.out.ptr, s.ids.ptr, rt.dev.ptr, d.vocab as i32, 1.0f32 / t, rt.deep * t, 30.0f32 * t, rt.tag, b0, b1, b2, b3);
+                            let bytes = n * std::mem::size_of::<TopRow>();
+                            // SAFETY: the block holds `ROWS_KEPT` rows; `head_ev` below is waited for before they are read
+                            let to = unsafe { std::slice::from_raw_parts_mut(rt.pin.ptr as *mut u8, bytes) };
+                            unsafe { cu::memcpy_dtoh_async(to, rt.dev.ptr, c.stream) }.map_err(derr)?;
+                            (rt.n, rt.ask) = (n, ask);
+                        }
+                    }
                     unsafe { cu::memcpy_dtoh_async(dst, s.ids.ptr, c.stream) }.map_err(derr)?;
                     unsafe { cu::event::record(*head_ev, c.stream) }.map_err(derr)?;
                     deferred_ids = Some(ids);
-                    if *want_rows && hold && n <= ROWS_KEPT {
+                    if *want_rows && hold && n <= ROWS_KEPT && rows_top.as_ref().is_none_or(|t| t.n == 0) {
                         if rows_pin.is_none() {
                             *rows_pin = RowsPin::new(d.vocab);
                         }

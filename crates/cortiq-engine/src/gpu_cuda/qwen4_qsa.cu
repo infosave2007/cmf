@@ -497,3 +497,435 @@ extern "C" __global__ void q4_qsa_dec_part_g(const float* __restrict__ qq, const
         if (d1 < hd) ((float4*)(op + 128))[lane] = o1;
     }
 }
+
+// ---------------------------------------------------------------- a decode window past the index budget, in a graph
+// The three passes read the position on the card, so a captured graph serves every step of a bucket of context
+// (`cap` index blocks): the scores of the complete blocks, the `keep` best of each row as bits, and the rows' blocks
+// together (`q4_idx_union_g`), which `q4_qsa_win<NB>` reads. n <= 8 rows.
+
+// sc[t][b] = inv * sum_h max(iq[t][h] . bkey[b], 0) for the 16 index blocks of a launch block; 64 threads, four a key.
+extern "C" __global__ void __launch_bounds__(64) q4_idx_score_g(const float* __restrict__ iq, const float* __restrict__ bkey,
+                                                                float* __restrict__ sc, const int* __restrict__ pos_p,
+                                                                int n, int cr, int cap, float inv)
+{
+    // four index heads of 128
+    __shared__ float4 q[8 * 4 * 32];
+    const int tid = threadIdx.x, part = tid & 3, b = 16 * (int)blockIdx.x + (tid >> 2);
+    const int nb = (pos_p[0] + n) / cr;
+    float4 k[8];
+#pragma unroll
+    for (int i = 0; i < 8; i++) k[i] = b < cap ? ((const float4*)(bkey + (u64)b * 128))[8 * part + i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    PDL_PRO();
+    if (16 * (int)blockIdx.x >= nb) return;
+    {
+        float4 v[16];
+#pragma unroll
+        for (int i = 0; i < 16; i++) if (i < 2 * n) v[i] = ((const float4*)iq)[64 * i + tid];
+#pragma unroll
+        for (int i = 0; i < 16; i++) if (i < 2 * n) q[64 * i + tid] = v[i];
+    }
+    __syncthreads();
+    for (int t = 0; t < n; t++) {
+        float a[4];
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+            const float4* qp = q + (t * 4 + h) * 32 + 8 * part;
+            float c[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const float4 u = qp[2 * i], w = qp[2 * i + 1];
+                c[i] = u.x * k[2 * i].x + u.y * k[2 * i].y + u.z * k[2 * i].z + u.w * k[2 * i].w
+                     + w.x * k[2 * i + 1].x + w.y * k[2 * i + 1].y + w.z * k[2 * i + 1].z + w.w * k[2 * i + 1].w;
+            }
+            a[h] = (c[0] + c[1]) + (c[2] + c[3]);
+        }
+#pragma unroll
+        for (int h = 0; h < 4; h++) { a[h] += __shfl_xor_sync(0xffffffffu, a[h], 1); a[h] += __shfl_xor_sync(0xffffffffu, a[h], 2); }
+        if (part == 0 && b < nb) sc[(u64)t * cap + b] = (fmaxf(a[0], 0.0f) + fmaxf(a[1], 0.0f) + fmaxf(a[2], 0.0f) + fmaxf(a[3], 0.0f)) * inv;
+    }
+}
+
+// bits[t][mwords]: the `keep` best complete blocks of row t, ties to the lower number (all of them when there are no more
+// than `keep`). Scores are >= 0, so their bits order as they do (+ 1 here: 0 stands for no block). A thread of the TH holds
+// cap / TH <= P of them in registers. The threshold is found by narrowing its range sixteen ways a pass with four-bit counters a
+// thread, sixteen-bit ones a warp, so there are no atomics; with 2048 scores three or four passes reach an exact split.
+template <int P, int TH>
+__device__ __forceinline__ void idx_bits_t(const float* __restrict__ sc, u32* __restrict__ bits, const int* __restrict__ pos_p,
+                                           int cr, int keep, int cap)
+{
+    __shared__ u32 cw[32][2], wc[3][8];
+    __shared__ u32 bm[1024];
+    __shared__ u32 lo, hi;
+    __shared__ int over, done;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, r = blockIdx.x, mw = cap >> 5;
+    const int complete = (pos_p[0] + r + 1) / cr, per = cap / TH, b0 = tid * per;
+    PDL_PRO();
+    u32* out = bits + (u64)r * mw;
+    if (complete <= keep) {
+        for (int i = tid; i < mw; i += TH) out[i] = (i + 1) * 32 <= complete ? 0xffffffffu : i * 32 < complete ? (1u << (complete - i * 32)) - 1u : 0u;
+        return;
+    }
+    const u32* row = (const u32*)(sc + (u64)r * cap);
+    u32 v[P];
+#pragma unroll
+    for (int k = 0; k < P; k++) v[k] = k < per && b0 + k < complete ? row[b0 + k] + 1u : 0u;
+    u32 mn = 0xffffffffu, mx = 0u;
+#pragma unroll
+    for (int k = 0; k < P; k++) { if (v[k]) mn = min(mn, v[k]); mx = max(mx, v[k]); }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) { mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, o)); mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, o)); }
+    for (int i = tid; i < mw; i += TH) bm[i] = 0u;
+    if (tid >= TH - 32) { cw[lane][0] = 0xffffffffu; cw[lane][1] = 0u; }
+    __syncthreads();
+    if (lane == 0) { cw[warp][0] = mn; cw[warp][1] = mx; }
+    if (tid < 8) wc[0][tid] = 0u;
+    __syncthreads();
+    if (warp == 0) {
+        mn = cw[lane][0]; mx = cw[lane][1];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) { mn = min(mn, __shfl_xor_sync(0xffffffffu, mn, o)); mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, o)); }
+        if (lane == 0) { lo = mn; hi = mx; }
+    }
+    __syncthreads();
+    // [l, h] holds the threshold, `ab` scores lie over h; ends with every score >= l kept, or l == h (ties)
+    u32 l = lo, h = hi;
+    int ab = 0, dn = 0, pass = 0;
+    while (!dn && l != h) {
+        const int top = 32 - __clz((int)(h - l)), sh = top > 4 ? top - 4 : 0;
+        u32 c[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+#pragma unroll
+        for (int g = 0; g < P; g += 8) {
+            u32 n0 = 0u, n1 = 0u;   // four bits a sixteenth: up to eight scores
+#pragma unroll
+            for (int k = g; k < g + 8 && k < P; k++) {
+                const bool in = v[k] >= l && v[k] <= h;
+                const u32 j = (v[k] - l) >> sh, one = in ? 1u << (4 * (j & 7)) : 0u;
+                if (j < 8u) n0 += one; else n1 += one;
+            }
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                c[i] += ((n0 >> (8 * i)) & 15u) | ((n0 >> (8 * i + 4)) & 15u) << 16;
+                c[4 + i] += ((n1 >> (8 * i)) & 15u) | ((n1 >> (8 * i + 4)) & 15u) << 16;
+            }
+        }
+        // eight sums over the warp: lane i ends with word i & 7's
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) {
+            const bool up = lane & o;
+#pragma unroll
+            for (int i = 0; i < o; i++) {
+                const u32 kp = up ? c[i + o] : c[i], sd = up ? c[i] : c[i + o];
+                c[i] = kp + __shfl_xor_sync(0xffffffffu, sd, o);
+            }
+        }
+        c[0] += __shfl_xor_sync(0xffffffffu, c[0], 8);
+        c[0] += __shfl_xor_sync(0xffffffffu, c[0], 16);
+        // the warps' sums meet in one of three sets of counters: this pass's, the next one's (cleared here), and the last
+        // one's, which a slower thread may still read
+        if (lane < 8) atomicAdd(&wc[pass % 3][lane], c[0]);
+        if (tid < 8) wc[(pass + 1) % 3][tid] = 0u;
+        __syncthreads();
+        if (warp == 0) {
+            // a lane a sixteenth, from the top: the first whose running count reaches `keep` holds the threshold
+            const int k = 15 - (lane & 15);
+            const int m = lane < 16 ? (int)((wc[pass % 3][k >> 1] >> (16 * (k & 1))) & 0xffffu) : 0;
+            int a = m;
+#pragma unroll
+            for (int o = 1; o < 16; o <<= 1) { const int t = __shfl_up_sync(0xffffffffu, a, o); if (lane >= o) a += t; }
+            const int bef = ab + a - m;
+            if (lane < 16 && bef < keep && ab + a >= keep) {
+                const u32 nl = l + ((u32)k << sh);
+                lo = nl; hi = min(h, nl + ((1u << sh) - 1u)); over = bef; done = ab + a == keep;
+            }
+        }
+        __syncthreads();
+        l = lo; h = hi; ab = over; dn = done;
+        __syncthreads();
+        pass++;
+    }
+    // at the threshold itself (ties) the first `keep - ab` of the row
+    int e = 0;
+    const int need = keep - ab;
+    if (!dn) {
+        int eq = 0;
+#pragma unroll
+        for (int k = 0; k < P; k++) eq += v[k] == l;
+        int ei = eq;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { const int t = __shfl_up_sync(0xffffffffu, ei, o); if (lane >= o) ei += t; }
+        e = ei - eq;
+        if (lane == 31) cw[warp][0] = (u32)ei;
+        __syncthreads();
+        for (int k = 0; k < warp; k++) e += (int)cw[k][0];
+    }
+    u32 acc = 0u;
+#pragma unroll
+    for (int k = 0; k < P; k++) {
+        bool take = v[k] > l || (dn && v[k] == l);
+        if (!dn && v[k] == l) take = e++ < need;
+        if (take) acc |= 1u << k;
+    }
+    // `per` divides 32: a thread's bits lie in one word
+    if (acc) atomicOr(&bm[b0 >> 5], acc << (b0 & 31));
+    __syncthreads();
+    for (int i = tid; i < mw; i += TH) out[i] = bm[i];
+}
+// up to 8,192 index blocks (32K positions), and up to 32,768
+extern "C" __global__ void __launch_bounds__(512) q4_idx_bits8(const float* __restrict__ sc, u32* __restrict__ bits,
+                                                                const int* __restrict__ pos_p, int cr, int keep, int cap)
+{ idx_bits_t<16, 512>(sc, bits, pos_p, cr, keep, cap); }
+extern "C" __global__ void __launch_bounds__(1024) q4_idx_bits32(const float* __restrict__ sc, u32* __restrict__ bits,
+                                                                 const int* __restrict__ pos_p, int cr, int keep, int cap)
+{ idx_bits_t<32, 1024>(sc, bits, pos_p, cr, keep, cap); }
+
+// The rows' kept blocks together: ent[0] entries `block | rows << 24` in ascending order, of the blocks complete before the
+// window's first row ends (the ones after are the last slice's). One block of 256 threads over `mwords` <= 1024 words.
+extern "C" __global__ void __launch_bounds__(256) q4_idx_union_g(const u32* __restrict__ bits, u32* __restrict__ ent,
+                                                                 const int* __restrict__ pos_p, int n, int mwords)
+{
+    __shared__ int off[8];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, per = (mwords + 255) / 256;
+    const int b0 = (pos_p[0] + 1) >> 2;
+    PDL_PRO();
+    u32 w[4][8], any[4] = {0u, 0u, 0u, 0u};
+    int c = 0;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int at = tid * per + i;
+        const bool on = i < per && at < mwords && at * 32 < b0;
+        const u32 keep = !on ? 0u : (at + 1) * 32 <= b0 ? 0xffffffffu : (1u << (b0 - at * 32)) - 1u;
+#pragma unroll
+        for (int t = 0; t < 8; t++) { w[i][t] = keep && t < n ? bits[(u64)t * mwords + at] & keep : 0u; any[i] |= w[i][t]; }
+        c += __popc(any[i]);
+    }
+    int s = c;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) { const int v = __shfl_up_sync(0xffffffffu, s, o); if (lane >= o) s += v; }
+    if (lane == 31) off[warp] = s;
+    __syncthreads();
+    int at = s - c, all = 0;
+#pragma unroll
+    for (int k = 0; k < 8; k++) { if (k < warp) at += off[k]; all += off[k]; }
+    if (tid == 0) ent[0] = (u32)all;
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+        for (u32 a = any[i]; a; a &= a - 1u) {
+            const int j = __ffs((int)a) - 1;
+            u32 m = 0u;
+#pragma unroll
+            for (int t = 0; t < 8; t++) m |= ((w[i][t] >> j) & 1u) << t;
+            ent[1 + at++] = (u32)((tid * per + i) * 32 + j) | m << 24;
+        }
+}
+
+// ---------------------------------------------------------------- a decode window's attention, its rows together
+// The rows of a window see nearly the same positions, so a launch block takes 32 positions of one key head for all of
+// them: keys and values are read once, all loads in flight, instead of once a row eight positions at a time.
+// `q4_qsa_win<NB>` writes each query head's running maximum, sum and output over its slice, `q4_qsa_wsum` joins them. A block
+// takes NB <= 4 rows, as many as its registers hold; a longer window is two groups of rows.
+// Entries: index blocks (4 positions) with a bit a row, `block | rows << 24`, `ent[0]` of them from `ent + 1` on; with no
+// `ent` every block complete before the window's first row ends, for all rows. Slice 0 takes what is left: the
+// positions from there to the window's end, each row up to its own (and in blocks completed inside the window only the
+// kept ones, by `bits`).
+template <int NB>
+__device__ __forceinline__ void qsa_win_t(const float* __restrict__ qq, const float* __restrict__ keys,
+                                          const float* __restrict__ vals, const u32* __restrict__ ent,
+                                          const u32* __restrict__ bits, float* __restrict__ part_ml,
+                                          float* __restrict__ part_o, const int* __restrict__ pos_p, int n, int mwords, int ks, float scale)
+{
+    // 8 groups (a warp each), heads of 256 (eight dims a lane), rows of 512 floats a position
+    // 32 positions of keys, of values, then the weights (`QSA_WIN_SMEM`)
+    extern __shared__ __align__(16) float4 sk[];
+    float4* sv = sk + 32 * 64;
+    float (*wt)[NB][32] = (float (*)[NB][32])(sv + 32 * 64);
+    __shared__ int ps[32];
+    __shared__ u32 vm[32];
+    const int tid = threadIdx.x, lane = tid & 31, g = tid >> 5, slice = blockIdx.y;
+    const int kh = blockIdx.x & 1, r0 = 4 * (int)(blockIdx.x >> 1), rn = min(NB, n - r0);
+    const int pos0 = pos_p[0], b0 = (pos0 + 1) >> 2;
+    const bool last = slice == 0;
+    float4 q[NB][2];
+    float4 kv[8], vv[8];
+    int np = 0;
+    #define QW_Q() \
+        _Pragma("unroll") for (int t = 0; t < NB; t++) { \
+            const float4* qp = (const float4*)(qq + (((u64)kh * n + r0 + t) * 8 + g) * 256) + 2 * lane; \
+            q[t][0] = t < rn ? qp[0] : make_float4(0.0f, 0.0f, 0.0f, 0.0f); q[t][1] = t < rn ? qp[1] : q[t][0]; }
+    // the eight float4s of keys and of values this thread brings in: position i / 64 of the slice, its float4 i % 64
+    #define QW_KV() \
+        _Pragma("unroll") for (int k = 0; k < 8; k++) { \
+            const int i = 256 * k + tid, j = i >> 6; \
+            if (j < np) { \
+                const u64 at = (u64)pp(j) * 128 + 64 * kh + (i & 63); \
+                kv[k] = ((const float4*)keys)[at]; vv[k] = ((const float4*)vals)[at]; } \
+            else { kv[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f); vv[k] = kv[k]; } }
+    if (ent && !last) {
+        QW_Q();
+        PDL_PRO();
+        const int ne = (int)ent[0], e0 = (slice - 1) * 8;
+        const int m = min(8, ne - e0);
+        if (m > 0) {
+            np = 4 * m;
+            u32 e[8];
+#pragma unroll
+            for (int j = 0; j < 8; j++) e[j] = j < m ? ent[1 + e0 + j] : 0u;
+            if (tid < 32) { ps[tid] = (int)(e[tid >> 2] & 0xffffffu) * 4 + (tid & 3); vm[tid] = (e[tid >> 2] >> 24) >> r0; }
+            auto pp = [&](int j) { return (int)(e[j >> 2] & 0xffffffu) * 4 + (j & 3); };
+            QW_KV();
+        }
+    } else {
+        const int p0 = last ? 4 * b0 : 32 * (slice - 1);
+        np = last ? pos0 + n - p0 : max(0, min(32, 4 * b0 - p0));
+        auto pp = [&](int j) { return p0 + j; };
+        if (np > 0) QW_KV();
+        PDL_PRO();
+        if (np > 0) QW_Q();
+        if (np > 0 && tid < 32) {
+            const int p = p0 + tid, b = p >> 2;
+            u32 m = 0u;
+#pragma unroll
+            for (int t = 0; t < NB; t++) {
+                const int at = pos0 + r0 + t;
+                bool see = t < rn && p <= at;
+                if (see && last && bits && b < (at + 1) >> 2) see = (bits[(u64)(r0 + t) * mwords + (b >> 5)] >> (b & 31)) & 1u;
+                if (see) m |= 1u << t;
+            }
+            vm[tid] = tid < np ? m : 0u;
+        }
+    }
+    if (np <= 0) {
+        // `q4_qsa_wsum` counts the slices in use as this does, and always takes slice 0: its sums say there is nothing
+        if (last && lane == 0)
+            for (int t = 0; t < rn; t++) part_ml[2 * ((((u64)kh * n + r0 + t) * 8 + g) * ks + slice) + 1] = 0.0f;
+        return;
+    }
+#pragma unroll
+    for (int k = 0; k < 8; k++) { sk[256 * k + tid] = kv[k]; sv[256 * k + tid] = vv[k]; }
+    __syncthreads();
+    // scores: a lane's part of every (row, key), then folded 32 ways so that lane k ends with key k's
+    float sc[NB];
+    {
+        float a[NB][32];
+#pragma unroll
+        for (int k = 0; k < 32; k++) {
+            const float4 k0 = sk[64 * k + 2 * lane], k1 = sk[64 * k + 2 * lane + 1];
+#pragma unroll
+            for (int t = 0; t < NB; t++)
+                a[t][k] = q[t][0].x * k0.x + q[t][0].y * k0.y + q[t][0].z * k0.z + q[t][0].w * k0.w
+                        + q[t][1].x * k1.x + q[t][1].y * k1.y + q[t][1].z * k1.z + q[t][1].w * k1.w;
+        }
+#pragma unroll
+        for (int t = 0; t < NB; t++) {
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const bool up = lane & o;
+#pragma unroll
+                for (int k = 0; k < o; k++) {
+                    // this lane keeps the half its bit names and sends the other
+                    const float keep = up ? a[t][k + o] : a[t][k], send = up ? a[t][k] : a[t][k + o];
+                    a[t][k] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+                }
+            }
+            sc[t] = a[t][0] * scale;
+        }
+    }
+    const u32 see = lane < np ? vm[lane] : 0u;
+    float m[NB], l[NB];
+#pragma unroll
+    for (int t = 0; t < NB; t++) {
+        const bool on = (see >> t) & 1u;
+        float mx = on ? sc[t] : -1e30f;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        const float w = on ? expf(sc[t] - mx) : 0.0f;
+        wt[g][t][lane] = w;
+        m[t] = mx;
+        l[t] = wsum(w);
+    }
+    __syncthreads();
+    float4 o[NB][2];
+#pragma unroll
+    for (int t = 0; t < NB; t++) o[t][0] = o[t][1] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int k = 0; k < 32; k++) {
+        const float4 v0 = sv[64 * k + 2 * lane], v1 = sv[64 * k + 2 * lane + 1];
+#pragma unroll
+        for (int t = 0; t < NB; t++) {
+            const float w = wt[g][t][k];
+            o[t][0].x += w * v0.x; o[t][0].y += w * v0.y; o[t][0].z += w * v0.z; o[t][0].w += w * v0.w;
+            o[t][1].x += w * v1.x; o[t][1].y += w * v1.y; o[t][1].z += w * v1.z; o[t][1].w += w * v1.w;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NB; t++) {
+        if (t >= rn) break;
+        const u64 base = (((u64)kh * n + r0 + t) * 8 + g) * ks + slice;
+        if (lane == 0) { part_ml[2 * base] = m[t]; part_ml[2 * base + 1] = l[t]; }
+        float4* op = (float4*)(part_o + base * 256) + 2 * lane;
+        op[0] = o[t][0];
+        op[1] = o[t][1];
+    }
+}
+#define Q4_QW(NB) \
+    extern "C" __global__ void __launch_bounds__(256) q4_qsa_win##NB(const float* __restrict__ qq, const float* __restrict__ keys, \
+        const float* __restrict__ vals, const u32* __restrict__ ent, const u32* __restrict__ bits, float* __restrict__ part_ml, \
+        float* __restrict__ part_o, const int* __restrict__ pos_p, int n, int mwords, int ks, float scale) \
+    { qsa_win_t<NB>(qq, keys, vals, ent, bits, part_ml, part_o, pos_p, n, mwords, ks, scale); }
+Q4_QW(1) Q4_QW(2) Q4_QW(3) Q4_QW(4)
+
+// A query head a block: the slices' outputs weighed by their maxima against the largest, over the sum. 256 threads, four a
+// float4 of the head, each a quarter of the slices with its loads in flight.
+extern "C" __global__ void __launch_bounds__(256) q4_qsa_wsum(const float* __restrict__ part_ml, const float* __restrict__ part_o,
+                                                              float* __restrict__ qo, const u32* __restrict__ ent, const int* __restrict__ pos_p, int stride)
+{
+    __shared__ float w[1024];
+    __shared__ float inv;
+    __shared__ float4 red[4][64];
+    const int tid = threadIdx.x, d4 = tid & 63, part = tid >> 6;
+    const u64 base = (u64)blockIdx.x * stride;
+    const int ks = 1 + ((ent ? (int)ent[0] : (pos_p[0] + 1) >> 2) + 7) / 8;
+    PDL_PRO();
+    float mx = -1e30f;
+    for (int s = tid; s < ks; s += 256) if (part_ml[2 * (base + s) + 1] > 0.0f) mx = fmaxf(mx, part_ml[2 * (base + s)]);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((tid & 31) == 0) w[tid >> 5] = mx;
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < 8; k++) mx = fmaxf(mx, w[k]);
+    __syncthreads();
+    float l = 0.0f;
+    for (int s = tid; s < ks; s += 256) {
+        const float ls = part_ml[2 * (base + s) + 1], e = ls > 0.0f ? expf(part_ml[2 * (base + s)] - mx) : 0.0f;
+        w[s] = e;
+        l += e * ls;
+    }
+    l = wsum(l);
+    if ((tid & 31) == 0) red[0][tid >> 5].x = l;
+    __syncthreads();
+    if (tid == 0) {
+        float a = 0.0f;
+        for (int k = 0; k < 8; k++) a += red[0][k].x;
+        inv = a > 0.0f ? 1.0f / a : 0.0f;
+    }
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4* po = (const float4*)(part_o + base * 256) + d4;
+    for (int s = part; s < ks; s += 32) {
+        float4 v[8];
+#pragma unroll
+        for (int k = 0; k < 8; k++) { const int j = s + 4 * k; if (j < ks && w[j] > 0.0f) v[k] = po[(u64)j * 64]; }
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const int j = s + 4 * k;
+            if (j < ks && w[j] > 0.0f) { const float e = w[j]; acc.x += e * v[k].x; acc.y += e * v[k].y; acc.z += e * v[k].z; acc.w += e * v[k].w; }
+        }
+    }
+    __syncthreads();
+    red[part][d4] = acc;
+    __syncthreads();
+    if (part == 0) {
+        const float4 a = red[0][d4], b = red[1][d4], c = red[2][d4], d = red[3][d4];
+        ((float4*)qo)[(u64)blockIdx.x * 64 + d4] = make_float4((a.x + b.x + c.x + d.x) * inv, (a.y + b.y + c.y + d.y) * inv,
+                                                               (a.z + b.z + c.z + d.z) * inv, (a.w + b.w + c.w + d.w) * inv);
+    }
+}

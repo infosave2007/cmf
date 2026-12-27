@@ -375,11 +375,14 @@ extern "C" __global__ void q4_df_glu(const float* __restrict__ g, const float* _
 
 // The selector's walk, one block: row r's candidates (`q4_tk_merge`'s record rec [rows][2k + 1]: ids, then logits) are
 // scored logit + sum over the rank of pred[previous][i] hp[r][i] succ[candidate][i], the best one is the row's draft
-// and the next row's `previous`; the first row's is `anchor`. ids [rows], and in conf [rows] the draft's share of the
+// and the next row's `previous`; the first row's is `anchor`. ids [rows], and in conf [rows] the best one's share of the
 // softmax over its row's candidates. A warp a candidate.
+// With `draw` (draw[0] = 1 / temperature above 0, then a number of [0, 1) a row) a row's draft is not the best candidate
+// but a draw from their softmax at that temperature, and dist [rows][2k] is what it was drawn from: the candidates' ids,
+// then their shares (`sampler::sample_beside`).
 __device__ __forceinline__ void df_walk_body(const u32* __restrict__ rec, const float* __restrict__ hp, const u16* __restrict__ pred,
                                              const u16* __restrict__ succ, int* __restrict__ ids, float* __restrict__ conf, int anchor,
-                                             int rows, int k, int rank, int vocab)
+                                             int rows, int k, int rank, int vocab, const float* draw = nullptr, u32* dist = nullptr)
 { PDL_PRO();
     __shared__ float sc[32];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, NW = blockDim.x >> 5;
@@ -415,7 +418,23 @@ __device__ __forceinline__ void df_walk_body(const u32* __restrict__ rec, const 
         int at = 0;
         for (int c = 1; c < k; c++)
             if (sc[c] > sc[at]) at = c;
-        prev = (int)o[at];
+        const float itq = draw ? draw[0] : 0.0f;
+        int took = at;
+        if (itq > 0.0f) {
+            float sum = 0.0f, cum = 0.0f;
+            for (int c = 0; c < k; c++) sum += expf((sc[c] - sc[at]) * itq);
+            const float u = draw[1 + r] * sum;
+            for (int c = 0; c < k; c++) {
+                const float w = expf((sc[c] - sc[at]) * itq);
+                if (u >= cum && u < cum + w) took = c;
+                cum += w;
+                if (threadIdx.x == 0) {
+                    dist[(u64)r * 2 * k + c] = o[c];
+                    dist[(u64)r * 2 * k + k + c] = __float_as_uint(w / sum);
+                }
+            }
+        }
+        prev = (int)o[took];
         if (threadIdx.x == 0) {
             float sum = 0.0f;
             for (int c = 0; c < k; c++) sum += expf(sc[c] - sc[at]);
@@ -435,7 +454,7 @@ extern "C" __global__ void q4_df_walk(const u32* __restrict__ rec, const float* 
 
 extern "C" __global__ void q4_df_walk_g(const u32* __restrict__ rec, const float* __restrict__ hp, const u16* __restrict__ pred,
                                         const u16* __restrict__ succ, int* __restrict__ ids, float* __restrict__ conf, const int* __restrict__ meta,
-                                        int rows, int k, int rank, int vocab)
+                                        int rows, int k, int rank, int vocab, int draw_at, u32* __restrict__ dist)
 {
-    df_walk_body(rec, hp, pred, succ, ids, conf, meta[1], rows, k, rank, vocab);
+    df_walk_body(rec, hp, pred, succ, ids, conf, meta[1], rows, k, rank, vocab, (const float*)(meta + draw_at), dist);
 }

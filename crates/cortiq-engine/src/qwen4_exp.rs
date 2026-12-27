@@ -476,6 +476,15 @@ pub struct State {
     /// Tokens the request still takes after the one in hand (`set_draft_budget`).
     #[cfg(feature = "gpu")]
     draft_budget: usize,
+    /// The temperature the block drafter's drafts are drawn at (`set_draft_draw`); 0: the best of each row. And the
+    /// numbers they are drawn with, apart from the sampler's.
+    #[cfg(feature = "gpu")]
+    draft_draw: f32,
+    /// What the request's draws ask of a row, where a card may cut it (`set_top_ask`).
+    #[cfg(feature = "cuda")]
+    top_ask: Option<crate::gpu_cuda::qwen4::TopAsk>,
+    #[cfg(feature = "cuda")]
+    draft_rng: crate::sampler::SplitMix64,
     /// The caller samples the next forward greedily and reads nothing else of its row
     /// (`set_greedy_argmax`): the wgpu path may bring back the argmax alone.
     #[cfg(feature = "gpu")]
@@ -830,6 +839,12 @@ impl State {
             #[cfg(feature = "gpu")]
             draft_budget: usize::MAX,
             #[cfg(feature = "gpu")]
+            draft_draw: 0.0,
+            #[cfg(feature = "cuda")]
+            top_ask: None,
+            #[cfg(feature = "cuda")]
+            draft_rng: crate::sampler::SplitMix64::from_entropy(),
+            #[cfg(feature = "gpu")]
             greedy_argmax: false,
             #[cfg(feature = "gpu")]
             greedy_id: None,
@@ -868,6 +883,28 @@ impl State {
     #[cfg(feature = "gpu")]
     pub fn set_draft_budget(&mut self, n: usize) {
         self.draft_budget = n;
+    }
+
+    /// The request samples at `temperature`, and its draws take the shares a draft came from into account
+    /// (`SpecPick`): the block drafter's drafts are then drawn as well, at a part of that temperature
+    /// (`CMF_QWEN_DRAFT_DRAW=<part>`, 0: never). A request with a seed of its own keeps the best drafts: its text is
+    /// then the one the seed gives without a drafter. `None`: the best drafts.
+    #[cfg(feature = "gpu")]
+    pub fn set_draft_draw(&mut self, temperature: Option<f32>, seeded: bool) {
+        static PART: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+        let set = *PART.get_or_init(|| std::env::var("CMF_QWEN_DRAFT_DRAW").ok().and_then(|v| v.trim().parse().ok()));
+        let part = if seeded { 0.0 } else { set.unwrap_or(0.4).max(0.0) };
+        self.draft_draw = temperature.map_or(0.0, |t| t.min(2.0) * part);
+    }
+
+    /// The request's draws need no more of a row than its largest values and the row's sum (`sampler::cuts_rows`), at
+    /// `temperature`, with the tokens of `barred` left out: a CUDA card then sends those down instead of the rows.
+    #[cfg(feature = "cuda")]
+    pub fn set_top_ask(&mut self, temperature: Option<f32>, barred: &[u32]) {
+        self.top_ask = temperature.filter(|_| barred.len() <= 4).map(|temperature| crate::gpu_cuda::qwen4::TopAsk {
+            temperature,
+            bar: std::array::from_fn(|i| barred.get(i).map_or(-1, |&t| t as i32)),
+        });
     }
 
     pub(crate) fn reset(&mut self) {
@@ -5518,13 +5555,15 @@ struct DraftRace {
     back: u32,
     /// The position of the last round.
     at: usize,
+    /// Rounds measured, the first few of them (`note`).
+    seen: u32,
 }
 
 #[cfg(feature = "cuda")]
 impl Default for DraftRace {
     fn default() -> Self {
         // two V100 with every expert on the cards: 10.7 ms for one draft, 19.7 for seven
-        let mut r = Self { line: [0.0; 5], block_ms: 1.8, head_ms: 0.55, gain: 0.015, wait: 0, back: 2, at: 0 };
+        let mut r = Self { line: [0.0; 5], block_ms: 1.8, head_ms: 0.55, gain: 0.015, wait: 0, back: 2, at: 0, seen: 0 };
         (0..3).for_each(|_| [(1, 10.7), (3, 13.7), (7, 19.7)].iter().for_each(|&(k, ms)| r.window(k, ms)));
         r
     }
@@ -5592,9 +5631,28 @@ impl DraftRace {
         k.min(conf.len()).max(1)
     }
 
+    /// How many drafts a round of the head writes, `kmax` at most: as many as pay for their rows and their own time by
+    /// the chances `depth` has measured, in every eighth round one more, so that the next one's chance is measured too.
+    fn head(&self, depth: &DraftDepth, kmax: usize) -> usize {
+        let (k, _) = self.best(depth.held().iter().copied().take(kmax), |k| self.head_ms * (k as f64 + 0.5));
+        let explore = depth.rounds > 0 && depth.rounds.is_multiple_of(8);
+        (k + usize::from(explore)).clamp(1, kmax.max(1))
+    }
+
     /// A round of `k` drafts, by the block or by the head, took `draft` ms to write and `verify` ms to check.
     /// (A sample counts as four times the usual at most: a stall of the machine is no price of a drafter.)
     fn note(&mut self, block: bool, k: usize, draft: f64, verify: f64) {
+        // the prices it starts with are two V100's: the first rounds of a run bring all of them to this machine's pace,
+        // the quickest of them counts (the others wait for kernels and caches)
+        const FIRST: u32 = 6;
+        let pace = verify / self.cost(k);
+        if self.seen == 0 || self.seen < FIRST && pace < 1.0 {
+            let pace = pace.clamp(0.1, 4.0);
+            self.line[3..].iter_mut().for_each(|v| *v *= pace);
+            self.block_ms *= pace;
+            self.head_ms *= pace;
+        }
+        self.seen = (self.seen + 1).min(FIRST);
         let verify = verify.min(4.0 * self.cost(k));
         let draft = draft.min(4.0 * if block { self.block_ms } else { self.head_ms * (k as f64 + 0.5) });
         self.window(k, verify);
@@ -5723,6 +5781,8 @@ fn cuda_spec_round(
     // the block drafter beside the file, a whole round in one pass; the MTP head loaded beside it takes the rounds it
     // writes better (`DraftRace`)
     let mut block = false;
+    // what each of the block's drafts was drawn from, where they were drawn
+    let mut drawn: Vec<crate::sampler::Sparse> = Vec::new();
     let race = state.cuda.as_ref().is_some_and(|d| d.flash_len() > 0 && d.has_mtp()) && !draft_trace();
     if drafts.is_empty()
         && budget > 0
@@ -5738,7 +5798,11 @@ fn cuda_spec_round(
         if ncu_on {
             dev.profiler_range(true);
         }
-        let drafted = dev.flash_draft(all_ids[next_pos], &row, next_pos, kmax, &all_ids[all_ids.len().saturating_sub(256)..], &mut drafts, &mut conf);
+        let rng = &mut state.draft_rng;
+        let draw = (pick.is_some() && state.draft_draw > 1e-3 && !draft_trace())
+            .then(|| crate::gpu_cuda::qwen4::DraftDraw { sharp: 1.0 / state.draft_draw, at: std::array::from_fn(|_| rng.next_f32()) });
+        let recent = &all_ids[all_ids.len().saturating_sub(256)..];
+        let drafted = dev.flash_draft(all_ids[next_pos], &row, next_pos, kmax, recent, draw.as_ref(), &mut drafts, &mut conf, &mut drawn);
         if ncu_on {
             dev.profiler_range(false);
         }
@@ -5774,7 +5838,12 @@ fn cuda_spec_round(
                     }
                 };
                 let kmax = head.k.min(budget).min(tape.saturating_sub(1)).min(7);
-                let kmax = if draft_trace() { kmax } else { depth.k(kmax, draft_keep(head.shallow), head.shallow) };
+                let kmax = match draft_keep_env() {
+                    _ if draft_trace() => kmax,
+                    // the race knows what a row costs here
+                    None if race => state.cuda_race.head(&depth, kmax),
+                    _ => depth.k(kmax, draft_keep(head.shallow), head.shallow),
+                };
                 let mut out: Vec<u32> = Vec::new();
                 match dev.draft(&head.layer, &embed, all_ids[next_pos], next_pos, kmax, &all_ids[all_ids.len().saturating_sub(256)..], &mut out) {
                     Ok(true) => drafts = out,
@@ -5827,7 +5896,7 @@ fn cuda_spec_round(
         let rows_of = |li: usize| {
             if no_ple { Vec::new() } else { ple_rows_of(layers, cfg, history, &ids, pool, Some(li)).into_iter().nth(li).unwrap_or_default() }
         };
-        dev.rows_ahead(pick.is_some());
+        dev.rows_ahead(pick.is_some(), state.top_ask);
         dev.spec(layers, &emb, &rows_of, next_pos, &mut row_ids)?;
         let t_spec = t_spec.elapsed();
         let t_settle = std::time::Instant::now();
@@ -5839,7 +5908,7 @@ fn cuda_spec_round(
         let mut logits: Vec<f32> = Vec::new();
         if draft_trace() {
             let id = match pick.as_mut() {
-                Some(pick) => pick(dev.window_row(0, &mut Vec::new())?, &[]),
+                Some(pick) => pick(crate::sampler::Row::Whole(dev.window_row(0, &mut Vec::new())?), &[], None).unwrap_or(row_ids[0]),
                 None if is_stop(row_ids[0]) => {
                     // (a barred id: the sampler draws from the row, as after a round without the trace)
                     dev.settle(1, &mut logits)?;
@@ -5854,9 +5923,20 @@ fn cuda_spec_round(
         let mut t_draw = std::time::Duration::ZERO;
         if let Some(pick) = pick.as_mut() {
             // sampled: the plain sampler's draw at each row, a draft held while the draw is it
-            let mut buf = Vec::new();
+            let (mut buf, mut cand) = (Vec::new(), Vec::new());
             loop {
-                let s = pick(dev.window_row(a, &mut buf)?, &drafts[..a]);
+                let from = if block && a < k { drawn.get(a).map(|q| (&q[..], drafts[a])) } else { None };
+                let mut s = None;
+                if let Some((lmax, sum)) = dev.window_top(a, &mut cand) {
+                    s = pick(crate::sampler::Row::Top { cand: &mut cand, lmax, sum }, &drafts[..a], from);
+                    if s.is_none() {
+                        dev.top_short();
+                    }
+                }
+                let s = match s {
+                    Some(s) => s,
+                    None => pick(crate::sampler::Row::Whole(dev.window_row(a, &mut buf)?), &drafts[..a], from).unwrap_or(row_ids[a]),
+                };
                 // behind the last draft it is the next token as it is
                 if a == k || s != drafts[a] || is_stop(s) {
                     bonus = Some(s);
@@ -10624,8 +10704,12 @@ pub struct SpecRound {
 /// A sampled round's draw for one verify row: the row's logits and the drafts accepted before it in this round
 /// (the history past the committed tokens), the token the plain sampler picks there. A draft holds while the draw
 /// equals it, as llama.cpp's `common_sampler_sample_and_accept_n`: every emitted token is a draw of the plain
-/// sampler from the main model's row, so the stream is distributed as the plain decode's.
-pub type SpecPick<'a> = &'a mut dyn FnMut(&[f32], &[u32]) -> u32;
+/// sampler from the main model's row, so the stream is distributed as the plain decode's. A draft that was itself drawn
+/// comes with the shares it was drawn from, and the draw takes them into account (`sampler::sample_beside`): the token
+/// is distributed the same and is the draft more often.
+/// A row cut to its largest values (`sampler::Row::Top`) may not reach as deep as the draw has to: `None`, and the whole
+/// row is asked about.
+pub type SpecPick<'a> = &'a mut dyn FnMut(crate::sampler::Row<'_>, &[u32], Option<(&[(u32, f32)], u32)>) -> Option<u32>;
 
 /// The Qwen3.8-Flash-Next multi-token-prediction head from the sidecar
 /// `<stem>.mtp.cmf`: one hyper-connected hybrid layer (QSA attention, its
@@ -11834,7 +11918,7 @@ fn spec_round_card(
         if let Some(pick) = pick.as_mut() {
             // sampled: the plain sampler's draw at each row, a draft held while the draw is it
             while a < k {
-                let s = pick(&win.floats(a), &drafts[..a]);
+                let s = pick(crate::sampler::Row::Whole(&win.floats(a)), &drafts[..a], None)?;
                 if s != drafts[a] || is_stop(s) {
                     bonus = Some(s);
                     break;

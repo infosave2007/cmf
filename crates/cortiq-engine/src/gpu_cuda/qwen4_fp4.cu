@@ -652,6 +652,147 @@ extern "C" __global__ void __launch_bounds__(256) q4_exp_d6(const u32* __restric
     nv_tc_dn<NV_TC_DT>(units, act, part, inter, hid, sgu);
 }
 
+// The same two with everything a block reads asked for at once: the unit's record in three 8-byte loads, both factors
+// and both steps of words, scales and inputs, so a block makes one trip to the list and one to the memory where the
+// kernels above make a chain of them. Bit for bit the kernels above (the same tensor-core steps in the same order).
+// For 2048 x 512 experts with a block of 16 rows of gate and up, 64 of down (`exp_all` in qwen4.rs). A layer's gate and
+// up over 4 rows 26.4 -> 24.3 us, over 8 rows 40.0 -> 35.9; at 2 rows the bus is full either way (RTX PRO 6000).
+#if __CUDA_ARCH__ >= 900 && NV_TC_F16 && EXP_ACT16 && EXP_X16 && NV_FAST_DEQ
+struct NvUnit { u64 slot; int row[4]; int cnt; };
+__device__ __forceinline__ NvUnit nv_unit(const u32* un) {
+    const uint2* p = (const uint2*)un;
+    const uint2 s = p[0], a = p[1], b = p[2];
+    NvUnit u;
+    u.slot = (u64)s.x | ((u64)s.y << 32);
+    u.row[0] = (int)a.x; u.row[1] = (int)a.y; u.row[2] = (int)b.x; u.row[3] = (int)b.y;
+    u.cnt = u.row[0] < 0 ? 0 : u.row[1] < 0 ? 1 : u.row[2] < 0 ? 2 : u.row[3] < 0 ? 3 : 4;
+    return u;
+}
+__device__ __forceinline__ void nv_tc_gu_all(const u32* __restrict__ units, const float* __restrict__ folded, float* __restrict__ act,
+                                          int inter, int hid)
+{
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+    PDL_PRO();
+    const NvUnit un = nv_unit(units + (u64)blockIdx.y * (2 + Q4_UR));
+    if (!un.slot) return;
+    const int cnt = un.cnt, gpr = hid >> 5;
+    u64 pg, pu, pd;
+    unit_parts(un.slot, lat_pbytes(inter, hid), pg, pu, pd);
+    (void)pd;
+    const u64 so = (u64)inter * hid / 2;
+    const u8 *mg = (const u8*)pg, *mu = (const u8*)pu;
+    const int r0 = blockIdx.x * 16, ra = r0 + g, rb = ra + 8;
+    const bool on = g < cnt;
+    const uint4* xr = (const uint4*)((const u16*)folded + (u64)un.row[on ? g : 0] * hid);
+    const int q0 = warp * (gpr >> 3), q1 = q0 + (gpr >> 3);
+    const bool out = tid < 16 * cnt;
+    float gg = 0.0f, gu = 0.0f;
+    if (out) { gg = lat_glob(mg, inter, hid); gu = lat_glob(mu, inter, hid); }
+    float cg[4] = {0.0f, 0.0f, 0.0f, 0.0f}, cu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int qb = q0; qb < q1; qb += 8) {
+        uint4 w[2][4], x[2][4];
+        u32 sc[2][4];
+#pragma unroll
+        for (int s = 0; s < 2; s++) {
+            const int gq = qb + 4 * s + t;
+            const u64 at = (u64)ra * gpr + gq, bt = (u64)rb * gpr + gq;
+            w[s][0] = __ldcs((const uint4*)mg + at); w[s][1] = __ldcs((const uint4*)mg + bt);
+            w[s][2] = __ldcs((const uint4*)mu + at); w[s][3] = __ldcs((const uint4*)mu + bt);
+        }
+#pragma unroll
+        for (int s = 0; s < 2; s++) {
+            const int gq = qb + 4 * s + t;
+            const u64 at = (u64)ra * gpr + gq, bt = (u64)rb * gpr + gq;
+            sc[s][0] = __ldcs((const u16*)(mg + so) + at); sc[s][1] = __ldcs((const u16*)(mg + so) + bt);
+            sc[s][2] = __ldcs((const u16*)(mu + so) + at); sc[s][3] = __ldcs((const u16*)(mu + so) + bt);
+        }
+#pragma unroll
+        for (int s = 0; s < 2; s++)
+#pragma unroll
+            for (int q = 0; q < 4; q++) x[s][q] = on ? xr[4 * (qb + 4 * s + t) + q] : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int s = 0; s < 2; s++) {
+            u32 xb[16];
+#pragma unroll
+            for (int q = 0; q < 4; q++) { xb[4 * q] = x[s][q].x; xb[4 * q + 1] = x[s][q].y; xb[4 * q + 2] = x[s][q].z; xb[4 * q + 3] = x[s][q].w; }
+            nv_tc_step(cg, nullptr, w[s][0], w[s][1], sc[s][0], sc[s][1], xb);
+            nv_tc_step(cu, nullptr, w[s][2], w[s][3], sc[s][2], sc[s][3], xb);
+        }
+    }
+    __shared__ float red[8][2][4][32];
+#pragma unroll
+    for (int i = 0; i < 4; i++) { red[warp][0][i][lane] = cg[i]; red[warp][1][i][lane] = cu[i]; }
+    __syncthreads();
+    if (out) {
+        const int i = tid / cnt, n = tid - i * cnt, ln = (i & 7) * 4 + (n >> 1), ri = (i >> 3) * 2 + (n & 1);
+        float a = 0.0f, b = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; k++) { a += red[k][0][ri][ln]; b += red[k][1][ri][ln]; }
+        ((u16*)act)[((u64)blockIdx.y * Q4_UR + n) * inter + r0 + i] = f2h_sat(silu_f(a * gg) * (b * gu) * (1.0f / 16.0f));
+    }
+}
+template <int TILES>
+__device__ __forceinline__ void nv_tc_dn_all(const u32* __restrict__ units, const float* __restrict__ act, float* __restrict__ part,
+                                          int inter, int hid, u64 sgu)
+{
+    constexpr int KS = 8 / TILES;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
+    const NvUnit un = nv_unit(units + (u64)blockIdx.y * (2 + Q4_UR));
+    if (!un.slot) { PDL_PRO(); return; }
+    const int cnt = un.cnt, gpr = inter >> 5;
+    u64 pg, pu, pd;
+    unit_parts(un.slot, sgu, pg, pu, pd);
+    const u8* mat = (const u8*)pd;
+    const u64 so = (u64)hid * inter / 2;
+    const int tile = warp / KS, kw = warp - tile * KS, r0 = blockIdx.x * 16 * TILES + 16 * tile, ra = r0 + g, rb = ra + 8;
+    const int q0 = kw * gpr / KS;
+    const bool on = g < cnt, out = tid < TILES * 16 * cnt;
+    uint4 w[2][2], x[2][4];
+    u32 sc[2][2];
+#pragma unroll
+    for (int s = 0; s < 2; s++) {
+        const u64 at = (u64)ra * gpr + q0 + 4 * s + t, bt = (u64)rb * gpr + q0 + 4 * s + t;
+        w[s][0] = __ldcs((const uint4*)mat + at); w[s][1] = __ldcs((const uint4*)mat + bt);
+        sc[s][0] = __ldcs((const u16*)(mat + so) + at); sc[s][1] = __ldcs((const u16*)(mat + so) + bt);
+    }
+    const float glob = out ? lat_glob(mat, hid, inter) * 16.0f : 0.0f;
+    PDL_PRO();
+    const uint4* xr = (const uint4*)((const u16*)act + ((u64)blockIdx.y * Q4_UR + (on ? g : 0)) * inter);
+#pragma unroll
+    for (int s = 0; s < 2; s++)
+#pragma unroll
+        for (int q = 0; q < 4; q++) x[s][q] = on ? xr[4 * (q0 + 4 * s + t) + q] : make_uint4(0u, 0u, 0u, 0u);
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int s = 0; s < 2; s++) {
+        u32 xb[16];
+#pragma unroll
+        for (int q = 0; q < 4; q++) { xb[4 * q] = x[s][q].x; xb[4 * q + 1] = x[s][q].y; xb[4 * q + 2] = x[s][q].z; xb[4 * q + 3] = x[s][q].w; }
+        nv_tc_step(c, nullptr, w[s][0], w[s][1], sc[s][0], sc[s][1], xb);
+    }
+    __shared__ float red[8][4][32];
+#pragma unroll
+    for (int i = 0; i < 4; i++) red[warp][i][lane] = c[i];
+    __syncthreads();
+    if (out) {
+        const int tq = tid / (16 * cnt), rem = tid - tq * 16 * cnt, i = rem / cnt, n = rem - i * cnt, ln = (i & 7) * 4 + (n >> 1), ri = (i >> 3) * 2 + (n & 1);
+        float a = 0.0f;
+#pragma unroll
+        for (int k = 0; k < KS; k++) a += red[tq * KS + k][ri][ln];
+        part[((u64)blockIdx.y * Q4_UR + n) * hid + blockIdx.x * 16 * TILES + 16 * tq + i] = a * glob;
+    }
+}
+#define EXP_ALL(call) call;
+#else
+#define EXP_ALL(call) PDL_PRO();
+#endif
+extern "C" __global__ void __launch_bounds__(256) q4_exp_gu7(const u32* __restrict__ units, const float* __restrict__ folded,
+                                                            float* __restrict__ act, int inter, int hid, int rb)
+{ EXP_ALL(nv_tc_gu_all(units, folded, act, inter, hid)) }
+extern "C" __global__ void __launch_bounds__(256) q4_exp_d7(const u32* __restrict__ units, const float* __restrict__ act,
+                                                           float* __restrict__ part, int inter, int hid, int rb, unsigned long long sgu)
+{ EXP_ALL(nv_tc_dn_all<4>(units, act, part, inter, hid, sgu)) }
+
 // NVFP4 experts -> dense wt planes (the arguments and the grid of `q4_expand_exp`): a thread expands eight weights.
 extern "C" __global__ void q4_expand_nv(const u64* __restrict__ slots, void* __restrict__ Wg, void* __restrict__ Wu,
                                         void* __restrict__ Wd, int inter, int hid, int half, int gbits)

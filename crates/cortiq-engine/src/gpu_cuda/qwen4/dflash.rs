@@ -256,9 +256,9 @@ impl Build {
             cand: self.buf(n * TK_PARTS * 2 * g.selector_top * 4)?,
             ms: self.buf(n * TK_PARTS * 3 * 4)?,
             rec: self.buf(n * (2 * g.selector_top + 1) * 4)?,
-            res: self.buf(2 * n * 4)?,
-            res_pin: Pinned::new(2 * n * 4),
-            meta: self.buf((2 + g.layers) * 4)?,
+            res: self.buf((2 * n + n * 2 * g.selector_top) * 4)?,
+            res_pin: Pinned::new((2 * n + n * 2 * g.selector_top) * 4),
+            meta: self.buf((2 + g.layers + 1 + n) * 4)?,
             graphs: HashMap::new(),
             keep_meta: self.buf(4)?,
             keep_graphs: HashMap::new(),
@@ -635,7 +635,8 @@ impl Core {
         let cp = f.res.ptr + (SMALL_ROWS * 4) as u64;
         if g_mode {
             go!(c, q.df_walk_g, (1u32, 1), 512;
-                f.rec.ptr, f.hp.ptr, f.pred.ptr, f.succ.ptr, f.res.ptr, cp, f.meta.ptr, k as i32, f.top as i32, f.rank as i32, d.vocab as i32);
+                f.rec.ptr, f.hp.ptr, f.pred.ptr, f.succ.ptr, f.res.ptr, cp, f.meta.ptr, k as i32, f.top as i32, f.rank as i32, d.vocab as i32,
+                (2 + f.layers.len()) as i32, f.res.ptr + (2 * SMALL_ROWS * 4) as u64);
         } else {
             go!(c, q.df_walk, (1u32, 1), 512;
                 f.rec.ptr, f.hp.ptr, f.pred.ptr, f.succ.ptr, f.res.ptr, cp, anchor as i32, k as i32, f.top as i32, f.rank as i32, d.vocab as i32);
@@ -645,12 +646,26 @@ impl Core {
 
     /// Up to `kmax` drafts for the tokens after `anchor` (the token at `pos`), with each one's share of its row's
     /// candidates. `emb`: the anchor's embedding row; `recent`: the last accepted tokens. `false`: the rings do not
-    /// reach `pos`.
+    /// reach `pos`. `draw`: the drafts are drawn, and `dist` is what each came from (`DraftDraw`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn flash_draft(&self, f: &mut Flash, lm: &DevMat, anchor: u32, emb: &[f32], pos: usize, kmax: usize, recent: &[u32], out: &mut Vec<u32>, conf: &mut Vec<f32>) -> Res<bool> {
+    pub(super) fn flash_draft(
+        &self,
+        f: &mut Flash,
+        lm: &DevMat,
+        anchor: u32,
+        emb: &[f32],
+        pos: usize,
+        kmax: usize,
+        recent: &[u32],
+        draw: Option<&DraftDraw>,
+        out: &mut Vec<u32>,
+        conf: &mut Vec<f32>,
+        dist: &mut Vec<crate::sampler::Sparse>,
+    ) -> Res<bool> {
         let (d, c) = (&self.d, self.c);
         out.clear();
         conf.clear();
+        dist.clear();
         let k = kmax.min(f.block - 1);
         if k == 0 || f.to != pos || f.from >= pos {
             return Ok(false);
@@ -695,6 +710,9 @@ impl Core {
             for l in &f.layers {
                 meta.push(f.from.max((pos + 1).saturating_sub(l.window)) as i32);
             }
+            // (the walk's numbers as they lie: the best candidate is the draft where the first of them is 0)
+            meta.push(draw.map_or(0.0, |d| d.sharp).to_bits() as i32);
+            meta.extend((0..SMALL_ROWS).map(|r| draw.map_or(0.0, |d| d.at[r]).to_bits() as i32));
             self.put_pin(f.meta.ptr, &meta)?;
             let key = (rows, k, vocab);
             if let Some(g) = f.graphs.get(&key) {
@@ -709,19 +727,31 @@ impl Core {
         } else {
             self.flash_draft_body(f, lm, pos, anchor, rows, k, vocab, &sm_strides, false)?;
         }
-        let mut got = [0u32; 2 * SMALL_ROWS];
-        if let Some(pin) = f.res_pin.as_ref() {
-            // SAFETY: `pin` is owned by `Flash`, holds `2 * SMALL_ROWS * 4` pinned host bytes, and is idle after `c.sync()`.
-            let dst = unsafe { std::slice::from_raw_parts_mut(pin.ptr as *mut u32, 2 * SMALL_ROWS) };
+        let drawn = draw.is_some() && use_graph;
+        let words = 2 * SMALL_ROWS + if drawn { k * 2 * f.top } else { 0 };
+        let mut own = Vec::new();
+        let got: &[u32] = if let Some(pin) = f.res_pin.as_ref() {
+            // SAFETY: `pin` is owned by `Flash`, holds as many bytes as `Flash::res`, and is idle after `c.sync()`.
+            let dst = unsafe { std::slice::from_raw_parts_mut(pin.ptr as *mut u32, words) };
             unsafe { cu::memcpy_dtoh_async(dst, f.res.ptr, c.stream) }.map_err(derr)?;
             c.sync()?;
-            got.copy_from_slice(dst);
+            dst
         } else {
-            unsafe { cu::memcpy_dtoh_async(&mut got[..], f.res.ptr, c.stream) }.map_err(derr)?;
+            own.resize(words, 0u32);
+            unsafe { cu::memcpy_dtoh_async(&mut own[..], f.res.ptr, c.stream) }.map_err(derr)?;
             c.sync()?;
-        }
+            &own
+        };
         out.extend_from_slice(&got[..k]);
         conf.extend(got[SMALL_ROWS..SMALL_ROWS + k].iter().map(|&b| f32::from_bits(b)));
+        if drawn {
+            for row in got[2 * SMALL_ROWS..].chunks_exact(2 * f.top) {
+                let (ids, share) = row.split_at(f.top);
+                let mut q: crate::sampler::Sparse = ids.iter().zip(share).map(|(&i, &s)| (i, f32::from_bits(s))).filter(|c| c.1 > 0.0).collect();
+                q.sort_unstable_by_key(|c| c.0);
+                dist.push(q);
+            }
+        }
         Ok(true)
     }
 }

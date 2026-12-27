@@ -44,6 +44,8 @@ pub struct SamplerScratch {
     pub alone: bool,
     /// [`row_alone`]: the row's penalized values, by id.
     patch: Vec<(u32, f32)>,
+    /// [`sample_beside`]: what the row's distribution has over the draft's.
+    rest: Sparse,
 }
 
 impl SamplerScratch {
@@ -1249,6 +1251,86 @@ pub fn spec_accept_or_correct_sparse(
     Some(draw_sparse(res, rng))
 }
 
+/// The plain sampler's draw at a row beside a draft `d` that was itself drawn from the shares `q` (sorted by id): `d`
+/// with the chance min(1, p / q), otherwise a draw from what the sampler's own distribution `p` has over `q`. Whatever
+/// `q` is, the token is distributed as `p` (Leviathan et al. 2023), and it is `d` more often than a draw made without
+/// looking at it. A configuration without a sparse distribution takes that plain draw, which is right as well.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_beside(
+    logits: &[f32],
+    config: &SamplerConfig,
+    past_tokens: &[u32],
+    q: &[(u32, f32)],
+    d: u32,
+    rng: &mut SplitMix64,
+    scratch: &mut SamplerScratch,
+    pool: Option<&crate::pool::Pool>,
+) -> u32 {
+    let ready = config.temperature >= 1e-6
+        && (scratch.alone && row_alone(logits, config, past_tokens, scratch)
+            || sparse_ok(config) && {
+                let mut sp = std::mem::take(&mut scratch.sparse);
+                let ok = sparse_distribution_into(logits, config, past_tokens, scratch, pool, &mut sp);
+                scratch.sparse = sp;
+                ok
+            });
+    if !ready {
+        return sample_with_scratch_pool(logits, config, past_tokens, rng, scratch, pool);
+    }
+    let mut rest = std::mem::take(&mut scratch.rest);
+    let t = spec_accept_or_correct_sparse(&scratch.sparse, q, d, rng, &mut rest).unwrap_or(d);
+    scratch.rest = rest;
+    t
+}
+
+/// A row of logits as a draw gets it.
+pub enum Row<'a> {
+    Whole(&'a [f32]),
+    /// Its values from some depth up with their ids, without those the request bars; the largest; and the sum of
+    /// exp((x - largest) / t) over all but the barred ones ([`sample_top`]).
+    Top { cand: &'a mut Vec<(u32, f32)>, lmax: f32, sum: f32 },
+}
+
+/// Whether the draws of `config` need of a row only what [`Row::Top`] holds: a real temperature with a top-k or a
+/// nucleus, and no penalty that changes the values with the text.
+pub fn cuts_rows(config: &SamplerConfig) -> bool {
+    config.repetition_penalty == 1.0
+        && config.presence_penalty == 0.0
+        && config.temperature >= 1e-2
+        && (sparse_ok(config) || nucleus_sparse_ok(config, usize::MAX))
+}
+
+/// The draw of [`sample_with_scratch_pool`], or beside a draft that of [`sample_beside`], from a row's largest values
+/// ([`Row::Top`]). `None`, and nothing drawn: the cut of `config` lies deeper than they reach.
+pub fn sample_top(
+    cand: &mut Vec<(u32, f32)>,
+    lmax: f32,
+    sum: f32,
+    config: &SamplerConfig,
+    beside: Option<(&[(u32, f32)], u32)>,
+    rng: &mut SplitMix64,
+    scratch: &mut SamplerScratch,
+) -> Option<u32> {
+    let nucleus = !sparse_ok(config);
+    let k = if nucleus { SPARSE_TOPK_MAX } else { config.top_k as usize };
+    let whole = cand.len() >= k;
+    cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    if cand.len() > k {
+        let kth = cand[k - 1].1;
+        cand.truncate(k + cand[k..].iter().take_while(|c| c.1 >= kth).count());
+    }
+    scratch.sparse.clear();
+    let (ok, closed) = sparse_cut(cand, lmax, sum, config.temperature, config, &mut scratch.sparse);
+    if !ok || !(closed || whole && !nucleus) {
+        return None;
+    }
+    let Some((q, d)) = beside else { return Some(draw_sparse(&scratch.sparse, rng)) };
+    let mut rest = std::mem::take(&mut scratch.rest);
+    let t = spec_accept_or_correct_sparse(&scratch.sparse, q, d, rng, &mut rest).unwrap_or(d);
+    scratch.rest = rest;
+    Some(t)
+}
+
 /// The distribution the sampler would draw from — the whole chain minus
 /// the draw — as a normalized vector over the vocab, in `out`. Greedy
 /// configs (and the filtered-out fallback) come back as a one-hot, so a
@@ -1730,6 +1812,63 @@ fn categorical_sample(probs: &[f32], r: f32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    /// Draws from a row's largest values and its sum are those from the row, whatever the cut, and a row whose cut lies
+    /// deeper than the values reach is given back undrawn.
+    #[test]
+    fn a_draw_from_the_largest_values_is_the_draw_from_the_row() {
+        use super::*;
+        let mut rng = SplitMix64::new(11);
+        let (mut near, mut far) = (0, 0);
+        for round in 0..60u64 {
+            let wide = [3.0, 8.0, 20.0][round as usize % 3];
+            let row: Vec<f32> = (0..20_000).map(|_| (rng.next_f32().max(1e-9).ln() * -wide).sqrt() * 2.0).collect();
+            let barred = [argmax(&row) + 1, 77];
+            for (top_k, top_p, min_p) in [(20, 0.95, 0.0), (0, 0.9, 0.0), (50, 1.0, 0.05), (0, 0.8, 0.1)] {
+                let cfg = SamplerConfig {
+                    temperature: 0.6,
+                    top_k,
+                    top_p,
+                    min_p,
+                    repetition_penalty: 1.0,
+                    presence_penalty: 0.0,
+                    suppress_tokens: barred.to_vec(),
+                    ..Default::default()
+                };
+                assert!(cuts_rows(&cfg));
+                let ok = |id: usize| !barred.contains(&(id as u32));
+                let lmax = row.iter().enumerate().filter(|c| ok(c.0)).fold(f32::NEG_INFINITY, |m, c| m.max(*c.1));
+                let sum = row.iter().enumerate().filter(|c| ok(c.0)).map(|c| ((*c.1 - lmax) as f64 / 0.6).exp()).sum::<f64>() as f32;
+                let mut cand: Vec<(u32, f32)> =
+                    row.iter().enumerate().filter(|c| ok(c.0) && *c.1 >= lmax - 8.0 * 0.6).map(|(i, &v)| (i as u32, v)).collect();
+                let q: Sparse = vec![(3, 0.25), (argmax(&row), 0.75)];
+                for beside in [None, Some((&q[..], 3))] {
+                    let (mut a, mut b) = (SplitMix64::new(round), SplitMix64::new(round));
+                    let (mut sa, mut sb) = (SamplerScratch::default(), SamplerScratch::default());
+                    let was = a.clone().next_u64();
+                    match sample_top(&mut cand.clone(), lmax, sum, &cfg, beside, &mut a, &mut sa) {
+                        None => {
+                            assert_eq!(a.next_u64(), was, "a row given back has drawn nothing");
+                            far += 1;
+                        }
+                        Some(t) => {
+                            let want = match beside {
+                                None => sample_with_scratch_pool(&row, &cfg, &[], &mut b, &mut sb, None),
+                                Some((q, d)) => {
+                                    sb.alone = true;
+                                    sample_beside(&row, &cfg, &[], q, d, &mut b, &mut sb, None)
+                                }
+                            };
+                            assert_eq!(t, want, "round {round} {cfg:?}");
+                            near += 1;
+                        }
+                    }
+                }
+                cand.clear();
+            }
+        }
+        assert!(near > 100 && far > 0, "{near} drawn, {far} given back");
+    }
+
     #[test]
     fn the_quick_choice_of_the_largest_is_the_slow_one() {
         let pool = crate::pool::Pool::new(3);
