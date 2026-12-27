@@ -5769,6 +5769,13 @@ fn cuda_spec_round(
     if state.cuda_off || next_pos == 0 || all_ids.len() != next_pos + 1 || state.pos != next_pos || state.token_history.len() != next_pos {
         return None;
     }
+    // a drafter behind the MTP head has nothing to start from once the head is off: the copy drafts take over
+    if let Some(d) = state.cuda.as_mut()
+        && d.flash_behind()
+        && !d.has_mtp()
+    {
+        d.flash_off();
+    }
     let sc = if std::env::var_os("CMF_QWEN_SUFFIX").is_none() && state.cuda.as_ref().is_some_and(|d| d.flash_len() > 0) {
         None
     } else {
@@ -6732,7 +6739,8 @@ fn race_on() -> bool {
 
 /// Whether the cards hold the whole file with 2 GB to spare: only then is there room for a second drafter. Where experts
 /// come and go, the MTP head's half a gigabyte is worth more as their places (two V100 kept to 16 GB: 125 tok/s with
-/// both drafters, 134 with the DFlash block alone). `CMF_DFLASH_PICK=auto` loads both all the same.
+/// both drafters, 134 with the DFlash block alone; one Blackwell card with 16 GB free: 461 and 465).
+/// `CMF_DFLASH_PICK=auto` loads both all the same.
 #[cfg(feature = "cuda")]
 fn cards_hold(layers: &[Layer]) -> bool {
     let file = model_of(layers).and_then(|m| std::fs::metadata(&m.path).ok()).map_or(u64::MAX, |m| m.len());

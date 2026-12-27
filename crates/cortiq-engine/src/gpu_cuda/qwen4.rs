@@ -229,14 +229,15 @@ struct ArenaMem {
 }
 
 /// Bytes the attention caches of `lws` (their extra passes' too) and the MTP head's grow by to hold the positions
-/// below `end` (`qsa_room`'s growth), with the largest new buffer that stands beside its old one meanwhile.
-fn kv_need(lws: &[LayerW], mtp: Option<&MtpW>, d: &Dims, end: usize) -> u64 {
+/// below `end` (`qsa_room`'s growth, at once to `room`, `Core::room`), with the largest new buffer that stands beside
+/// its old one meanwhile.
+fn kv_need(lws: &[LayerW], mtp: Option<&MtpW>, d: &Dims, end: usize, room: usize) -> u64 {
     let kv = d.kvh * d.hd;
     let bytes = |cap: usize| (4 * (2 * cap * kv + cap * d.idim + ix_blocks(cap, d.cr) * d.idim)) as u64;
     let (mut sum, mut big) = (0u64, 0u64);
     let mut one = |cap: usize| {
         if end > cap {
-            let nc = end.max((cap + cap / 2).min(ctx_cap())).next_multiple_of(d.cr);
+            let nc = end.max((cap + cap / 2).min(ctx_cap())).max(room).next_multiple_of(d.cr);
             sum += bytes(nc).saturating_sub(bytes(cap));
             big = big.max((4 * nc * kv) as u64);
         }
@@ -7422,7 +7423,7 @@ impl Seg {
             let (ctx, d) = (ctx_cap(), &k.d);
             let masks = k.n_cap * (ctx / d.cr).next_multiple_of(512) / 8;
             let ple: usize = self.layers.iter().filter_map(|l| l.ple.as_ref()).map(|p| p.pin).sum();
-            let need = kv_need(&self.layers, self.mtp.as_ref(), d, ctx) + (masks + 2 * k.n_cap * (d.h + ple) * 4) as u64;
+            let need = kv_need(&self.layers, self.mtp.as_ref(), d, ctx, 0) + (masks + 2 * k.n_cap * (d.h + ple) * 4) as u64;
             if super::mem_free().unwrap_or(0) < 3 * need + (4 << 30) {
                 return Ok(());
             }
@@ -8102,7 +8103,7 @@ impl Dev {
 
     /// Whether one card reads its prompts with the next chunk's rows on their way (`forward_ahead`).
     pub(crate) fn sends_ahead(&self) -> bool {
-        self.segs.len() == 1 && self.segs[0].ahead.is_some() && !self.want_trace
+        self.segs.len() == 1 && self.segs[0].ahead.is_some() && !self.want_trace && self.chunk() > SMALL_ROWS
     }
 
     /// `forward_parts` on one card, the chunks' rows made in page-locked memory and sent while the card runs the chunk
@@ -12871,7 +12872,7 @@ impl Seg {
                 *held += got;
                 c.resident.fetch_add(got, Ordering::Relaxed);
             }
-            let kv_g = kv_need(lws, None, d, pos0 + kv_n);
+            let kv_g = kv_need(lws, None, d, pos0 + kv_n, 0);
             if kv_g > 0 {
                 let need = kv_g + ELASTIC_MARGIN;
                 let free = super::mem_free().unwrap_or(u64::MAX);
@@ -13141,10 +13142,13 @@ impl Seg {
         // position 0 gives the caches' cells back and the arena its slots, and a pass whose caches will not fit
         // beside `ELASTIC_MARGIN` takes the arena's last slots
         if arena.buf.vm.is_some() {
-            if pos0 == 0 && !hold && !*ample {
+            if pos0 == 0 && !hold {
                 let mut back = 0u64;
+                // caches of the whole window's size stay as they are (`ample_room`)
                 for lw in lws.iter_mut().chain(mtp.as_mut().map(|m| &mut m.lw)) {
-                    if let Mix::Qsa(a) = &mut lw.mix {
+                    if let Mix::Qsa(a) = &mut lw.mix
+                        && !*ample
+                    {
                         back += k.qsa_shrink(a)?;
                     }
                 }
@@ -13154,7 +13158,7 @@ impl Seg {
                 *held += got;
                 c.resident.fetch_add(got, Ordering::Relaxed);
             }
-            let kv_g = kv_need(lws, mtp.as_ref(), &k.d, pos0 + n + 16);
+            let kv_g = kv_need(lws, mtp.as_ref(), &k.d, pos0 + n + 16, k.room.load(Ordering::Relaxed));
             if kv_g > 0 {
                 let need = kv_g + ELASTIC_MARGIN;
                 let free = super::mem_free().unwrap_or(u64::MAX);
@@ -13222,6 +13226,8 @@ impl Seg {
         let tubes_lean = tube_lean_on() && k.tube_tbl.is_some() && lws.iter().all(|l| l.moe.all_tubes);
         let graph = graph_on()
             && tap_slot == 0
+            // rows sent ahead come with events of another stream, which no graph takes
+            && !matches!(input, In::EmbDev(_))
             && k.small(n)
             && !tr
             && !k.range

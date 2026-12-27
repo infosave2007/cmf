@@ -4755,7 +4755,7 @@ __device__ __forceinline__ void hc_nd_t(const u8* __restrict__ Wq, const float* 
 #pragma unroll
         for (int st = 0; st < 4; st++)
 #pragma unroll
-            for (int q = 0; q < 4; q++) xv[st][q] = on ? xp[16 * st + q] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int q = 0; q < 4; q++) xv[st][q] = blk && on ? xp[16 * st + q] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
         for (int k = 0; k < 2; k++) {
             const int at = 256 * k + tid;
@@ -4770,6 +4770,13 @@ __device__ __forceinline__ void hc_nd_t(const u8* __restrict__ Wq, const float* 
         for (int st = 0; st < 4; st++)
 #pragma unroll
             for (int q = 0; q < 4; q++) bv[st][q] = blk && on ? bp[16 * st + q] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        // no block to land: the launch right before may be the streams' own writer
+        if (!blk && on) {
+#pragma unroll
+            for (int st = 0; st < 4; st++)
+#pragma unroll
+                for (int q = 0; q < 4; q++) xv[st][q] = xp[16 * st + q];
+        }
         float c[4] = {0.0f, 0.0f, 0.0f, 0.0f}, ss = 0.0f;
         const float4* gp = (const float4*)gain + 64 * warp + 4 * t;
 #pragma unroll
@@ -4821,8 +4828,8 @@ __device__ __forceinline__ void hc_nd_t(const u8* __restrict__ Wq, const float* 
         for (int j = 0; j < 4; j++) wv[j] = j < ni ? __ldcs((const uint4*)(Wi + (u64)j * Wd + c0) + tid) : make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
         for (int n = 0; n < NB; n++) {
-            x0[n] = ((const float4*)(x + (u64)n * Wd + c0))[2 * tid];
-            x1[n] = ((const float4*)(x + (u64)n * Wd + c0))[2 * tid + 1];
+            x0[n] = blk ? ((const float4*)(x + (u64)n * Wd + c0))[2 * tid] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            x1[n] = blk ? ((const float4*)(x + (u64)n * Wd + c0))[2 * tid + 1] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             a[n] = blk ? iw[n * 4 + s] : 0.0f;
         }
         const float4 w0 = ((const float4*)(w + c0))[2 * tid], w1 = ((const float4*)(w + c0))[2 * tid + 1];
@@ -4841,6 +4848,10 @@ __device__ __forceinline__ void hc_nd_t(const u8* __restrict__ Wq, const float* 
         for (int n = 0; n < NB; n++) {
             b0[n] = blk ? ((const float4*)(blk + (u64)n * hid))[2 * tid] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             b1[n] = blk ? ((const float4*)(blk + (u64)n * hid))[2 * tid + 1] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (!blk) {
+                x0[n] = ((const float4*)(x + (u64)n * Wd + c0))[2 * tid];
+                x1[n] = ((const float4*)(x + (u64)n * Wd + c0))[2 * tid + 1];
+            }
         }
 #pragma unroll
         for (int n = 0; n < NB; n++) {
@@ -5031,7 +5042,7 @@ __device__ __forceinline__ void hc_ndh_t(const u8* __restrict__ Wq, const float*
 #pragma unroll
         for (int st = 0; st < NS; st++)
 #pragma unroll
-            for (int q = 0; q < 4; q++) xv[st][q] = on ? xp[16 * st + q] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int q = 0; q < 4; q++) xv[st][q] = blk && on ? xp[16 * st + q] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
         for (int k = 0; k < 2 / HV; k++) {
             const int at = 256 * k + tid;
@@ -5049,6 +5060,13 @@ __device__ __forceinline__ void hc_ndh_t(const u8* __restrict__ Wq, const float*
         for (int st = 0; st < NS; st++)
 #pragma unroll
             for (int q = 0; q < 4; q++) bv[st][q] = blk && on ? bp[16 * st + q] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        // no block to land: the launch right before may be the streams' own writer
+        if (!blk && on) {
+#pragma unroll
+            for (int st = 0; st < NS; st++)
+#pragma unroll
+                for (int q = 0; q < 4; q++) xv[st][q] = xp[16 * st + q];
+        }
         float c[4] = {0.0f, 0.0f, 0.0f, 0.0f}, ss = 0.0f;
         const float4* gp = (const float4*)gain + 16 * NS * warp + 4 * t;
 #pragma unroll
@@ -5097,8 +5115,8 @@ __device__ __forceinline__ void hc_ndh_t(const u8* __restrict__ Wq, const float*
 #pragma unroll
         for (int n = 0; n < NB; n++) {
             if (tid >= wd / 8) { x0[n] = x1[n] = make_float4(0.0f, 0.0f, 0.0f, 0.0f); a[n] = 0.0f; continue; }
-            x0[n] = ((const float4*)(x + (u64)n * Wd + c0))[2 * tid];
-            x1[n] = ((const float4*)(x + (u64)n * Wd + c0))[2 * tid + 1];
+            x0[n] = blk ? ((const float4*)(x + (u64)n * Wd + c0))[2 * tid] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            x1[n] = blk ? ((const float4*)(x + (u64)n * Wd + c0))[2 * tid + 1] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             a[n] = blk ? iw[n * 4 + s] : 0.0f;
         }
         const int tw = tid < wd / 8 ? tid : 0;
@@ -5119,6 +5137,10 @@ __device__ __forceinline__ void hc_ndh_t(const u8* __restrict__ Wq, const float*
         for (int n = 0; n < NB; n++) {
             b0[n] = blk && tid < wd / 8 ? ((const float4*)(blk + (u64)n * hid + cb))[2 * tid] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             b1[n] = blk && tid < wd / 8 ? ((const float4*)(blk + (u64)n * hid + cb))[2 * tid + 1] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (!blk && tid < wd / 8) {
+                x0[n] = ((const float4*)(x + (u64)n * Wd + c0))[2 * tid];
+                x1[n] = ((const float4*)(x + (u64)n * Wd + c0))[2 * tid + 1];
+            }
         }
 #pragma unroll
         for (int n = 0; n < NB; n++) {

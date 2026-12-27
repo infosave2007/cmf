@@ -133,8 +133,10 @@ extern "C" __global__ void q4_grms_late(float* __restrict__ x, const float* __re
     float4* xr = (float4*)(x + b * group);
     const bool in = tid < n4;
     const float4 wv = in ? ((const float4*)(w + (u64)g * group))[tid] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 v = in ? xr[tid] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    // without a block to land the launch right before this one may be the state's own writer
+    float4 v = in && blk ? xr[tid] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     PDL_PRO();
+    if (in && !blk) v = xr[tid];
     auto land = [&](const float* bk, float a) {
         const float4 c = ((const float4*)(bk + t * group))[tid];
         v.x = v.x + a * c.x; v.y = v.y + a * c.y; v.z = v.z + a * c.z; v.w = v.w + a * c.w;
