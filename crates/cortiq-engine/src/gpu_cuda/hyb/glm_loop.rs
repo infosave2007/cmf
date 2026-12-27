@@ -30,6 +30,7 @@ mod delta;
 mod places;
 use ahead::{NEAR, Odds};
 use delta::{BlockD, DeltaD, DeskD, Fd, Stands};
+pub(in crate::gpu_cuda) use places::Pace;
 use places::{Packers, Places, RAW, Ring, STAGES, Shape};
 
 const SRC: &str = include_str!("../glm_loop.cu");
@@ -154,6 +155,9 @@ struct Fx {
     merge: cs::CUfunction,
     route: cs::CUfunction,
     gather: cs::CUfunction,
+    /// Below sm_80 (`CMF_GLM_DUO=0`: `hy_mmpk` there too): a few rows' experts of two bits and of four, the attention's output
+    /// product of four, and the rows they read.
+    duo: Option<([cs::CUfunction; 3], cs::CUfunction)>,
     topk: cs::CUfunction,
     rows: cs::CUfunction,
     take: cs::CUfunction,
@@ -165,6 +169,7 @@ struct Fx {
     even: cs::CUfunction,
     ladder: cs::CUfunction,
     unpack: cs::CUfunction,
+    unpack2: cs::CUfunction,
     unrung: cs::CUfunction,
     sum: cs::CUfunction,
     add: cs::CUfunction,
@@ -567,6 +572,8 @@ struct Dev {
     q: [Buf; 2],
     po: [Buf; 2],
     xg: [Buf; 2],
+    /// `Fx::duo`'s rows, f32.
+    xf: Option<Buf>,
     qq: [Buf; 2],
     ys: Buf,
     logits_e: Buf,
@@ -746,7 +753,7 @@ fn admits(g: &Globals, layers: &[Layer], cfg: &Cfg) -> Res<()> {
 }
 
 fn funcs(c: &Ctx, cfg: &Cfg, maps: bool) -> Res<Fx> {
-    let defs = [("H", cfg.dim), ("NH", cfg.nh), ("NP", cfg.nope), ("RD", cfg.rope), ("VD", cfg.v), ("LR", cfg.lora), ("QL", cfg.q_lora), ("NI", cfg.ix_nh), ("ID", cfg.ix_hd)];
+    let defs = [("H", cfg.dim), ("NH", cfg.nh), ("NP", cfg.nope), ("RD", cfg.rope), ("VD", cfg.v), ("LR", cfg.lora), ("QL", cfg.q_lora), ("NI", cfg.ix_nh), ("ID", cfg.ix_hd), ("EI", cfg.moe_inter)];
     let defs = defs.iter().chain(&delta::defs(cfg, maps)).map(|(k, v)| format!("-D{k}={v}")).chain(["-std=c++17".to_string()]).collect();
     let m = compile(SRC, defs, c.arch)?;
     // a kernel starts while the one before it ends; `CMF_GLM_PDL=0` turns it off
@@ -775,6 +782,7 @@ fn funcs(c: &Ctx, cfg: &Cfg, maps: bool) -> Res<Fx> {
         merge: f("merge")?,
         route: f("route")?,
         gather: f("gather")?,
+        duo: if super::super::cc_major() < 8 && env("CMF_GLM_DUO") != Some(0) { Some(([f("duo2")?, f("duo4")?, f("duo_out")?], f("both")?)) } else { None },
         topk: f("topk")?,
         rows: f("rows")?,
         take: f("take")?,
@@ -786,6 +794,7 @@ fn funcs(c: &Ctx, cfg: &Cfg, maps: bool) -> Res<Fx> {
         even: f("even")?,
         ladder: f("ladder")?,
         unpack: f("unpack")?,
+        unpack2: f("unpack2")?,
         unrung: f("unrung")?,
         sum: f("sum")?,
         add: f("add")?,
@@ -868,6 +877,8 @@ fn attn_dev(c: &Ctx, st: &mut State, a: &Attn, cfg: &Cfg, ctx: usize, o: &Outs, 
         None => None,
     };
     let ([qa, kva, qb, o], [set_a, set_b, set_o]) = (mats, sets);
+    // below sm_80 over 16 warps, as `Fx::duo` sums it: a row's bits do not depend on how many go together
+    let set_o = MmaSet { ks16: set_o.ks16 || super::super::cc_major() < 8, ..set_o };
     let gate = a.gate.as_deref().map(f32b).transpose()?;
     Ok(LatentD { qn: f32b(&a.qn)?, kvn: f32b(&a.kvn)?, qa, kva, qb, o, kvb: heads, gate, set_a, set_b, set_o, ix })
 }
@@ -1145,6 +1156,7 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
     unsafe { cu::memset_d8_async(counter.ptr, 0, 64, c.stream).map_err(derr)? };
     let two = |n: usize| -> Res<[Buf; 2]> { Ok([h2(n)?, h2(n)?]) };
     let (p, q, po, xg) = (two(STEP * dim)?, two(STEP * ql)?, two(STEP * (nh * v).max(delta::said(cfg)))?, two(nk * dim)?);
+    let xf = fx.duo.map(|_| Buf::new((nk * dim).max(4 * nh * v) * 4)).transpose()?;
     let (ys, logits_e, pwt, pos, src) = (f4(nk * dim)?, f4(STEP * each)?, f4(nk)?, f4(nk)?, f4(nk)?);
     let (gu_a, dn_a) = (Buf::new((nk + 1) * hj)?, Buf::new((nk + 1) * hj)?);
     let picked = Buf::new(STEP * 8)?;
@@ -1197,7 +1209,7 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
         left -= m;
     }
     let reserve = spare.min(super::super::card_free());
-    let packers = Packers { hfx: hfx.clone(), ladder: fx.ladder, unpack: fx.unpack, unrung: fx.unrung };
+    let packers = Packers { hfx: hfx.clone(), ladder: fx.ladder, unpack: fx.unpack, unpack2: fx.unpack2, unrung: fx.unrung };
     let mut places = Places::new(each, ids, shapes, heat, mem, tail_vm, slot, (gu_t.ptr, dn_t.ptr));
     places.fill(c, &packers, &g.model)?;
     // before anything else is on it
@@ -1236,6 +1248,7 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
         q,
         po,
         xg,
+        xf,
         qq,
         ys,
         logits_e,
@@ -1694,6 +1707,10 @@ unsafe fn attend(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, r: &Reads) 
         let yg = gates(c, d, o, cfg, l, nu)?;
         c.launch(f.merge, (cfg.nh as u32, nu), 1024, 0, kargs!(o.part.ptr, nt, l.kvb.0.ptr, l.kvb.1.ptr, d.po[0].ptr, d.po[1].ptr, nul, zero, yg))?;
         let qs = cfg.nh * cfg.v;
+        if let Some(((duo, both), xf)) = f.duo.zip(d.xf.as_ref()).filter(|_| n <= 4 && kd_of(l.o.kind as i32) == kd_of(6)) {
+            c.launch(both, (nu, 1), 256, 0, kargs!(d.po[0].ptr, d.po[1].ptr, nul, zero, xf.ptr, qs as i32))?;
+            return c.launch(duo[2], (l.set_o.blocks[0], 1), 512, 0, kargs!(l.set_o.bufs[0].ptr, l.set_o.n, xf.ptr, qs as i32, n as i32, cc_bytes() as i32));
+        }
         l.set_o.run(c, fx, &Planes { p0: d.po[0].ptr, p1: d.po[1].ptr, p2: d.po[1].ptr, stride: qs }, qs, n)
     }
 }
@@ -1762,7 +1779,16 @@ unsafe fn ffn(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, visit: usize, 
                 d.ys.ptr, in_i, bg_i, bd_i, flags, d.counter.ptr, told, d.seq, near[0], near[1], near[2], near[3], near[4], near[5], near[6], near[7]
             ),
         )?;
-        let (x0, x1) = if n > 1 {
+        let duo = f.duo.zip(d.xf.as_ref()).filter(|_| n <= 4);
+        let two = duo.filter(|_| m.kd[0] == kd_of(1));
+        let four = duo.filter(|_| m.kd[1] == kd_of(6));
+        let (x0, x1) = if let Some(((_, both), xf)) = two {
+            // one row is every expert's; of more, each place has its own, and the shared expert alone reads them as they are
+            let (from, rows) = if n > 1 { (nk, nk + if apart[0] { 0 } else { n }) } else { (0, 1) };
+            c.launch(both, (rows as u32, 1), 256, 0, kargs!(px.p0, px.p1, d.src.ptr, from as i32, xf.ptr, dim_i))?;
+            let ahead = if n > 1 { (nk * dim * 2) as u64 } else { 0 };
+            (px.p0.wrapping_sub(ahead), px.p1.wrapping_sub(ahead))
+        } else if n > 1 {
             c.launch(f.gather, ((nk + n) as u32, 1), 256, 0, kargs!(d.p[0].ptr, d.p[1].ptr, d.src.ptr, nk_i, d.xg[0].ptr, d.xg[1].ptr))?;
             (d.xg[0].ptr, d.xg[1].ptr)
         } else {
@@ -1774,7 +1800,11 @@ unsafe fn ffn(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, visit: usize, 
             let of = |kd: Option<usize>| kd.map_or(fx.mmp[nt][0][k16()], |q| fx.mmpk[nt][0][k16()][q]);
             let count = nk + usize::from(!apart[i]);
             let (count_i, one) = (count as i32, 1i32);
-            c.launch(of(m.kd[i]), ((count * blocks) as u32, 1), 32 * ks, 0, kargs!(jobs, count_i, p.0, p.1, p.1, cols, n_i, cols))?;
+            if let Some(((duo, _), xf)) = [two, four][i] {
+                c.launch(duo[i], ((count * blocks) as u32, 1), 512, 0, kargs!(jobs, count_i, xf.ptr, cols, n_i, cc_bytes() as i32))?;
+            } else {
+                c.launch(of(m.kd[i]), ((count * blocks) as u32, 1), 32 * ks, 0, kargs!(jobs, count_i, p.0, p.1, p.1, cols, n_i, cols))?;
+            }
             if apart[i] {
                 let own = jobs + (nk * hj) as u64;
                 c.launch(of(m.kd_shared[i]), (blocks as u32, 1), 32 * ks, 0, kargs!(own, one, p.0, p.1, p.1, cols, n_i, cols))?;
@@ -1782,6 +1812,9 @@ unsafe fn ffn(c: &Ctx, d: &Dev, cfg: &Cfg, l: &LayerD, at: &Pass, visit: usize, 
             Ok(())
         };
         go(0, d.gu_a.ptr, (x0, x1), dim_i, bg)?;
+        if let Some(((_, both), xf)) = four {
+            c.launch(both, ((nk + if apart[1] { 0 } else { n }) as u32, 1), 256, 0, kargs!(d.qq[0].ptr, d.qq[1].ptr, 0u64, 0i32, xf.ptr, in_i))?;
+        }
         go(1, d.dn_a.ptr, (d.qq[0].ptr, d.qq[1].ptr), in_i, bd)?;
         // what the card does not hold, the host adds meanwhile
         let mut extra = 0u64;

@@ -21,8 +21,13 @@ const WEIGHT: f32 = 30.0;
 const PROMPT_ROWS: f32 = 128.0;
 /// Uses to come below which an expert is not fetched ahead.
 pub(super) const LEAST: f32 = 0.1;
-/// Experts waiting for a card beside which none is fetched ahead.
-pub(super) const LINE: usize = 12;
+/// Experts waiting for a card beside which none is fetched ahead (`CMF_NC_TOPICS_LINE=N`, 2: with 12 a guess took the way of an
+/// expert a step had asked for).
+pub(super) fn line() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("CMF_NC_TOPICS_LINE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+}
+
 const MAGIC: &[u8; 8] = b"NCTOPIC1";
 
 pub(super) fn on() -> bool {

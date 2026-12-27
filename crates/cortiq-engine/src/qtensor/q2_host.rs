@@ -5,20 +5,84 @@
 //!
 //! The inputs are the 8-bit ones of [`super::split_act`], and what their rounding leaves as 8 bits more. The eight alone are
 //! 1.8 % off, which 106 layer visits of GLM-5.4 made 10 % of the logits. The second products cost next to nothing: the threads
-//! wait for memory. `CMF_Q2_HOST=8`: the first bits alone; `CMF_Q2_HOST=0`: the kernels beside.
+//! wait for memory. `CMF_Q2_HOST=8`: the first bits alone; `CMF_Q2_HOST=0`: the kernels beside. [`avx2`] does the same with
+//! registers of 32 bytes.
 
 use super::*;
 
-pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+pub(super) mod avx2;
+
+/// The registers the kernels use.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    Wide,
+    Avx2,
+}
+
+/// None: the kernels beside.
+fn way() -> Option<Way> {
+    static ON: std::sync::OnceLock<Option<Way>> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("CMF_Q2_HOST").as_deref() != Ok("0")
-            && std::env::var("CMF_AVX512").as_deref() != Ok("0")
-            && std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512bw")
-            && std::is_x86_feature_detected!("avx512vnni")
-            && std::is_x86_feature_detected!("avx512vbmi")
+        if std::env::var("CMF_Q2_HOST").as_deref() == Ok("0") {
+            return None;
+        }
+        [Way::Wide, Way::Avx2].into_iter().find(|w| w.here())
     })
+}
+
+/// Whether the processor has the wide registers.
+pub(super) fn wide() -> bool {
+    Way::Wide.here()
+}
+
+impl Way {
+    fn here(self) -> bool {
+        match self {
+            Way::Wide => {
+                std::env::var("CMF_AVX512").as_deref() != Ok("0")
+                    && std::is_x86_feature_detected!("avx512f")
+                    && std::is_x86_feature_detected!("avx512bw")
+                    && std::is_x86_feature_detected!("avx512vnni")
+                    && std::is_x86_feature_detected!("avx512vbmi")
+            }
+            Way::Avx2 => std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"),
+        }
+    }
+
+    /// # Safety
+    /// The processor has the registers.
+    unsafe fn input(self, x: &[f32], fine: bool) -> Input {
+        unsafe {
+            match self {
+                Way::Wide => Input::of(x, fine),
+                Way::Avx2 => avx2::input(x, fine),
+            }
+        }
+    }
+
+    /// # Safety
+    /// The processor has the registers; `rungs` and `out` are a row's, whole steps.
+    unsafe fn scales(self, rungs: &[u8], tab: &[f32; 32], out: &mut [f32]) {
+        unsafe {
+            match self {
+                Way::Wide => scales(rungs, tab, out),
+                Way::Avx2 => avx2::scales(rungs, tab, out),
+            }
+        }
+    }
+
+    /// # Safety
+    /// The processor has the registers; `row`, the inputs and `sc` are of the same whole steps, the inputs `fine` if it is asked.
+    unsafe fn dots<const K: usize>(self, fine: bool, row: &[u8], xs: [&Input; K], sc: &[f32]) -> [f32; K] {
+        unsafe {
+            match (self, fine) {
+                (Way::Wide, true) => dots::<K, true>(row, xs, sc),
+                (Way::Wide, false) => dots::<K, false>(row, xs, sc),
+                (Way::Avx2, true) => avx2::dots::<K, true>(row, xs, sc),
+                (Way::Avx2, false) => avx2::dots::<K, false>(row, xs, sc),
+            }
+        }
+    }
 }
 
 /// Weights a step of the kernel takes, the groups in them, and the rows whose ladders are made at once.
@@ -170,12 +234,12 @@ struct Mat<'a> {
 /// `out[i][r]` = row `r` of a set's matrix by its input `i`, all of them in one round of the threads. False, with nothing done:
 /// not a processor or matrices for this.
 pub(crate) fn q2_rows(sets: &mut [HostBatch<'_>], xs: &[&[f32]], pool: Option<&Pool>) -> bool {
-    rows(sets, xs, pool, None)
+    way().is_some_and(|w| rows(sets, xs, pool, w, fine()))
 }
 
-fn rows(sets: &mut [HostBatch<'_>], xs: &[&[f32]], pool: Option<&Pool>, fine: Option<bool>) -> bool {
+fn rows(sets: &mut [HostBatch<'_>], xs: &[&[f32]], pool: Option<&Pool>, way: Way, fine: bool) -> bool {
     // `CMF_SDOT=0` asks for the exact kernels
-    if !on() || !a8w8_enabled() || sets.is_empty() {
+    if !a8w8_enabled() || sets.is_empty() {
         return false;
     }
     let mut mats = Vec::with_capacity(sets.len());
@@ -196,15 +260,15 @@ fn rows(sets: &mut [HostBatch<'_>], xs: &[&[f32]], pool: Option<&Pool>, fine: Op
         }
         mats.push(Mat { codes: &s.bytes[..params], params: &s.bytes[params..params + s.rows * 4], rungs: &s.bytes[rungs..rungs + s.rows * stride], stride, gpr: cols / GROUP_SIZE });
     }
-    let fine = fine.unwrap_or_else(self::fine);
-    // SAFETY: `on` has seen the processor's features.
-    let inputs: Vec<Input> = xs.iter().map(|x| unsafe { Input::of(x, fine) }).collect();
+    // SAFETY: `way` has seen the processor's features.
+    let inputs: Vec<Input> = xs.iter().map(|x| unsafe { way.input(x, fine) }).collect();
     let mut first = vec![0usize; sets.len() + 1];
     for (i, s) in sets.iter().enumerate() {
         first[i + 1] = first[i] + s.rows;
     }
     let x_offs: Vec<&[usize]> = sets.iter().map(|s| s.x_offs).collect();
     let outs: Vec<SendMut> = sets.iter_mut().map(|s| SendMut(s.out.as_mut_ptr())).collect();
+    let powers = powers();
     let run = |start: usize, end: usize| {
         let mut i = first.partition_point(|&f| f <= start).saturating_sub(1);
         while i + 1 < first.len() && first[i] < end {
@@ -214,11 +278,12 @@ fn rows(sets: &mut [HostBatch<'_>], xs: &[&[f32]], pool: Option<&Pool>, fine: Op
             let mut sc = vec![0f32; m.gpr];
             for r0 in (a..b).step_by(ROWS) {
                 let n = ROWS.min(b - r0);
-                let tabs = ladders(&m.params[r0 * 4..(r0 + n) * 4]);
+                // SAFETY: every way has these registers.
+                let tabs = unsafe { ladders::<1>(powers, &m.params[r0 * 4..(r0 + n) * 4]) };
                 for (r, tab) in (r0..r0 + n).zip(&tabs) {
                     let row = &m.codes[r * m.gpr * Q2TP_CHUNK..(r + 1) * m.gpr * Q2TP_CHUNK];
-                    // SAFETY: `on` asks for the features; the slices hold a whole row's groups.
-                    unsafe { scales(&m.rungs[r * m.stride..(r + 1) * m.stride], tab, &mut sc) };
+                    // SAFETY: `way` has seen the features; the slices hold a whole row's groups.
+                    unsafe { way.scales(&m.rungs[r * m.stride..(r + 1) * m.stride], tab, &mut sc) };
                     let put = |k: usize, raw: f32| {
                         let act = &inputs[xis[k]];
                         let mut v = raw * act.sx;
@@ -233,41 +298,68 @@ fn rows(sets: &mut [HostBatch<'_>], xs: &[&[f32]], pool: Option<&Pool>, fine: Op
                     while k + 4 <= xis.len() {
                         let four = [0, 1, 2, 3].map(|j| &inputs[xis[k + j]]);
                         // SAFETY: as above, and the inputs are as long as the row.
-                        unsafe { if fine { dots::<4, true>(row, four, &sc) } else { dots::<4, false>(row, four, &sc) } }.into_iter().enumerate().for_each(|(j, v)| put(k + j, v));
+                        unsafe { way.dots(fine, row, four, &sc) }.into_iter().enumerate().for_each(|(j, v)| put(k + j, v));
                         k += 4;
                     }
                     for k in k..xis.len() {
                         // SAFETY: as above.
-                        put(k, unsafe { if fine { dots::<1, true>(row, [&inputs[xis[k]]], &sc) } else { dots::<1, false>(row, [&inputs[xis[k]]], &sc) } }[0]);
+                        put(k, unsafe { way.dots(fine, row, [&inputs[xis[k]]], &sc) }[0]);
                     }
                 }
             }
             i += 1;
         }
     };
-    dispatch_rows(pool, first[sets.len()], &run);
+    match pool {
+        // small pieces: the last ones are waited for, and a layer comes here twice
+        Some(pool) if first[sets.len()] >= 256 => pool.run_rows_grain(first[sets.len()], PIECE, &run),
+        _ => run(0, first[sets.len()]),
+    }
     true
 }
 
-/// The ladders of up to [`ROWS`] rows, each the numbers of [`cortiq_core::quant::q2tp_ladder`]: 30 products one after another,
-/// which the rows wait for together.
-fn ladders(params: &[u8]) -> [[f32; 32]; ROWS] {
-    let num = |i: usize| f16_to_f32(u16::from_le_bytes([params[i], params[i + 1]]));
+/// Rows a thread takes at a time: 10 to 30 us.
+const PIECE: usize = 64;
+
+/// 2^x for every `f16`: a matrix asks for two of them a row.
+pub(super) fn powers() -> &'static [f32] {
+    static ALL: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| (0..=u16::MAX).map(|b| f16_to_f32(b).exp2()).collect())
+}
+
+/// The ladders of up to [`ROWS`] rows, each the numbers of [`cortiq_core::quant::q2tp_ladder`], or of `q4tp_ladder`, which has
+/// no rung for nothing (`FIRST` 1 or 0): 30 products one after another, which the rows wait for together.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn ladders<const FIRST: usize>(powers: &[f32], params: &[u8]) -> [[f32; 32]; ROWS] {
+    use core::arch::x86_64::*;
+    let num = |i: usize| powers[usize::from(u16::from_le_bytes([params[i], params[i + 1]]))];
     let (mut at, mut ratio) = ([0f32; ROWS], [0f32; ROWS]);
     for r in 0..params.len() / 4 {
-        (at[r], ratio[r]) = (num(r * 4).exp2(), num(r * 4 + 2).exp2());
-    }
-    let mut by_rung = [[0f32; ROWS]; 32];
-    for (c, to) in by_rung.iter_mut().enumerate().skip(1) {
-        if c > 1 {
-            at.iter_mut().zip(&ratio).for_each(|(a, r)| *a *= r);
-        }
-        *to = at;
+        (at[r], ratio[r]) = (num(r * 4), num(r * 4 + 2));
     }
     let mut out = [[0f32; 32]; ROWS];
-    for (c, v) in by_rung.iter().enumerate() {
-        for (row, &v) in out.iter_mut().zip(v) {
-            row[c] = v;
+    // SAFETY: whole registers of `at` and `ratio`, and eight numbers at rung 8 c of eight rows each.
+    unsafe {
+        for h in 0..ROWS / 8 {
+            let (mut v, by) = (_mm256_loadu_ps(at.as_ptr().add(8 * h)), _mm256_loadu_ps(ratio.as_ptr().add(8 * h)));
+            for c in 0..4 {
+                let mut m = [_mm256_setzero_ps(); 8];
+                for (i, m) in m.iter_mut().enumerate() {
+                    if 8 * c + i >= FIRST {
+                        *m = v;
+                        v = _mm256_mul_ps(v, by);
+                    }
+                }
+                let two = [0, 2, 4, 6].map(|i| (_mm256_unpacklo_ps(m[i], m[i + 1]), _mm256_unpackhi_ps(m[i], m[i + 1])));
+                for g in 0..2 {
+                    let ((a, b), (c0, d)) = (two[g * 2], two[g * 2 + 1]);
+                    let four = [_mm256_shuffle_ps::<0x44>(a, c0), _mm256_shuffle_ps::<0xee>(a, c0), _mm256_shuffle_ps::<0x44>(b, d), _mm256_shuffle_ps::<0xee>(b, d)];
+                    for (r, f) in four.into_iter().enumerate() {
+                        _mm_storeu_ps(out[8 * h + r].as_mut_ptr().add(8 * c + 4 * g), _mm256_castps256_ps128(f));
+                        _mm_storeu_ps(out[8 * h + r + 4].as_mut_ptr().add(8 * c + 4 * g), _mm256_extractf128_ps::<1>(f));
+                    }
+                }
+            }
         }
     }
     out
@@ -349,13 +441,16 @@ unsafe fn dots<const K: usize, const FINE_TOO: bool>(row: &[u8], xs: [&Input; K]
 mod tests {
     use super::*;
 
+    /// The ways this processor has; none is told.
+    fn ways() -> Vec<Way> {
+        let ways: Vec<Way> = [Way::Wide, Way::Avx2].into_iter().filter(|w| w.here()).collect();
+        eprintln!("with {ways:?}");
+        ways
+    }
+
     /// The input made with the wide registers is the plain one, bit for bit: odd values, one far out, nothing but zeros.
     #[test]
     fn an_input_is_the_plain_one() {
-        if !on() {
-            eprintln!("skipped: no AVX-512 VBMI");
-            return;
-        }
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = || {
             seed ^= seed << 13;
@@ -377,8 +472,8 @@ mod tests {
         all.push(vec![0.0; 2048]);
         all.push((0..2048).map(|i| if i == 9 { f32::NAN } else { i as f32 }).collect());
         for (k, x) in all.iter().enumerate() {
-            for fine in [true, false] {
-                let (a, b) = (Input::plain(x, fine), unsafe { Input::of(x, fine) });
+            for (way, fine) in ways().into_iter().flat_map(|w| [(w, true), (w, false)]) {
+                let (a, b) = (Input::plain(x, fine), unsafe { way.input(x, fine) });
                 assert_eq!((a.sx.to_bits(), a.outliers.len()), (b.sx.to_bits(), b.outliers.len()), "{k}");
                 assert!(a.outliers.iter().zip(&b.outliers).all(|(a, b)| a.0 == b.0 && a.1.to_bits() == b.1.to_bits()), "{k}");
                 assert!(a.half.iter().map(|v| v.to_bits()).eq(b.half.iter().map(|v| v.to_bits())), "{k} {fine}");
@@ -399,17 +494,78 @@ mod tests {
             let s: f32 = (0..2000).map(|_| f()).sum();
             (t.elapsed().as_secs_f64() * 1e6 / 2000.0, s)
         };
-        println!("plain {:.1} us, wide {:.1} us", time(&|| Input::plain(&x, true).half[3]).0, time(&|| unsafe { Input::of(&x, true) }.half[3]).0);
+        println!("plain {:.1} us", time(&|| Input::plain(&x, true).half[3]).0);
+        for way in ways() {
+            println!("{way:?} {:.1} us", time(&|| unsafe { way.input(&x, true) }.half[3]).0);
+        }
+    }
+
+    /// Every row's ladder is the file's own, bit for bit.
+    #[test]
+    fn ladders_are_the_files() {
+        let mut p = Vec::new();
+        for r in 0..ROWS {
+            for v in [-9.5 + r as f32 * 0.37, r as f32 * 0.021] {
+                p.extend(cortiq_core::quant::f32_to_f16(v).to_le_bytes());
+            }
+        }
+        for n in [ROWS, 5] {
+            let (two, four) = unsafe { (ladders::<1>(powers(), &p[..n * 4]), ladders::<0>(powers(), &p[..n * 4])) };
+            for r in 0..n {
+                for (got, want) in [(&two[r], cortiq_core::quant::q2tp_ladder(&p, r)), (&four[r], cortiq_core::quant::q4tp_ladder(&p, r))] {
+                    assert!(got.iter().zip(want.iter()).all(|(a, b)| a.to_bits() == b.to_bits()), "{r}: {got:?} {want:?}");
+                }
+            }
+        }
+    }
+
+    /// One thread, an expert's gate and up and its down: the same few rows again and again, and matrices out of memory; how far
+    /// ahead the codes are asked for.
+    #[test]
+    #[ignore]
+    fn what_a_row_takes() {
+        for (rows, cols) in [(4096usize, 6144usize), (6144, 2048)] {
+            let (_, rungs, stride) = cortiq_core::quant::q2tp_sections(rows, cols);
+            let len = rungs + rows * stride;
+            let mats: Vec<Vec<u8>> = (0..(160 << 20) / len).map(|m| (0..len).map(|i| ((i * 2_654_435_761 + m) >> 13) as u8 & 0x3f).collect()).collect();
+            let x: Vec<f32> = (0..cols).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+            let mut out = vec![0f32; rows];
+            let some = cortiq_core::quant::q2tp_sections(256, cols);
+            for way in ways() {
+                for ahead in [0usize, 512, 1024, 2048, 4096] {
+                    avx2::AHEAD.store(ahead, std::sync::atomic::Ordering::Relaxed);
+                    let t = std::time::Instant::now();
+                    for m in &mats {
+                        assert!(super::rows(&mut [HostBatch { dtype: TensorDtype::Q2TiledP, bytes: m, rows, x_offs: &[0], out: &mut out }], &[&x], None, way, true));
+                    }
+                    let cold = t.elapsed().as_secs_f64() * 1e9 / (mats.len() * rows) as f64;
+                    let t = std::time::Instant::now();
+                    let few = &mats[0][..some.1 + 256 * some.2];
+                    for _ in 0..100 {
+                        assert!(super::rows(&mut [HostBatch { dtype: TensorDtype::Q2TiledP, bytes: few, rows: 256, x_offs: &[0], out: &mut out }], &[&x], None, way, true));
+                    }
+                    let hot = t.elapsed().as_secs_f64() * 1e9 / 25_600.0;
+                    let bytes = len as f64 / rows as f64;
+                    println!("{way:?} {rows}x{cols}, {ahead} ahead: {cold:.0} ns a row out of memory ({:.1} GB/s), {hot:.0} out of the caches ({:.1})", bytes / cold, bytes / hot);
+                }
+            }
+            let t = std::time::Instant::now();
+            let mut s = 0.0;
+            for r in 0..2000 {
+                s += unsafe { ladders::<1>(powers(), &mats[0][rungs - 64 - (r % 8) * 64..][..64]) }[3][7];
+            }
+            println!("ladders {:.0} ns a row ({s})", t.elapsed().as_secs_f64() * 1e9 / 32_000.0);
+        }
     }
 
     /// The kernels beside give the same numbers up to the order of their sums, with one, three and five inputs a matrix; with the
     /// second bits the numbers are those of the decoded weights.
     #[test]
     fn as_the_rows_beside() {
-        if !on() {
-            eprintln!("skipped: no AVX-512 VBMI");
-            return;
-        }
+        ways().into_iter().for_each(one_way_as_the_rows_beside);
+    }
+
+    fn one_way_as_the_rows_beside(with: Way) {
         let (cols, rows) = (6144, 200);
         let mut seed = 0x1234_5678_9abc_def1u64;
         let mut next = || {
@@ -436,7 +592,7 @@ mod tests {
         let mut outs = [0, 1, 2].map(|_| offs.iter().map(|o| vec![0f32; o.len() * rows]).collect::<Vec<_>>());
         for (way, outs) in outs.iter_mut().enumerate() {
             let mut sets: Vec<HostBatch<'_>> = mats.iter().zip(&offs).zip(outs).map(|((b, o), out)| HostBatch { dtype: TensorDtype::Q2TiledP, bytes: b, rows, x_offs: o, out }).collect();
-            assert!(if way != 1 { super::rows(&mut sets, &xs, None, Some(way == 2)) } else { tiledp_matmat_host_own_then(&mut sets, &xs, None, false, None) });
+            assert!(if way != 1 { super::rows(&mut sets, &xs, None, with, way == 2) } else { tiledp_matmat_host_own_then(&mut sets, &xs, None, false, None) });
         }
         let [a, b, c] = &outs;
         let (mut far, mut all) = ([0f64; 2], 0f64);

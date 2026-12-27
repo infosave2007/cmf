@@ -1485,7 +1485,7 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
             MixerD::Gdp(g) => {
                 let (qkh, vh, nh) = (cfg.gdp_qk_heads, cfg.gdp_v_heads, cfg.gdp_nh);
                 let hist = cfg.gdp_conv_k.saturating_sub(1) * 4;
-                let own = |b: &Buf, bytes: usize| b.ptr + (bl.seat * bytes) as u64;
+                let own = |b: &Buf, bytes: usize| b.ptr + (d.state_at[bl.seat] * bytes) as u64;
                 let (conv_q, conv_k) = (own(&g.conv_q, qkh * cfg.gdp_qk_hd * hist), own(&g.conv_k, qkh * nh * cfg.gdp_qk_hd * hist));
                 let conv_v = own(&g.conv_v, vh * nh * cfg.gdp_v_hd * hist);
                 let state = own(&g.s, vh * cfg.gdp_v_hd * cfg.gdp_qk_hd * 4);
@@ -1584,6 +1584,7 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
                             ck_i,
                             nul,
                             nul,
+                            nul,
                             nul
                         ),
                     )?;
@@ -1613,7 +1614,9 @@ unsafe fn mixer(c: &Ctx, d: &Dev, b: &Big, l: &LayerD, cfg: &Cfg, cr: u64, parts
                             nh_i,
                             eps,
                             has_lb,
-                            lb
+                            lb,
+                            nul,
+                            nul
                         ),
                     )?;
                 }

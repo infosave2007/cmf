@@ -664,13 +664,14 @@ extern "C" __global__ void nc_gdp_conv_silu(const float* __restrict__ x_in, cons
 }
 
 // Fused Q/K/V depthwise causal conv1d + SiLU into one launch per GDP layer.
-// During a draft check also save the raw inputs for replay of the accepted prefix.
+// `slots` != 0 (a check with drafts): the history behind every row but the last also goes to a state of its own, row t's
+// to the one byte t of `slots` names, counted from `cq0`, `ck0`, `cv0`.
 // Grid: ((qd + kd + vd).div_ceil(256), 1), Block: 256.
 extern "C" __global__ void nc_gdp_conv_silu_qkv(
     const float* __restrict__ q_in, const float* __restrict__ qw, float* __restrict__ cq, float* __restrict__ q_out, int qd,
     const float* __restrict__ k_in, const float* __restrict__ kw, float* __restrict__ ck, float* __restrict__ k_out, int kd,
     const float* __restrict__ v_in, const float* __restrict__ vw, float* __restrict__ cv, float* __restrict__ v_out, int vd,
-    int n, int conv_k, float* __restrict__ tape_q, float* __restrict__ tape_k, float* __restrict__ tape_v)
+    int n, int conv_k, float* __restrict__ cq0, float* __restrict__ ck0, float* __restrict__ cv0, unsigned long long slots)
 {
     PDL_PRO();
     const int g = blockIdx.x * blockDim.x + threadIdx.x;
@@ -678,15 +679,15 @@ extern "C" __global__ void nc_gdp_conv_silu_qkv(
     const float* xin;
     const float* cw;
     float* cs;
+    float* cs0;
     float* out;
-    float* tape;
     int c, dim;
     if (g < qd) {
-        c = g; dim = qd; xin = q_in; cw = qw; cs = cq; out = q_out; tape = tape_q;
+        c = g; dim = qd; xin = q_in; cw = qw; cs = cq; cs0 = cq0; out = q_out;
     } else if (g < qd + kd) {
-        c = g - qd; dim = kd; xin = k_in; cw = kw; cs = ck; out = k_out; tape = tape_k;
+        c = g - qd; dim = kd; xin = k_in; cw = kw; cs = ck; cs0 = ck0; out = k_out;
     } else {
-        c = g - qd - kd; dim = vd; xin = v_in; cw = vw; cs = cv; out = v_out; tape = tape_v;
+        c = g - qd - kd; dim = vd; xin = v_in; cw = vw; cs = cv; cs0 = cv0; out = v_out;
     }
     const int hist = conv_k - 1;
     const float* wc = cw + (size_t)c * conv_k;
@@ -699,12 +700,15 @@ extern "C" __global__ void nc_gdp_conv_silu_qkv(
 
     for (int t = 0; t < n; t++) {
         const float xv = xin[(size_t)t * dim + c];
-        if (tape) tape[(size_t)t * dim + c] = xv;
         float acc = xv * w[hist];
         for (int j = 0; j < hist; j++) acc += r[j] * w[j];
         for (int j = 0; j < hist - 1; j++) r[j] = r[j + 1];
         if (hist > 0) r[hist - 1] = xv;
         out[(size_t)t * dim + c] = siluf(acc);
+        if (slots && t + 1 < n) {
+            float* to = cs0 + ((size_t)((slots >> (8 * t)) & 255) * dim + c) * hist;
+            for (int j = 0; j < hist; j++) to[j] = r[j];
+        }
     }
     for (int j = 0; j < hist; j++) rc[j] = r[j];
 }
@@ -712,7 +716,8 @@ extern "C" __global__ void nc_gdp_conv_silu_qkv(
 // Gated Delta Product scan (`num_householder = nh`, bounded softplus decay, L2 norm q/k,
 // RMSNormGated(norm_before_gate=false, group_size=v_hd)).
 // Compile defines: -DQK_HD=... -DV_HD=...
-// Grid: (v_heads, 1), Block: 256 (8 warps x 32 lanes).
+// `slots`: the state behind every row but the last, as in `nc_gdp_conv_silu_qkv`, counted from `S0`.
+// Grid: (v_heads, 1), Block: 512 (16 warps x 32 lanes).
 extern "C" __global__ void nc_gdp_scan(const float* __restrict__ q, const float* __restrict__ k,
                                        const float* __restrict__ v, const float* __restrict__ gate,
                                        const float* __restrict__ decay_raw, const float* __restrict__ beta_raw,
@@ -721,7 +726,8 @@ extern "C" __global__ void nc_gdp_scan(const float* __restrict__ q, const float*
                                        float* __restrict__ o_out, u16* __restrict__ p0,
                                        u16* __restrict__ p1, u16* __restrict__ f16_out,
                                        int n, int qk_heads, int v_heads, int nh,
-                                       float eps, int has_lb, float lb)
+                                       float eps, int has_lb, float lb,
+                                       float* __restrict__ S0, unsigned long long slots)
 {
     PDL_PRO();
     const int h = blockIdx.x;
@@ -906,17 +912,20 @@ extern "C" __global__ void nc_gdp_scan(const float* __restrict__ q, const float*
                 if (f16_out) f16_out[at] = f2h(y);
             }
         }
-        if (t + 1 < n) __syncthreads();
-    }
-
+        const bool last = t + 1 >= n;
+        if (last || slots) {
+            float* to = last ? S_h : S0 + ((size_t)((slots >> (8 * t)) & 255) * v_heads + h) * V_HD * QK_HD;
 #pragma unroll
-    for (int ri = 0; ri < NV; ri++) {
-        const int dv = warp + ri * NW;
+            for (int ri = 0; ri < NV; ri++) {
+                const int dv = warp + ri * NW;
 #pragma unroll
-        for (int ci = 0; ci < NK; ci++) {
-            const int dk = lane + ci * 32;
-            if (dv < V_HD && dk < QK_HD) S_h[(size_t)dv * QK_HD + dk] = sr[ri][ci];
+                for (int ci = 0; ci < NK; ci++) {
+                    const int dk = lane + ci * 32;
+                    if (dv < V_HD && dk < QK_HD) to[(size_t)dv * QK_HD + dk] = sr[ri][ci];
+                }
+            }
         }
+        if (!last) __syncthreads();
     }
 }
 
@@ -2948,6 +2957,7 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int j
     const int xoff = TB == 2 ? (int)((ids >> (8 * j)) & 255u) * xstride : jb.xoff + j * xstride;
     const int s0off = TB == 2 ? (int)((ids >> (8 * cb)) & 255u) * stride_sc : (jb.xoff >> 5) + cb * stride_sc;
     const int s1off = TB == 2 ? (int)((ids >> (8 * (cb + 1))) & 255u) * stride_sc : s0off + stride_sc;
+    constexpr int UG = 2;
     const uint4* X = (const uint4*)((qm < 4 ? x0 : x1) + xoff) + qp;
     __shared__ float part[KS][TB][16][4];
     float acc[TB][2][4];
@@ -2957,7 +2967,6 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int j
         for (int h = 0; h < 2; h++)
 #pragma unroll
             for (int i = 0; i < 4; i++) acc[b][h][i] = 0.0f;
-    constexpr int UG = 2;
     for (int gb = g0; gb < g1; gb += UG) {
         uint2 A[UG][TB];
         u32 K[UG][TB][2];

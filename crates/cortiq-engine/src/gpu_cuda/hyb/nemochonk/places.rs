@@ -10,6 +10,13 @@ use super::*;
 
 /// The line lies above so many places: more than a step takes, or most of it would wait for the layer with the coldest.
 const UNDER: usize = 256;
+
+/// Every card has a line of its own. Under one for all of them nearly every place is the first card's, whose experts are the
+/// coldest ([`weight`]), and the ways to the other cards lie idle while its own has a queue. `CMF_NC_LINE=0`: one for all.
+fn by_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_LINE").as_deref() != Ok("0"))
+}
 /// Places a layer gives away in a step.
 const GIVE: usize = 6;
 /// Cold places among which the card is chosen.
@@ -42,8 +49,8 @@ struct Want {
 
 #[derive(Default)]
 pub(super) struct Places {
-    /// By layer: the scores of its coldest places at its last turn.
-    cold: Vec<Vec<f32>>,
+    /// By line and layer: the scores of the coldest places at the layer's last turn.
+    cold: Vec<Vec<Vec<f32>>>,
     /// Scratch for the global cutoff, reused across layers and steps.
     scores: Vec<f32>,
     /// By layer and card: the scores of its experts there. A layer takes as long as the card with the most of its work.
@@ -61,7 +68,7 @@ impl Places {
     /// not those candidates or the old cutoffs. No transfers are cancelled.
     pub(super) fn forget_predictions(&mut self) {
         self.wants.clear();
-        self.cold.iter_mut().for_each(Vec::clear);
+        self.cold.iter_mut().flatten().for_each(Vec::clear);
         self.load.iter_mut().for_each(|cards| cards.fill(0.0));
         self.ahead = 0;
     }
@@ -73,10 +80,10 @@ fn a_new_prompt_drops_stale_candidates_and_scores() {
     for (e, asked) in [false, true, false].into_iter().enumerate() {
         p.wants.push(Want { li: 0, e, need: 1, score: 1.0, asked });
     }
-    p.cold.push(vec![2.0]);
+    p.cold.push(vec![vec![2.0]]);
     p.load.push(vec![5.0, 4.0]);
     p.forget_predictions();
-    assert!(p.wants.is_empty() && p.cold[0].is_empty());
+    assert!(p.wants.is_empty() && p.cold[0][0].is_empty());
     assert_eq!(p.load[0], [0.0, 0.0]);
 }
 
@@ -118,7 +125,9 @@ pub(super) fn turn(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, li: usize, mis
         p.ahead = 0;
     }
     p.last = li;
-    p.cold.resize(d.layers.len(), Vec::new());
+    let line_of = |card: usize| if by_card() { card } else { 0 };
+    p.cold.resize(1 + line_of(d.remotes.len()), Vec::new());
+    p.cold.iter_mut().for_each(|l| l.resize(d.layers.len(), Vec::new()));
     p.load.resize_with(d.layers.len(), || vec![0.0; 1 + d.remotes.len()]);
     p.wants.retain(|w| w.li != li);
     let mut mine;
@@ -143,33 +152,31 @@ pub(super) fn turn(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, li: usize, mis
         let expected = (0..if ahead() > 0 { cache.ahead.len() } else { 0 }).filter(|&e| cache.ahead[e] > topics::LEAST && off(e) && !missed.contains(&e));
         p.wants.extend(expected.map(|e| want(e, false)));
     }
-    if mine.len() > UNDER {
-        mine.select_nth_unstable_by(UNDER, |a, b| a.0.total_cmp(&b.0));
-        mine.truncate(UNDER);
-    }
     mine.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    p.cold[li].clear();
-    p.cold[li].extend(mine.iter().map(|v| v.0));
+    for (k, cold) in p.cold.iter_mut().enumerate() {
+        cold[li].clear();
+        cold[li].extend(mine.iter().filter(|v| line_of(v.2) == k).map(|v| v.0).take(UNDER));
+    }
     p.wants.sort_unstable_by(|a, b| b.asked.cmp(&a.asked).then(b.score.total_cmp(&a.score)));
     if mine.is_empty() || p.wants.is_empty() {
         return Ok(());
     }
-    let line = cold_line(&p.cold, &mut p.scores);
+    let lines: Vec<f32> = p.cold.iter().map(|cold| cold_line(cold, &mut p.scores)).collect();
     let (mut given, mut i) = (0, 0);
     while given < GIVE && i < p.wants.len() {
         let w = &p.wants[i];
         if !w.asked && p.ahead >= ahead() {
             break;
         }
-        let queue = if w.asked { promo_q_prefill() } else { topics::LINE };
+        let queue = if w.asked { promo_q_prefill() } else { topics::line() };
         let fits = |v: &(f32, usize, usize, usize)| {
             v.3 >= w.need && (v.2 == 0 || d.remotes[v.2 - 1].layers[w.li].is_some()) && promoter.can_accept(v.2, queue)
         };
         let place = mine
             .iter()
             .enumerate()
-            .take_while(|(_, v)| v.0 <= line && w.score > v.0 * heat_margin())
-            .filter(|(_, v)| fits(v))
+            .take_while(|(_, v)| w.score > v.0 * heat_margin())
+            .filter(|(_, v)| v.0 <= lines[line_of(v.2)] && fits(v))
             .take(CHOICE)
             .min_by(|a, b| {
                 let then = |card: usize| p.load[w.li][card] + w.score * weight(card);

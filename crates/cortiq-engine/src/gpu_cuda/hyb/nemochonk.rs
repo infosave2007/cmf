@@ -920,16 +920,16 @@ struct Tp4Set {
     shards: Vec<TpShard>,
 }
 
-struct GdpSpecBufs {
-    s_snap: Buf,
-    conv_q_snap: Buf,
-    conv_k_snap: Buf,
-    conv_v_snap: Buf,
-    tape_q: Buf,
-    tape_k: Buf,
-    tape_v: Buf,
-    tape_decay: Buf,
-    tape_beta: Buf,
+/// States beside the seats' own that the rows of a check with drafts leave behind them: one for every row but a
+/// conversation's last, so that dropped drafts are taken back by naming another state ([`Dev::way_back`]).
+fn row_states() -> usize {
+    if !spec_on() {
+        return 0;
+    }
+    let env = |k: &str, or: usize| std::env::var(k).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(or).clamp(1, 7);
+    let several = [("CMF_NC_MTP_MAX_K", 5), ("CMF_NC_MTP_K", 1), ("CMF_NC_SPEC_K", 3)];
+    let most = if talks::talks() == 1 { 7 } else { several.into_iter().map(|(k, or)| env(k, or)).max().unwrap_or(7) };
+    (talks::talks() * most).min(talks::rows() - 1)
 }
 
 struct GdpD {
@@ -943,12 +943,11 @@ struct GdpD {
     o_norm: Buf,
     a_log: Buf,
     dt_bias: Buf,
-    // Persistent recurrent state
+    // Persistent recurrent state, one for every seat and [`row_states`] more; whose is where: [`Dev::state_at`]
     conv_q: Buf,
     conv_k: Buf,
     conv_v: Buf,
     s: Buf,
-    spec: Option<GdpSpecBufs>,
 }
 
 struct IndexerD {
@@ -1649,6 +1648,10 @@ struct Dev {
     /// Where each seat's recurrent state stands, and where it can go back to.
     stood: Vec<usize>,
     marks: Vec<Option<Mark>>,
+    /// Which of the recurrent states of every layer is a seat's now, and which its rows of the last check left behind them:
+    /// a byte a row from the lowest on, the highest all ones, 0 where the check had no drafts of it.
+    state_at: Vec<usize>,
+    state_rows: Vec<u64>,
     /// A long prompt is between two of its layers; something else has run there.
     spanning: bool,
     mixed: bool,
@@ -1948,19 +1951,13 @@ fn plan_placement(
     let v_dim = cfg.gdp_v_heads * cfg.gdp_nh * cfg.gdp_v_hd;
     let hist = cfg.gdp_conv_k.saturating_sub(1);
     let mut kv_and_state = 0usize;
-    let use_spec = spec_on();
     for l in layers {
         match &l.mixer {
             Mixer::Gdp(_) => {
                 kv_and_state += 4
-                    * talks::seats()
+                    * (talks::seats() + row_states())
                     * ((q_dim + k_dim + v_dim) * hist
                         + cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd);
-                if use_spec {
-                    kv_and_state += 4
-                        * (talks::talks() * (cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd + (q_dim + k_dim + v_dim) * hist)
-                            + (q_dim + k_dim + v_dim + cfg.gdp_v_heads + cfg.gdp_v_heads * cfg.gdp_nh) * talks::rows());
-                }
             }
             Mixer::Dsa(d) => {
                 let cap = pool::first_positions(all);
@@ -3187,21 +3184,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     false,
                     None,
                 )?;
-                let spec = if spec_on() {
-                    Some(GdpSpecBufs {
-                        s_snap: zeroed(talks::talks() * cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd * 4, c.stream)?,
-                        conv_q_snap: zeroed(talks::talks() * q_dim * hist * 4, c.stream)?,
-                        conv_k_snap: zeroed(talks::talks() * k_dim * hist * 4, c.stream)?,
-                        conv_v_snap: zeroed(talks::talks() * v_dim * hist * 4, c.stream)?,
-                        tape_q: f4(talks::rows() * q_dim)?,
-                        tape_k: f4(talks::rows() * k_dim)?,
-                        tape_v: f4(talks::rows() * v_dim)?,
-                        tape_decay: f4(talks::rows() * cfg.gdp_v_heads)?,
-                        tape_beta: f4(talks::rows() * cfg.gdp_v_heads * cfg.gdp_nh)?,
-                    })
-                } else {
-                    None
-                };
+                let states = talks::seats() + row_states();
                 MixerD::Gdp(Box::new(GdpD {
                     proj,
                     wo: wo_set,
@@ -3213,11 +3196,10 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
                     o_norm: f32b(&gdp.o_norm)?,
                     a_log: f32b(&gdp.a_log)?,
                     dt_bias: f32b(&gdp.dt_bias)?,
-                    conv_q: zeroed(talks::seats() * q_dim * hist * 4, c.stream)?,
-                    conv_k: zeroed(talks::seats() * k_dim * hist * 4, c.stream)?,
-                    conv_v: zeroed(talks::seats() * v_dim * hist * 4, c.stream)?,
-                    s: zeroed(talks::seats() * cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd * 4, c.stream)?,
-                    spec,
+                    conv_q: zeroed(states * q_dim * hist * 4, c.stream)?,
+                    conv_k: zeroed(states * k_dim * hist * 4, c.stream)?,
+                    conv_v: zeroed(states * v_dim * hist * 4, c.stream)?,
+                    s: zeroed(states * cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd * 4, c.stream)?,
                 }))
             }
             Mixer::Dsa(d) => {
@@ -3979,6 +3961,8 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         logits_host: Vec::new(),
         seats: Seats::new(talks::seats(), all, cap),
         stood: vec![0; talks::seats()],
+        state_at: (0..talks::seats()).collect(),
+        state_rows: vec![0; talks::seats()],
         marks: (0..talks::seats()).map(|_| None).collect(),
         spanning: false,
         mixed: false,
@@ -7696,7 +7680,7 @@ unsafe fn go(
     cfg: &Cfg,
     segs: &[Seg],
     grid: Option<usize>,
-    record_tape: bool,
+    drafts: bool,
     from: usize,
     tp: &mut std::time::Instant,
 ) -> Res<Option<(usize, OvMoeState)>> {
@@ -7808,13 +7792,7 @@ unsafe fn go(
                 let k_dim = cfg.gdp_qk_heads * cfg.gdp_nh * cfg.gdp_qk_hd;
                 let v_dim = cfg.gdp_v_heads * cfg.gdp_nh * cfg.gdp_v_hd;
                 let o_dim = cfg.gdp_v_heads * cfg.gdp_v_hd;
-                // A check writes its replay tape as it goes. The projection covers this whole
-                // lane; the convolution below records each conversation at its own row in it.
-                let tape = g.spec.as_ref().filter(|_| record_tape);
-                let lane = |b: &Buf, width: usize| b.ptr + (ln.row * width * 4) as u64;
-                let (decay, beta) = tape.map_or((d.decay_raw.ptr, d.beta_raw.ptr), |sp| {
-                    (lane(&sp.tape_decay, cfg.gdp_v_heads), lane(&sp.tape_beta, cfg.gdp_v_heads * cfg.gdp_nh))
-                });
+                let (decay, beta) = (d.decay_raw.ptr, d.beta_raw.ptr);
                 unsafe {
                     let (vh_i, bnh_i) = (
                         cfg.gdp_v_heads as i32,
@@ -7861,11 +7839,9 @@ unsafe fn go(
                     // where the rows of this conversation begin, and its own state
                     let row = |ptr: u64, width: usize| ptr + (sg.row * width * 4) as u64;
                     let at = |b: &Buf, width: usize| row(b.ptr, width);
-                    let own = |b: &Buf, len: usize| b.ptr + (sg.seat * len * 4) as u64;
-                    let (tq, tk, tv) = tape.map_or((nul, nul, nul), |sp| {
-                        let save = |b: &Buf, width: usize| row(lane(b, width), width);
-                        (save(&sp.tape_q, q_dim), save(&sp.tape_k, k_dim), save(&sp.tape_v, v_dim))
-                    });
+                    let own = |b: &Buf, len: usize| b.ptr + (d.state_at[sg.seat] * len * 4) as u64;
+                    // where a check with drafts leaves the state behind each of its rows but the last
+                    let slots = if drafts { d.state_rows[sg.seat] } else { 0 };
                     let n_i = sg.n as i32;
                     c.launch(
                         f.gdp_conv_silu_qkv,
@@ -7890,9 +7866,10 @@ unsafe fn go(
                             vd_i,
                             n_i,
                             ck_i,
-                            tq,
-                            tk,
-                            tv
+                            g.conv_q.ptr,
+                            g.conv_k.ptr,
+                            g.conv_v.ptr,
+                            slots
                         ),
                     )?;
 
@@ -7937,7 +7914,9 @@ unsafe fn go(
                             nh_i,
                             eps,
                             has_lb,
-                            lb
+                            lb,
+                            g.s.ptr,
+                            slots
                         ),
                     )?;
                     }
@@ -8683,7 +8662,7 @@ unsafe fn run_step(
     grid: Option<usize>,
     want_logits: bool,
     all_logits: bool,
-    record_tape: bool,
+    drafts: bool,
 ) -> Res<()> {
     if let Some(e) = d.keeper.as_ref().and_then(|k| k.failed.lock().unwrap().take()) {
         return Err(e);
@@ -8694,11 +8673,11 @@ unsafe fn run_step(
         let is_big = d.big.is_some() && n > NMAX;
         let mut tp = std::time::Instant::now();
         if let Some(cut) = lanes::cut(d, segs).filter(|_| grid.is_none() && want_logits && all_logits) {
-            return unsafe { lanes::take_turns(c, d, layers_cpu, cfg, segs, cut, record_tape) };
+            return unsafe { lanes::take_turns(c, d, layers_cpu, cfg, segs, cut, drafts) };
         }
         let ln = &if n <= NMAX { d.check_lane(cfg) } else { d.lane() };
         let _idle = d.host.as_ref().map(lanes::Idle);
-        unsafe { go(c, d, ln, layers_cpu, cfg, segs, grid, record_tape, 0, &mut tp)? };
+        unsafe { go(c, d, ln, layers_cpu, cfg, segs, grid, drafts, 0, &mut tp)? };
         if want_logits {
             let (out_n, row0) = if all_logits { (n, 0) } else { (1, n - 1) };
             unsafe { read_out(c, d, cfg, d.streams.ptr, row0, out_n)? };
@@ -9414,126 +9393,6 @@ unsafe fn warm_mtp_after_trunk(
     Ok(())
 }
 
-/// The recurrent state's buffers with their copies, and the bytes one conversation has in each.
-fn gdp_state<'a>(g: &'a GdpD, sp: &'a GdpSpecBufs, cfg: &Cfg) -> [(&'a Buf, &'a Buf, usize); 4] {
-    let (hist, qk) = (cfg.gdp_conv_k.saturating_sub(1) * 4, cfg.gdp_qk_heads * cfg.gdp_qk_hd);
-    [
-        (&g.s, &sp.s_snap, cfg.gdp_v_heads * cfg.gdp_v_hd * cfg.gdp_qk_hd * 4),
-        (&g.conv_q, &sp.conv_q_snap, qk * hist),
-        (&g.conv_k, &sp.conv_k_snap, qk * cfg.gdp_nh * hist),
-        (&g.conv_v, &sp.conv_v_snap, cfg.gdp_v_heads * cfg.gdp_nh * cfg.gdp_v_hd * hist),
-    ]
-}
-
-/// A copy of the state of every conversation that has drafts in the pass: without any there is nothing to take back.
-unsafe fn snapshot_gdp_state(c: &Ctx, d: &Dev, cfg: &Cfg, segs: &[Seg]) -> Res<()> {
-    for l in &d.layers {
-        let MixerD::Gdp(g) = &l.mixer else { continue };
-        let Some(sp) = &g.spec else { continue };
-        for (at, sg) in segs.iter().enumerate().filter(|(_, sg)| sg.n > 1) {
-            for (own, snap, len) in gdp_state(g, sp, cfg) {
-                unsafe { cu::memcpy_dtod_async(snap.ptr + (at * len) as u64, own.ptr + (sg.seat * len) as u64, len, c.stream).map_err(derr)? };
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Of the rows of `sg`, conversation `at` of the last pass, the first `keep` stay in its state.
-unsafe fn restore_gdp_prefix(c: &Ctx, d: &Dev, cfg: &Cfg, sg: &Seg, at: usize, keep: usize) -> Res<()> {
-    let f = &d.fx;
-    let q_dim = cfg.gdp_qk_heads * cfg.gdp_qk_hd;
-    let k_dim = cfg.gdp_qk_heads * cfg.gdp_nh * cfg.gdp_qk_hd;
-    let v_dim = cfg.gdp_v_heads * cfg.gdp_nh * cfg.gdp_v_hd;
-    let (qd_i, kd_i, vd_i) = (q_dim as i32, k_dim as i32, v_dim as i32);
-    let qkv_tot = (q_dim + k_dim + v_dim) as u64;
-    let (qkh_i, vh_i, nh_i) = (
-        cfg.gdp_qk_heads as i32,
-        cfg.gdp_v_heads as i32,
-        cfg.gdp_nh as i32,
-    );
-    let (ck_i, keep_i) = (cfg.gdp_conv_k as i32, keep as i32);
-    let eps = cfg.eps as f32;
-    let (has_lb, lb) = match cfg.decay_lower_bound {
-        Some(v) => (1i32, v),
-        None => (0i32, 0.0f32),
-    };
-    let nul = 0u64;
-    for l in &d.layers {
-        if let MixerD::Gdp(g) = &l.mixer {
-            let sp = g.spec.as_ref().ok_or("GDP spec buffers missing")?;
-            unsafe {
-                let state = gdp_state(g, sp, cfg);
-                for (own, snap, len) in state {
-                    cu::memcpy_dtod_async(own.ptr + (sg.seat * len) as u64, snap.ptr + (at * len) as u64, len, c.stream).map_err(derr)?;
-                }
-                let [s_own, q_own, k_own, v_own] = state.map(|(own, _, len)| own.ptr + (sg.seat * len) as u64);
-                let tape = |b: &Buf, width: usize| b.ptr + (sg.row * width * 4) as u64;
-                if keep > 0 {
-                    c.launch(
-                        f.gdp_conv_silu_qkv,
-                        (qkv_tot.div_ceil(256) as u32, 1),
-                        256,
-                        0,
-                        kargs!(
-                            tape(&sp.tape_q, q_dim),
-                            g.q_conv.ptr,
-                            q_own,
-                            d.qc_f.ptr,
-                            qd_i,
-                            tape(&sp.tape_k, k_dim),
-                            g.k_conv.ptr,
-                            k_own,
-                            d.kc_f.ptr,
-                            kd_i,
-                            tape(&sp.tape_v, v_dim),
-                            g.v_conv.ptr,
-                            v_own,
-                            d.vc_f.ptr,
-                            vd_i,
-                            keep_i,
-                            ck_i,
-                            nul,
-                            nul,
-                            nul
-                        ),
-                    )?;
-                    c.launch(
-                        f.gdp_scan,
-                        (cfg.gdp_v_heads as u32, 1),
-                        512,
-                        0,
-                        kargs!(
-                            nul,
-                            d.kc_f.ptr,
-                            d.vc_f.ptr,
-                            nul,
-                            tape(&sp.tape_decay, cfg.gdp_v_heads),
-                            tape(&sp.tape_beta, cfg.gdp_v_heads * cfg.gdp_nh),
-                            g.a_log.ptr,
-                            g.dt_bias.ptr,
-                            g.o_norm.ptr,
-                            s_own,
-                            nul,
-                            nul,
-                            nul,
-                            nul,
-                            keep_i,
-                            qkh_i,
-                            vh_i,
-                            nh_i,
-                            eps,
-                            has_lb,
-                            lb
-                        ),
-                    )?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 /// The rows' embeddings: the tokens', or the pictures' where `pic` has one.
 fn embed<'a>(m: &Model, ids: &[u32], pic: impl Fn(usize) -> Option<&'a [f32]>) -> Vec<f32> {
     let dim = m.cfg.dim;
@@ -9572,7 +9431,7 @@ impl Dev {
                 (&g.conv_k, qk * cfg.gdp_nh * hist),
                 (&g.conv_v, cfg.gdp_v_heads * cfg.gdp_nh * cfg.gdp_v_hd * hist),
             ] {
-                all.push((b.ptr + (seat * len) as u64, len));
+                all.push((b.ptr + (self.state_at[seat] * len) as u64, len));
             }
         }
         if let Some(m) = &self.mtp {
@@ -9580,6 +9439,21 @@ impl Dev {
         }
         all.retain(|a| a.1 > 0);
         all
+    }
+
+    /// A state of its own for every row of a check but a conversation's last, whose is the seat's: [`Stack::keep`] then says
+    /// which of them is the seat's from there on.
+    fn way_back(&mut self, segs: &[Seg]) -> Res<()> {
+        let mut free = (0..talks::seats() + row_states()).filter(|s| !self.state_at.contains(s)).collect::<Vec<_>>().into_iter();
+        for sg in segs {
+            let mut slots = 0u64;
+            for row in 0..sg.n - 1 {
+                let s = free.next().filter(|&s| row < 7 && s < 256).ok_or("drafts without a way back")?;
+                slots |= 0xff << 56 | (s as u64) << (8 * row);
+            }
+            self.state_rows[sg.seat] = slots;
+        }
+        Ok(())
     }
 
     /// The conversation in `seat` can come back to where it stands now.
@@ -9850,8 +9724,8 @@ impl Stack for Dev {
             drain_ready_promos(c, d)?;
         }
         let drafts = segs.iter().any(|s| s.n > 1);
-        if drafts && d.layers.iter().any(|l| matches!(&l.mixer, MixerD::Gdp(g) if g.spec.is_none())) {
-            return Err("drafts without a way back".into());
+        if drafts {
+            d.way_back(segs)?;
         }
         let emb = embed(m, ids, |_| None);
         let has_cpu_dec_path = d.layers.iter().any(|l| matches!(&l.ffn, FfnD::Moe(m) if m.has_cpu_dec));
@@ -9861,16 +9735,14 @@ impl Stack for Dev {
         unsafe {
             cu::memcpy_htod_async(d.emb.ptr, &emb, c.stream).map_err(derr)?;
             put_segs(c, d, segs)?;
-            if drafts {
-                snapshot_gdp_state(c, d, cfg, segs)?;
-            }
             let timed = kt_step();
             if timed {
                 super::super::kt_start();
             }
             if can_graph {
                 let grid = (segs[0].pos + 1).next_power_of_two().clamp(8, d.cap);
-                let key = (n, 1, grid);
+                // the state's place is a part of the recorded launches
+                let key = (n, 1 + segs[0].seat * 256 + d.state_at[segs[0].seat], grid);
                 if !d.graphs.contains_key(&key) {
                     let dd: &Dev = d;
                     let exec = capture(c, || run_step(c, dd, m.layers, cfg, segs, Some(grid), true, false, false))?;
@@ -9913,7 +9785,7 @@ impl Stack for Dev {
         Ok((picks, logits))
     }
 
-    fn keep(&mut self, m: &Model<'_>, sg: &Seg, at: usize, keep: usize, own: bool) -> Res<()> {
+    fn keep(&mut self, m: &Model<'_>, sg: &Seg, _at: usize, keep: usize, own: bool) -> Res<()> {
         let (c, d, cfg, dim) = (card()?, self, m.cfg, m.cfg.dim);
         // it may lie elsewhere than when the pass ran
         let sg = &Seg { base: d.seats.base(sg.seat), ..*sg };
@@ -9921,7 +9793,7 @@ impl Stack for Dev {
             return Err(format!("{keep} of {} rows hold", sg.n));
         }
         if keep < sg.n {
-            unsafe { restore_gdp_prefix(c, d, cfg, sg, at, keep)? };
+            d.state_at[sg.seat] = (d.state_rows[sg.seat] >> (8 * (keep - 1)) & 255) as usize;
         }
         d.stood[sg.seat] = sg.pos + keep;
         if d.mtp.is_none() {

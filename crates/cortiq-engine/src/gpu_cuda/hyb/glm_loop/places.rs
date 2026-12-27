@@ -91,11 +91,6 @@ impl Shape {
         self.down.end
     }
 
-    /// Whether the card can lay it back out as the file has it.
-    fn returns(&self) -> bool {
-        !self.pair.two_bits && !self.down.two_bits
-    }
-
     /// Bytes of the file's planes on the card while they become tiles.
     fn stage(&self) -> usize {
         let one = |two: bool, rows: usize, cols: usize| {
@@ -190,8 +185,9 @@ fn plan(held: &ExpertBytes<'_>, ids: Ids, s: &Shape, base: u64, stage: u64) -> R
 pub(super) struct Packers {
     pub(super) hfx: Arc<HFuncs>,
     pub(super) ladder: cs::CUfunction,
-    /// The ways back: the codes; the ladders and the scales' codes.
+    /// The ways back: the codes of four bits, of two; the ladders and the scales' codes.
     pub(super) unpack: cs::CUfunction,
+    pub(super) unpack2: cs::CUfunction,
     pub(super) unrung: cs::CUfunction,
 }
 
@@ -510,7 +506,7 @@ impl Drop for Ring {
 /// What an expert without a place costs, in ms: a first launch behind the bus, bringing one; a row of one on the host, a
 /// further row of the same one there.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Pace {
+pub(in crate::gpu_cuda) struct Pace {
     pub(super) start: f32,
     pub(super) bus: f32,
     pub(super) host: f32,
@@ -531,13 +527,36 @@ impl Pace {
         Self { start: 0.05, bus: ms(50.0), host, row: host * 0.25, given: given.is_some(), row_seen: false }
     }
 
+    /// First guesses in ms, before either way has been timed.
+    pub(in crate::gpu_cuda) fn guess(bus: f32, host: f32) -> Self {
+        Self { start: 0.02, bus, host, row: host * 0.25, given: false, row_seen: false }
+    }
+
+    /// The bus took `ms` for `n` experts.
+    pub(in crate::gpu_cuda) fn bus_took(&mut self, n: usize, ms: f32) {
+        if n > 0 && ms > 0.0 {
+            self.bus *= (ms / (self.start + self.bus * n as f32)).clamp(0.5, 2.0).powf(0.1);
+        }
+    }
+
+    /// A way that got nothing of a layer looks a little better by the next, until it is timed again.
+    pub(in crate::gpu_cuda) fn idle(&mut self, host: bool, bus: bool) {
+        if host && !self.given {
+            self.host *= 0.9998;
+            self.row *= 0.9998;
+        }
+        if bus {
+            self.bus *= 0.9998;
+        }
+    }
+
     pub(super) fn on_host(&self, rows: usize) -> f32 {
         self.host + self.row * (rows - 1) as f32
     }
 
     /// Of experts with `rows` rows each, the fewest first, how many the host takes, so that it and the bus end early; the
     /// bus takes `most` at most, and only after the `behind` ms it is busy already.
-    pub(super) fn share(&self, rows: &[usize], most: usize, behind: f32) -> usize {
+    pub(in crate::gpu_cuda) fn share(&self, rows: &[usize], most: usize, behind: f32) -> usize {
         let (mut best, mut host) = ((f32::INFINITY, rows.len()), 0.0f32);
         for n in 0..=rows.len() {
             let over = rows.len() - n;
@@ -554,7 +573,7 @@ impl Pace {
     }
 
     /// The host took `ms` for experts with `rows` rows each.
-    pub(super) fn took(&mut self, rows: impl Iterator<Item = usize>, ms: f32) {
+    pub(in crate::gpu_cuda) fn took(&mut self, rows: impl Iterator<Item = usize>, ms: f32) {
         if self.given || ms <= 0.0 {
             return;
         }
@@ -683,10 +702,8 @@ impl Mover {
         let (mut at, mut j) = (self.stage.ptr, 0);
         for (p, n) in [(&s.pair, 2usize), (&s.down, 1)] {
             let rows = p.rows / n;
-            if p.two_bits {
-                return Err("no way back for an expert of two bits".into());
-            }
-            let (params, codes, stride) = q4tp_sections(rows, p.cols);
+            let (params, codes, stride) = if p.two_bits { q2tp_sections(rows, p.cols) } else { q4tp_sections(rows, p.cols) };
+            let unpack = if p.two_bits { self.fx.unpack2 } else { self.fx.unpack };
             let mut raw = [(0u64, 0u64); 2];
             for r in &mut raw[..n] {
                 let (to, len) = room.matrix(j);
@@ -707,7 +724,7 @@ impl Mover {
             let (rows_i, cols_i, stride_i, ccb) = (p.rows as i32, p.cols as i32, stride as i32, cc_bytes() as i32);
             let lanes = (p.rows as u64).div_ceil(16) * p.cols as u64;
             unsafe {
-                self.c.launch_on(self.stream, self.fx.unpack, (lanes.div_ceil(256) as u32, 1), 256, 0, kargs!(job.w, a.0, b.0, pair, rows_i, cols_i))?;
+                self.c.launch_on(self.stream, unpack, (lanes.div_ceil(256) as u32, 1), 256, 0, kargs!(job.w, a.0, b.0, pair, rows_i, cols_i))?;
                 self.c.launch_on(self.stream, self.fx.unrung, (p.rows as u32, 1), 256, 0, kargs!(job.aux0, job.aux1, la, lb, a.1, b.1, stride_i, pair, rows_i, cols_i, ccb))?;
             }
         }
@@ -1281,7 +1298,7 @@ impl Places {
                 };
                 // it goes to the shelf, where the one that comes leaves its place to somebody
                 let shape = self.shapes[old as usize];
-                if let Some(room) = Some(()).filter(|()| shape.returns()).and_then(|()| shelf.take_back(first + old as usize)) {
+                if let Some(room) = shelf.take_back(first + old as usize) {
                     found = Some((slot, Some((room, self.ids[old as usize], shape))));
                     break;
                 }

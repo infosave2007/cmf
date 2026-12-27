@@ -5826,6 +5826,8 @@ fn cuda_spec_round(
     let mut drawn: Vec<crate::sampler::Sparse> = Vec::new();
     let race = state.cuda.as_ref().is_some_and(|d| d.flash_len() > 0 && d.has_mtp() && !d.flash_behind()) && !draft_trace();
     let asked = !race || (drafts.is_empty() && budget > 0 && state.cuda_race.asks(next_pos));
+    // the block alone where experts come and go: a further draft brings experts of its own, and its price is the machine's
+    let priced = !race && dflash_keep_env().is_none() && state.cuda.as_mut().is_some_and(|d| d.flash_len() > 0 && !d.flash_behind() && d.partly()) && !draft_trace();
     if race && let Some(dev) = state.cuda.as_mut() {
         dev.flash_rest(!asked);
     }
@@ -5865,6 +5867,8 @@ fn cuda_spec_round(
                 let keep = if race {
                     let head = state.mtp.as_ref().map_or(1, |h| h.k).min(depth.held.len());
                     state.cuda_race.block(&conf, &depth.held()[..head])
+                } else if priced {
+                    state.cuda_race.block(&conf, &[])
                 } else {
                     flash_keep(&conf)
                 };
@@ -6057,7 +6061,7 @@ fn cuda_spec_round(
             state.token_history.extend_from_slice(&ids[..a + 1]);
             state.pos = next_pos + a + 1;
             state.cuda = Some(dev);
-            if race && !copied {
+            if (race || priced && block) && !copied {
                 let ms = |t: std::time::Duration| t.as_secs_f64() * 1e3;
                 state.cuda_race.note(block, k, ms(t_draft), ms(t_round.elapsed()));
             }
@@ -6723,7 +6727,8 @@ fn flash_beside(layers: &[Layer]) -> bool {
 
 /// Whether the MTP head and the DFlash drafter share the rounds of an answer (`DraftRace`): `CMF_DFLASH_PICK=auto`, and
 /// unset where it was measured, on V100 and on one Blackwell card (a PRO 6000, the NVFP4 file, sampled: 593 tok/s with
-/// both, 554 with the block alone, 551 with the head alone; Russian 428, 368, 463). `dflash` and `mtp` pin one of them,
+/// both, 554 with the block alone, 551 with the head alone; Russian 428, 368, 463), and on an RTX 3060 (the `q4tp` file,
+/// greedy: 104 with both, 97 with the block alone; Russian 80 and 70). `dflash` and `mtp` pin one of them,
 /// `CMF_DFLASH=1` (the web panel's "DFlash") the block.
 #[cfg(feature = "cuda")]
 fn race_on() -> bool {
@@ -6731,7 +6736,8 @@ fn race_on() -> bool {
         Ok("auto") => true,
         Ok("dflash" | "mtp") => false,
         _ => {
-            (crate::gpu_cuda::volta() || (crate::gpu_cuda::cc_major() == 12 && crate::gpu_cuda::spread_ords().0.len() <= 1))
+            let one = crate::gpu_cuda::spread_ords().0.len() <= 1;
+            (crate::gpu_cuda::volta() || one && (crate::gpu_cuda::cc_major() == 12 || crate::gpu_cuda::cc_86()))
                 && std::env::var("CMF_DFLASH").as_deref().map(str::trim) != Ok("1")
         }
     }
@@ -6739,13 +6745,13 @@ fn race_on() -> bool {
 
 /// Whether the cards hold the whole file with 2 GB to spare: only then is there room for a second drafter. Where experts
 /// come and go, the MTP head's half a gigabyte is worth more as their places (two V100 kept to 16 GB: 125 tok/s with
-/// both drafters, 134 with the DFlash block alone; one Blackwell card with 16 GB free: 461 and 465).
-/// `CMF_DFLASH_PICK=auto` loads both all the same.
+/// both drafters, 134 with the DFlash block alone; one Blackwell card with 16 GB free: 461 and 465). An RTX 3060, whose
+/// steps are long and whose bus is wide, is faster with both ([`race_on`]). `CMF_DFLASH_PICK=auto` loads both all the same.
 #[cfg(feature = "cuda")]
 fn cards_hold(layers: &[Layer]) -> bool {
     let file = model_of(layers).and_then(|m| std::fs::metadata(&m.path).ok()).map_or(u64::MAX, |m| m.len());
     let cards = crate::gpu_cuda::spread_ords().0.len() as u64;
-    std::env::var("CMF_DFLASH_PICK").is_ok_and(|v| v.trim() == "auto") || file.saturating_add(2 << 30) <= cards * crate::gpu_cuda::vram_budget()
+    std::env::var("CMF_DFLASH_PICK").is_ok_and(|v| v.trim() == "auto") || crate::gpu_cuda::cc_86() || file.saturating_add(2 << 30) <= cards * crate::gpu_cuda::vram_budget()
 }
 
 /// `CMF_QWEN_DRAFT_TRACE=1`: every round drafts with both, the answer moves by one token, and the round's drafts, their
@@ -6817,12 +6823,18 @@ fn flash_parts(globals: &Globals, layers: &[Layer], head: bool) -> Option<crate:
     }
 }
 
+/// `CMF_QWEN_DFLASH_KEEP`, where it is set.
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+fn dflash_keep_env() -> Option<f32> {
+    static V: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_QWEN_DFLASH_KEEP").ok().and_then(|v| v.trim().parse().ok()))
+}
+
 /// How many of a block's drafts a round verifies: those whose chance to stand with all before them (the product of the
 /// selector's shares) is at least `CMF_QWEN_DFLASH_KEEP`, one at the least.
 #[cfg(any(feature = "cuda", feature = "gpu"))]
 fn flash_keep(conf: &[f32]) -> usize {
-    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    let keep = *V.get_or_init(|| std::env::var("CMF_QWEN_DFLASH_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.4));
+    let keep = dflash_keep_env().unwrap_or(0.4);
     let mut p = 1f32;
     conf.iter().take_while(|&&c| { p *= c; p >= keep }).count().max(1).min(conf.len())
 }
