@@ -2607,6 +2607,36 @@ mod tests {
         }
     }
 
+    /// A draw beside a drawn draft has the plain sampler's distribution, whatever the draft came from.
+    #[test]
+    fn a_draw_beside_a_drawn_draft_keeps_the_distribution() {
+        let logits: Vec<f32> = (0..24).map(|i| 3.0 * (i as f32 * 0.61).sin()).collect();
+        let config = SamplerConfig { temperature: 0.8, top_p: 0.95, top_k: 12, repetition_penalty: 1.0, ..Default::default() };
+        // the draft's shares: some of the row's likely ids, one id the sampler never takes
+        let never = (0..24u32).min_by(|&a, &b| logits[a as usize].total_cmp(&logits[b as usize])).unwrap();
+        let mut q: Vec<(u32, f32)> = (0..24u32).filter(|i| i % 3 == 0 && *i != never).map(|i| (i, 1.0 + i as f32)).chain([(never, 9.0)]).collect();
+        q.sort_by_key(|e| e.0);
+        let all: f32 = q.iter().map(|e| e.1).sum();
+        q.iter_mut().for_each(|e| e.1 /= all);
+        const N: usize = 60_000;
+        let (mut plain, mut beside, mut kept) = ([0f64; 24], [0f64; 24], 0usize);
+        let (mut rng, mut scratch) = (SplitMix64::new(11), SamplerScratch::default());
+        for _ in 0..N {
+            plain[sample_with_scratch_pool(&logits, &config, &[], &mut rng, &mut scratch, None) as usize] += 1.0;
+            let d = draw_sparse(&q, &mut rng);
+            let t = sample_beside(&logits, &config, &[], &q, d, &mut rng, &mut scratch, None);
+            beside[t as usize] += 1.0;
+            kept += usize::from(t == d);
+        }
+        for i in 0..24 {
+            // five standard deviations of the difference of two counts
+            let far = 5.0 * (plain[i] + beside[i] + 1.0).sqrt();
+            assert!((plain[i] - beside[i]).abs() <= far, "id {i}: {} plain draws, {} beside a draft", plain[i], beside[i]);
+        }
+        assert_eq!(beside[never as usize], 0.0);
+        assert!(kept > N / 20, "a draft held {kept} times of {N}");
+    }
+
     #[test]
     fn same_seed_same_sequence() {
         let logits: Vec<f32> = (0..32).map(|i| (i as f32 * 0.37).sin()).collect();
