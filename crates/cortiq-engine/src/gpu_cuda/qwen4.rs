@@ -1057,9 +1057,11 @@ fn gdn_coal() -> bool {
     *V.get_or_init(|| cc80_default_on("CMF_QWEN_GDN_COAL"))
 }
 
+/// The small f16 planes as rows (kind 17), which `q4_mvh*` alone reads: only where the small path's matvecs run on it
+/// ([`mv_tc`]). Elsewhere (compute capability 8.x by default) they are kind 16, in the lane order of `q4_mvb*`.
 fn mv_f16_tc() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| cc80_default_on("CMF_QWEN_MV_F16_TC"))
+    *V.get_or_init(|| mv_tc() && cc80_default_on("CMF_QWEN_MV_F16_TC"))
 }
 
 fn route_units_on() -> bool {
@@ -8769,15 +8771,14 @@ impl Core {
         // on the V100 a small f32 plane (the GDN's gate rows) goes along with the q8_2f jobs, a block a row
         // (`mvh_f32_v100`): one launch, and 1 us of the card where its own launch took 28
         let along = self.c.is_volta() && ops.iter().any(|o| o.kind == 7);
-        let tc_kind = |o: &SOp| o.kind == 7 || (mv_f16_tc() && o.kind == 17) || (along && o.kind == 4 && o.rows <= 256);
+        // the f32 kernels take a row-major f16 plane for f32 rows
+        let f16_rows = ops.iter().any(|o| o.kind == 17);
+        let tc_kind = |o: &SOp| o.kind == 7 && !q4 || o.kind == 17 || (along && o.kind == 4 && o.rows <= 256);
         let all_tc = ops.iter().all(tc_kind);
         // the tensor-core launches: the q8_2f (and kind-17 f16) jobs in one launch of their own (no staged rows), the others after it
         // in the f32 code and its staging
         let tc = !exact
-            && !q4
-            && !use_q
-            && n >= mv_tc_min_rows()
-            && mv_tc()
+            && (f16_rows || !q4 && !use_q && n >= mv_tc_min_rows() && mv_tc())
             && cols.is_multiple_of(64)
             && xstride.is_multiple_of(4)
             && x.is_multiple_of(16)
@@ -8824,6 +8825,9 @@ impl Core {
     /// `mvb_x` on the f32 kernels (the int8-input and q4tp ones where those apply).
     fn mvb_x_f32(&self, ops: &[SOp], x: u64, xstride: usize, cols: usize, n: usize, exact: bool) -> Res<()> {
         let sm = &self.q.sm;
+        if ops.iter().any(|o| o.kind == 17) {
+            return Err("qwen4 cuda: a row-major f16 plane on kernels that do not read it".into());
+        }
         let q4 = ops.iter().any(|o| o.kind == 13);
         let use_q = !exact && !q4 && mv_int8();
         let (fam, fam512) = if q4 {
