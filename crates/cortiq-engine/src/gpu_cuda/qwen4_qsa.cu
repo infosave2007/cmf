@@ -678,6 +678,209 @@ extern "C" __global__ void __launch_bounds__(1024) q4_idx_bits32(const float* __
                                                                  const int* __restrict__ pos_p, int cr, int keep, int cap)
 { idx_bits_t<32, 1024>(sc, bits, pos_p, cr, keep, cap); }
 
+// The same scores and choice in less time (`CMF_QWEN_IDX2=0`: the pair above). `q4_idx_score2`: a warp 32 keys, four lanes a
+// key's quarter each, so that a query loaded once serves four keys; every score of a complete block is counted in its row's
+// histogram as well (`hist [n][IX_BINS]`, zero before and after: 256 bins an octave from 2^-8 to 2^8). `q4_idx_sel` then
+// knows the bin the `keep`-th best falls in before it reads a score, takes those above it as they come and ranks the few inside.
+#define IX_BINS 4096
+__device__ __forceinline__ int ix_bin(u32 v)   // of the bits of a score >= 0
+{
+    const int b = (int)(v >> 15) - ((127 - 8) << 8);
+    return b < 0 ? 0 : b >= IX_BINS ? IX_BINS - 1 : b;
+}
+extern "C" __global__ void __launch_bounds__(128) q4_idx_score2(const float* __restrict__ iq, const float* __restrict__ bkey,
+                                                                float* __restrict__ sc, u32* __restrict__ hist, const int* __restrict__ pos_p,
+                                                                int n, int cr, int cap, float inv)
+{
+    // four index heads of 128, the four quarters of a query side by side: a load of a warp has no two lanes in one bank
+    __shared__ float4 q[8 * 4 * 32];
+    const int tid = threadIdx.x, lane = tid & 31, part = lane & 3, b0 = 128 * (int)blockIdx.x + 32 * (tid >> 5) + 4 * (lane >> 2);
+    float4 k[4][8];
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+#pragma unroll
+        for (int i = 0; i < 8; i++) k[j][i] = b0 + j < cap ? ((const float4*)(bkey + (u64)(b0 + j) * 128))[8 * part + i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    PDL_PRO();
+    const int pos = pos_p[0];
+    if (128 * (int)blockIdx.x >= (pos + n) / cr) return;
+    {
+        float4 v[8];
+#pragma unroll
+        for (int i = 0; i < 8; i++) if (i < n) v[i] = ((const float4*)iq)[128 * i + tid];
+#pragma unroll
+        for (int i = 0; i < 8; i++) if (i < n) q[128 * i + (tid & 96) + 4 * (tid & 7) + ((tid >> 3) & 3)] = v[i];
+    }
+    __syncthreads();
+    for (int t = 0; t < n; t += 2) {
+        // [key and row][head], then folded over the four lanes: lane p ends with pairs 2 p and 2 p + 1
+        float a[8][4];
+#pragma unroll
+        for (int rh = 0; rh < 8; rh++) {
+            const float4* qp = q + (t * 4 + rh) * 32 + part;
+            const bool on = t + (rh >> 2) < n;
+#pragma unroll
+            for (int j = 0; j < 4; j++) a[2 * j + (rh >> 2)][rh & 3] = 0.0f;
+            if (on) {
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    const float4 u = qp[4 * i];
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        float& s = a[2 * j + (rh >> 2)][rh & 3];
+                        s = fmaf(u.w, k[j][i].w, fmaf(u.z, k[j][i].z, fmaf(u.y, k[j][i].y, fmaf(u.x, k[j][i].x, s))));
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int o = 2; o > 0; o >>= 1) {
+            const bool up = lane & o;
+#pragma unroll
+            for (int p = 0; p < 2 * o; p++)
+#pragma unroll
+                for (int h = 0; h < 4; h++) {
+                    const float kp = up ? a[p + 2 * o][h] : a[p][h], sd = up ? a[p][h] : a[p + 2 * o][h];
+                    a[p][h] = kp + __shfl_xor_sync(0xffffffffu, sd, o);
+                }
+        }
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            // (the pair's key is the lane's place among its four)
+            const int b = b0 + part, tr = t + r;
+            if (tr < n && b < cap && b < (pos + tr + 1) / cr) {
+                const float s = (fmaxf(a[r][0], 0.0f) + fmaxf(a[r][1], 0.0f) + fmaxf(a[r][2], 0.0f) + fmaxf(a[r][3], 0.0f)) * inv;
+                sc[(u64)tr * cap + b] = s;
+                atomicAdd(&hist[tr * IX_BINS + ix_bin((u32)__float_as_int(s))], 1u);
+            }
+        }
+    }
+}
+
+// bits[t][cap / 32] as `q4_idx_bits*` leaves them: the `keep` best complete blocks of row t, ties to the lower number. A
+// block a row, 512 threads; pass k of the scores is places 512 k + tid, so a warp's ballot is a word of the bits.
+extern "C" __global__ void __launch_bounds__(512) q4_idx_sel(const float* __restrict__ sc, u32* __restrict__ hist, u32* __restrict__ bits,
+                                                             const int* __restrict__ pos_p, int cr, int keep, int cap)
+{
+    __shared__ int cw[16];
+    __shared__ int edge, above, cnt;
+    __shared__ u32 cv[1024];
+    __shared__ int ci[1024];
+    __shared__ u32 bm[1024];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, r = blockIdx.x, mw = cap >> 5, kn = cap >> 9;
+    PDL_PRO();
+    const int complete = (pos_p[0] + r + 1) / cr;
+    u32* out = bits + (u64)r * mw;
+    u32* hs = hist + r * IX_BINS;
+    u32 c[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) c[j] = hs[8 * (511 - tid) + 7 - j];   // from the top bin down
+#pragma unroll
+    for (int j = 0; j < 8; j++) hs[8 * (511 - tid) + 7 - j] = 0u;
+    if (complete <= keep) {
+        for (int i = tid; i < mw; i += 512) out[i] = (i + 1) * 32 <= complete ? 0xffffffffu : i * 32 < complete ? (1u << (complete - i * 32)) - 1u : 0u;
+        return;
+    }
+    if (tid == 0) { cnt = 0; edge = 0; above = 0; }
+    int own = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++) own += (int)c[j];
+    int run = own;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) { const int v = __shfl_up_sync(0xffffffffu, run, o); if (lane >= o) run += v; }
+    if (lane == 31) cw[warp] = run;
+    __syncthreads();
+    run -= own;
+#pragma unroll
+    for (int w = 0; w < 16; w++) if (w < warp) run += cw[w];
+    if (run < keep && run + own >= keep) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            if (run < keep && run + (int)c[j] >= keep) { edge = 8 * (511 - tid) + 7 - j; above = run; }
+            run += (int)c[j];
+        }
+    }
+    __syncthreads();
+    const int eb = edge, need = keep - above;
+    const u32* row = (const u32*)(sc + (u64)r * cap);
+    // the scores above the bin into the bits, those inside it into a list
+    for (int k0 = 0; k0 < kn; k0 += 8) {
+        u32 v[8];
+#pragma unroll
+        for (int j = 0; j < 8; j++) { const int at = 512 * (k0 + j) + tid; v[j] = k0 + j < kn && at < complete ? row[at] : 0xffffffffu; }
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+            if (k0 + j >= kn) break;
+            const int b = v[j] != 0xffffffffu ? ix_bin(v[j]) : -1;
+            const u32 up = __ballot_sync(0xffffffffu, b > eb), in = __ballot_sync(0xffffffffu, b == eb);
+            if (lane == 0) bm[16 * (k0 + j) + warp] = up;
+            if (in) {
+                int at = 0;
+                if (lane == 0) at = atomicAdd(&cnt, __popc(in));
+                at = __shfl_sync(0xffffffffu, at, 0) + __popc(in & ((1u << lane) - 1u));
+                if (b == eb && at < 1024) { cv[at] = v[j]; ci[at] = 512 * (k0 + j) + tid; }
+            }
+        }
+    }
+    __syncthreads();
+    const int m = cnt;
+    if (m <= 1024) {
+        for (int i = tid; i < m; i += 512) {
+            const u32 v = cv[i];
+            const int at = ci[i];
+            int rank = 0;
+            for (int j = 0; j < m; j++) rank += cv[j] > v || (cv[j] == v && ci[j] < at);
+            if (rank < need) atomicOr(&bm[at >> 5], 1u << (at & 31));
+        }
+    } else {
+        // a crowded bin (zeros, as a rule): its threshold bit by bit, then the first of the equal ones
+        u32 l = 0u;
+        for (int bit = 31; bit >= 0; bit--) {
+            const u32 mid = l | 1u << bit;
+            int s = 0;
+            for (int k = 0; k < kn; k++) { const int at = 512 * k + tid; if (at < complete && row[at] >= mid) s++; }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+            if (lane == 0) cw[warp] = s;
+            __syncthreads();
+            s = 0;
+#pragma unroll
+            for (int w = 0; w < 16; w++) s += cw[w];
+            __syncthreads();
+            if (s >= keep) l = mid;
+        }
+        int before = 0;   // the equal ones of the words before, as every thread counts them
+        int more = 0;
+        for (int k = 0; k < kn; k++) {
+            const int at = 512 * k + tid;
+            const u32 up = __ballot_sync(0xffffffffu, at < complete && row[at] > l);
+            if (lane == 0) bm[16 * k + warp] = up;
+            more += __popc(up);
+        }
+        if (lane == 0) cw[warp] = more;
+        __syncthreads();
+        int left = keep;
+#pragma unroll
+        for (int w = 0; w < 16; w++) left -= cw[w];
+        for (int k = 0; k < kn; k++) {
+            __syncthreads();
+            const int at = 512 * k + tid;
+            const u32 eq = __ballot_sync(0xffffffffu, at < complete && row[at] == l);
+            if (lane == 0) cw[warp] = __popc(eq);
+            __syncthreads();
+            int f = before;
+#pragma unroll
+            for (int w = 0; w < 16; w++) { if (w < warp) f += cw[w]; before += cw[w]; }
+            u32 take = 0u;
+            if (lane == 0) {
+                for (u32 e = eq; e && f < left; e &= e - 1u, f++) take |= e & (0u - e);
+                bm[16 * k + warp] |= take;
+            }
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < mw; i += 512) out[i] = bm[i];
+}
+
 // The rows' kept blocks together: ent[0] entries `block | rows << 24` in ascending order, of the blocks complete before the
 // window's first row ends (the ones after are the last slice's). One block of 256 threads over `mwords` <= 1024 words.
 extern "C" __global__ void __launch_bounds__(256) q4_idx_union_g(const u32* __restrict__ bits, u32* __restrict__ ent,

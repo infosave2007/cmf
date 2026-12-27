@@ -141,3 +141,70 @@ extern "C" __global__ void q4_exp_sumh(const int* __restrict__ ref, const u16* _
     }
     ((float4*)(blk + t * hid))[r] = a;
 }
+
+// A prompt chunk's picks [n][topk] into the units of the grouped experts, on the card (every expert in its slot): counted
+// (`q4_xg_count`), planned (`q4_xg_plan`), the rows given out (`q4_xg_put`). Units as the host lays them for `q4_xf_gu*`: slot,
+// first row, rows (`ur` at most); the shared expert's `nsh` first, whose rows are 0 .. n - 1, then the routed ones, most rows
+// first; the ones left of `umax` are empty. rt: a row's token, rk: its place t kk + k, ref: a place's output row. The order of
+// an expert's rows is as they come: a row's values do not depend on its neighbours. cnt [2][ne]: the counts, zero between two
+// layers, then where an expert's next row goes. ne <= 1024.
+extern "C" __global__ void __launch_bounds__(256) q4_xg_count(const int* __restrict__ picks, u32* __restrict__ cnt, int np, int ne)
+{
+    __shared__ u32 h[1024];
+    const int tid = threadIdx.x;
+#pragma unroll
+    for (int e = tid; e < 1024; e += 256) h[e] = 0u;
+    PDL_PRO();
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 16; j++) {
+        const int at = 4096 * (int)blockIdx.x + 256 * j + tid;
+        const int e = at < np ? picks[at] : -1;
+        if ((u32)e < (u32)ne) atomicAdd(&h[e], 1u);
+    }
+    __syncthreads();
+    for (int e = tid; e < ne; e += 256) if (h[e]) atomicAdd(&cnt[e], h[e]);
+}
+extern "C" __global__ void __launch_bounds__(256) q4_xg_plan(u32* __restrict__ cnt, const unsigned long long* __restrict__ tbl,
+                                                             unsigned long long shared, int4* __restrict__ units, int n, int ne, int ur,
+                                                             int nsh, int umax)
+{
+    __shared__ int c[1024];
+    __shared__ int total;
+    const int tid = threadIdx.x;
+    PDL_PRO();
+    for (int e = tid; e < ne; e += 256) { c[e] = (int)cnt[e]; cnt[e] = 0u; }
+    if (tid == 0) total = nsh;
+    __syncthreads();
+    for (int i = tid; i < nsh; i += 256) units[i] = make_int4((int)(u32)shared, (int)(u32)(shared >> 32), i * ur, min(ur, n - i * ur));
+    int own = 0;
+    for (int e = tid; e < ne; e += 256) {
+        const int ce = c[e];
+        int row = nsh ? n : 0, at = nsh;
+        for (int x = 0; x < ne; x++)
+            if (c[x] > ce || (c[x] == ce && x < e)) { row += c[x]; at += (c[x] + ur - 1) / ur; }
+        cnt[ne + e] = (u32)row;
+        const unsigned long long sl = tbl[e];
+        for (int k = 0; k * ur < ce; k++, own++)
+            units[at + k] = make_int4((int)(u32)sl, (int)(u32)(sl >> 32), row + k * ur, min(ur, ce - k * ur));
+    }
+    if (own) atomicAdd(&total, own);
+    __syncthreads();
+    for (int i = tid; i < umax; i += 256) if (i >= total) units[i] = make_int4(0, 0, 0, 0);
+}
+extern "C" __global__ void q4_xg_put(const int* __restrict__ picks, u32* __restrict__ next, int* __restrict__ rt, int* __restrict__ rk,
+                                     int* __restrict__ ref, int n, int topk, int kk, int ne)
+{ PDL_PRO();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * kk) return;
+    const int t = i / kk, k = i - t * kk;
+    int at = t;
+    if (k < topk) {
+        const int e = picks[t * topk + k];
+        if ((u32)e >= (u32)ne) { ref[i] = -1; return; }
+        at = (int)atomicAdd(&next[e], 1u);
+    }
+    rt[at] = t;
+    rk[at] = i;
+    ref[i] = i;
+}

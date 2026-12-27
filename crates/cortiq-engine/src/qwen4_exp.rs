@@ -6233,6 +6233,10 @@ pub fn prefill_call() -> usize {
         if crate::gpu_cuda::qwen4::layer_major_prompt_on() {
             return prefill_chunk().max(32768);
         }
+        // one card with room for whole chunks: a few a call, the host rows of each made while the card runs the one before
+        if crate::gpu_cuda::qwen4::pipe_on() && !crate::gpu_cuda::qwen4::lean_card() {
+            return prefill_chunk().saturating_mul(ONE_CARD_CHUNKS);
+        }
     }
     prefill_chunk()
 }
@@ -6307,6 +6311,10 @@ fn cuda_check_on() -> bool {
 /// The smallest part of a prompt a card takes in the pipeline over several cards (`cuda_run`).
 #[cfg(feature = "cuda")]
 const PIPE_MIN: usize = 256;
+
+/// Chunks of a prompt one call gives a single card (`prefill_call`): the caller looks at its cancel flag between calls.
+#[cfg(feature = "cuda")]
+const ONE_CARD_CHUNKS: usize = 4;
 
 /// `ids` at `pos0..` through the CUDA device, in chunks of its capacity;
 /// `history` are the tokens before them (the n-gram tables hash it).
@@ -6482,7 +6490,9 @@ fn cuda_run_chunks(
     // this thread making a chunk's host rows while the cards run the ones before. Not for a scored walk: the
     // pipeline brings back the last chunk's logits alone, and every chunk of a score brings its rows' results,
     // so its chunks take the cards one after another.
-    if dev.cards() > 1 && !dev.want_trace && crate::gpu_cuda::qwen4::pipe_on() && ids.len() >= 2 * PIPE_MIN && score.is_none() {
+    // One card takes whole chunks the same way: it stood idle while this thread made the rows of the next one.
+    let ahead = dev.cards() > 1 || (chunk >= PIPE_MIN && ids.len() > chunk && !crate::gpu_cuda::qwen4::lean_card());
+    if ahead && !dev.want_trace && crate::gpu_cuda::qwen4::pipe_on() && ids.len() >= 2 * PIPE_MIN && score.is_none() {
         // The part a card takes at a time. A part costs a card about 90 ms whatever its rows (every expert of
         // its layers is read once a part, 17 GB a card) and 0.185 ms a token on a V100, and with four cards a
         // prompt of N tokens in parts of p takes (N / p + 3) parts: the least at p = sqrt(N * 90 / (3 * 0.185)),
@@ -6492,7 +6502,7 @@ fn cuda_run_chunks(
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or_else(|| (((160 * ids.len()) as f64).sqrt() as usize).next_multiple_of(64))
+            .unwrap_or_else(|| if dev.cards() > 1 { (((160 * ids.len()) as f64).sqrt() as usize).next_multiple_of(64) } else { chunk })
             .clamp(PIPE_MIN, chunk.max(PIPE_MIN))
             .min(chunk);
         let n_chunks = ids.len().div_ceil(chunk);

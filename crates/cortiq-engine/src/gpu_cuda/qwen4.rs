@@ -343,8 +343,8 @@ macro_rules! qfuncs {
 }
 qfuncs!(
     tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, hist_batch, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_conv_prep4, gdn_scan, gdn_scan_c, gdn_settle_p, gdn_ctl, gdn_blk, gdn_tc, gdn_out, gdn_out4, norm_rope, idx_reduce,
-    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_dec_part_g, qsa_dec_sum, qsa_half, qsa_uni, qsa_uatt, qsa_scatter_g, norm_rope_g, qsa_bkey_g, idx_score_g, idx_bits8, idx_bits32, idx_union_g, qsa_wsum, hc_uf, exp_sumh, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, route_units, router_f16, expand_exp, expand_exp_q8, expand_q8, expand_tubes, expand_q4t, h16_f32, h17_f32, to_wt, zero, gather, act,
-    scatter, shared_add, argmax, argmax_p, argmax_m, rows_top, score, mtp_fuse, embed_q8, units, zc_note, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge, df_tk_part, df_tk_merge,
+    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_dec_part_g, qsa_dec_sum, qsa_half, qsa_uni, qsa_uatt, qsa_scatter_g, norm_rope_g, qsa_bkey_g, idx_score_g, idx_bits8, idx_bits32, idx_score2, idx_sel, idx_union_g, qsa_wsum, hc_uf, exp_sumh, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, route_units, router_f16, expand_exp, expand_exp_q8, expand_q8, expand_tubes, expand_q4t, h16_f32, h17_f32, to_wt, zero, gather, act,
+    scatter, shared_add, argmax, argmax_p, argmax_m, rows_top, score, mtp_fuse, embed_q8, units, zc_note, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, xg_count, xg_plan, xg_put, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge, df_tk_part, df_tk_merge,
     df_tap, df_tap_scatter, df_norm, df_norm4, df_conv, df_conv4, df_qk, df_qk_g, df_ctx, df_ctx_g, df_attn, df_attn4, df_attn4_g, df_glu, df_walk, df_walk_g, df_ctx16, df_ctx16_g, df_gate, df_spread,
 );
 unsafe impl Send for QFuncs {}
@@ -1327,6 +1327,26 @@ fn qsa_graph_on() -> bool {
 
 /// The most index blocks a captured window looks through (131,072 positions).
 const QSA_BLOCKS: usize = 32768;
+
+/// Experts a layer has at most where the card groups a chunk's rows (`q4_xg_plan`).
+const XG_NE: usize = 1024;
+
+/// A prompt chunk's rows grouped by expert on the card when it holds every expert: the host read the picks back and laid the
+/// units out while the card waited, every layer. `CMF_QWEN_GROUP_DEV=0`: the host's lists.
+fn group_dev_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_default_on("CMF_QWEN_GROUP_DEV"))
+}
+
+/// Bins of a row's score histogram (`IX_BINS` of qwen4_qsa.cu).
+const IX_BINS: usize = 4096;
+
+/// A window's index blocks chosen through a histogram of their scores (`q4_idx_score2`, `q4_idx_sel`): the same blocks as
+/// `q4_idx_score_g` and `q4_idx_bits*`, whose time grows with the context; `CMF_QWEN_IDX2=0` keeps those.
+fn idx2_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_default_on("CMF_QWEN_IDX2"))
+}
 
 /// The shared memory of a `q4_qsa_win*` block: 32 positions of keys and of values (heads of 256), and the weights of four
 /// rows' eight query heads.
@@ -2610,6 +2630,10 @@ struct Scratch {
     /// The index blocks a window past the budget keeps: bits a row (`q4_idx_bits*`), then the rows' blocks together
     /// (`q4_idx_union_g`).
     qsa_keep: Buf,
+    /// A chunk's rows by expert while they are grouped on the card (`q4_xg_plan`).
+    xg_cnt: Buf,
+    /// A window's index scores counted by row and bin (`q4_idx_score2`), zero between two passes (`q4_idx_sel`).
+    qsa_hist: Buf,
     iq: Buf,
     sbuf: Buf,
     sc: Buf,
@@ -5816,6 +5840,8 @@ impl Seg {
             kraw: b.buf(n * d.kvh * d.hd * 4)?,
             qsa_pos: b.buf(16)?,
             qsa_keep: b.buf(QSA_BLOCKS / 8 * SMALL_ROWS + (QSA_BLOCKS + 1) * 4)?,
+            qsa_hist: b.zeroed(IX_BINS * SMALL_ROWS)?,
+            xg_cnt: b.zeroed(2 * XG_NE)?,
             iq: b.buf(n * d.ih * d.idim * 4)?,
             sbuf: b.buf(sbuf_b)?,
             sc: b.buf(ds_b / d.ih + 4096)?,
@@ -9765,11 +9791,19 @@ impl Core {
                 s.mix.ptr, s.iq.ptr, a.iq_norm.ptr, self.invf.ptr, d.ih as i32, d.idim as i32,
                 qi as u64, d.idim as u64, qi as u64, d.idim as u64, d.ih as i32, 0u64,
                 d.rot as i32, d.nfreq as i32, at, 0u64, 1i32, 1i32, d.eps, self.mpos.ptr, self.msec);
-            go!(c, q.idx_score_g, ((cap / 16) as u32, 1), 64;
-                s.iq.ptr, a.bkey.ptr, s.sc.ptr, at, n as i32, d.cr as i32, cap as i32, 1.0 / (d.idim as f32).sqrt());
-            let (bits, th) = if cap <= 8192 { (q.idx_bits8, 512) } else { (q.idx_bits32, 1024) };
-            go!(c, bits, (n as u32, 1), th;
-                s.sc.ptr, s.qsa_keep.ptr, at, d.cr as i32, d.keep as i32, cap as i32);
+            let inv = 1.0 / (d.idim as f32).sqrt();
+            if idx2_on() {
+                go!(c, q.idx_score2, ((cap / 128) as u32, 1), 128;
+                    s.iq.ptr, a.bkey.ptr, s.sc.ptr, s.qsa_hist.ptr, at, n as i32, d.cr as i32, cap as i32, inv);
+                go!(c, q.idx_sel, (n as u32, 1), 512;
+                    s.sc.ptr, s.qsa_hist.ptr, s.qsa_keep.ptr, at, d.cr as i32, d.keep as i32, cap as i32);
+            } else {
+                go!(c, q.idx_score_g, ((cap / 16) as u32, 1), 64;
+                    s.iq.ptr, a.bkey.ptr, s.sc.ptr, at, n as i32, d.cr as i32, cap as i32, inv);
+                let (bits, th) = if cap <= 8192 { (q.idx_bits8, 512) } else { (q.idx_bits32, 1024) };
+                go!(c, bits, (n as u32, 1), th;
+                    s.sc.ptr, s.qsa_keep.ptr, at, d.cr as i32, d.keep as i32, cap as i32);
+            }
             go!(c, q.idx_union_g, (1u32, 1), 256;
                 s.qsa_keep.ptr, kept, at, n as i32, (cap / 32) as i32);
         }
@@ -10495,6 +10529,12 @@ impl Core {
         self.gemm_small_folded(&lw.router, n, s.logits.ptr)?;
         let allow_p = if hold && li < arena.main_layers() { arena.tbl_ptr(c, li, topk, false)? } else { 0u64 };
         self.route(s.logits.ptr, s.picks.ptr, s.wts.ptr, n, lw.ne, lw.r, topk, 0.0, allow_p)?;
+        if group_dev_on() && !hold && !xg_check() && lw.ne <= XG_NE && li < arena.main_layers() && arena.whole() && self.xf_terms(n) > 0 && self.xg_per(lw, arena.slot, n) >= n {
+            let tbl = arena.tbl_ptr(c, li, topk, false)?;
+            if tbl != 0 && self.moe_grouped_dev(lw, tbl, n)? {
+                return Ok(());
+            }
+        }
         let mut picks = vec![0i32; n * topk];
         unsafe { cu::memcpy_dtoh_async(&mut picks, s.picks.ptr, c.stream) }.map_err(derr)?;
         c.sync()?;
@@ -11161,6 +11201,49 @@ impl Core {
             t0 = t1;
         }
         self.lap(7)
+    }
+
+    /// `moe_grouped_inner` of a whole chunk on the FP4 tensor cores with the units laid out by the card (`q4_xg_count`,
+    /// `q4_xg_plan`, `q4_xg_put`) from the picks where they are: nothing comes back to the host. `tbl`: the slots of the layer's
+    /// experts, all of them held. `false`: the tables do not fit the scratch.
+    fn moe_grouped_dev(&self, lw: &MoeW, tbl: u64, n: usize) -> Res<bool> {
+        let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
+        const UR: usize = 128;
+        let (topk, tm) = (lw.topk, self.xf_terms(n));
+        let kk = topk + lw.shared.is_some() as usize;
+        let (rows, nsh) = (n * kk, if lw.shared.is_some() { n.div_ceil(UR) } else { 0 });
+        let nu = nsh + lw.ne.min(n * topk) + n * topk / UR;
+        let plane = |at: u64, rows: usize, cols: usize| -> (u64, u64, u64, u64) {
+            let (cb, sb) = (rows * tm * cols / 2, (rows * tm * cols / 16).next_multiple_of(16));
+            (at, at + cb as u64, at + (cb + sb) as u64, at + (cb + sb + rows * 4).next_multiple_of(256) as u64)
+        };
+        let x = plane(s.wg.ptr, n, d.h);
+        let a = plane(x.3, rows, d.inter);
+        let (units, rt) = (s.wd.ptr, s.wd.ptr + (nu * 16) as u64);
+        let (rk, refs, end) = (rt + (rows * 4) as u64, rt + (rows * 8) as u64, rt + (rows * 12) as u64);
+        if a.3 > s.wg.ptr + s.wg.bytes as u64 || end > s.wd.ptr + s.wd.bytes as u64 || rows * d.inter * 2 > s.wu.bytes || rows * d.h * 2 > s.sbuf.bytes {
+            return Ok(false);
+        }
+        let quant = |x: u64, half: i32, p: (u64, u64, u64, u64), rows: usize, cols: usize| -> Res<()> {
+            go!(c, q.xf_quant, (rows.div_ceil(4) as u32, 1), 128; x, p.0, p.1, p.2, rows as i32, cols as i32, half, tm as i32);
+            Ok(())
+        };
+        go!(c, q.xg_count, ((n * topk).div_ceil(4096) as u32, 1), 256; s.picks.ptr, s.xg_cnt.ptr, (n * topk) as i32, lw.ne as i32);
+        go!(c, q.xg_plan, (1u32, 1), 256;
+            s.xg_cnt.ptr, tbl, lw.shared.as_ref().map_or(0, |b| b.ptr), units, n as i32, lw.ne as i32, UR as i32, nsh as i32, nu as i32);
+        go!(c, q.xg_put, (blocks(rows), 1), 256;
+            s.picks.ptr, s.xg_cnt.ptr + (lw.ne * 4) as u64, rt, rk, refs, n as i32, topk as i32, kk as i32, lw.ne as i32);
+        // the activations scaled into f16 and back, as `moe_grouped_inner` does
+        let (inv, alpha) = (1.0f32 / 16.0, 16.0f32);
+        let (fgu, fdn) = if tm == 1 { (q.xf_gu1, q.xf_dn1) } else { (q.xf_gu2, q.xf_dn2) };
+        quant(s.folded.ptr, 0, x, n, d.h)?;
+        go!(c, fgu, (nu as u32, (d.inter / 64) as u32), 256; units, rt, x.0, x.1, x.2, s.wu.ptr, d.inter as i32, d.h as i32, inv);
+        quant(s.wu.ptr, 1, a, rows, d.inter)?;
+        go!(c, fdn, (nu as u32, (d.h / 128) as u32), 256; units, rk, a.0, a.1, a.2, s.sbuf.ptr, d.inter as i32, d.h as i32, alpha);
+        go!(c, q.exp_sumh, (blocks(n * d.h / 4), 1), 256;
+            refs, s.sbuf.ptr, s.wts.ptr, s.logits.ptr, s.blk.ptr, n as i32, kk as i32, topk as i32, d.h as i32, lw.r as i32, lw.gcol);
+        self.lap(7)?;
+        Ok(true)
     }
 
     /// A latent layer's MoE (Edge0): the route as the base model's, D, the routed experts in their
