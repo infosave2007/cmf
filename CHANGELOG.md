@@ -27,8 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     Prices are measured while it answers, so a seed need not repeat an answer to the letter; `CMF_DFLASH_PICK=dflash` does.
   - A sampled round's rows come down to the host while the card is still at the later ones, and are drawn from on one thread with vectors:
     0.3 ms a row. The tokens of a seed are the same (`CMF_QWEN_ROWS_AHEAD=0`, `CMF_QWEN_DRAW_POOL=1` go back).
-  - Where the experts do not all fit, half of an absent one comes over the other card's bus and the link between the cards
-    (`CMF_QWEN_MISS_SPLIT=0`: over its own card's alone): 330 us an expert and not 500.
+  - Where the experts do not all fit, half of an absent one comes over the other card's bus and the NVLink between the cards: 330 us
+    an expert and not 500 (`CMF_QWEN_MISS_SPLIT=0`: over its own card's bus alone).
   - The matrix kernels read weights as streaming loads, and the GDN's gate rows go along with the other planes of the layer.
 
 ## [0.9.73] — 2026-12-26

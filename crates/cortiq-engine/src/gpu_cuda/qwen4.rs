@@ -4934,12 +4934,14 @@ impl Drop for Mate {
     }
 }
 
-/// `CMF_QWEN_MISS_SPLIT` (`Mate`): on where it was measured, a pair of V100; `1` turns it on elsewhere, `0` off.
-fn miss_split(c: &Ctx) -> bool {
+/// `CMF_QWEN_MISS_SPLIT` (`Mate`): on where it was measured, a pair of V100 joined by NVLink (over PCIe the half that
+/// goes by way of the neighbour would enter the card through the same bus as the other one); `1` turns it on
+/// elsewhere, `0` off.
+fn miss_split(c: &Ctx, other: &Ctx) -> bool {
     match std::env::var("CMF_QWEN_MISS_SPLIT").ok().as_deref().map(str::trim) {
         Some("0") => false,
         Some("1") => true,
-        _ => c.is_volta(),
+        _ => c.is_volta() && c.nvlink_to(other),
     }
 }
 
@@ -7151,7 +7153,7 @@ impl Dev {
         for i in 0..segs.len() {
             // two by two, so that a link serves one neighbour
             let j = if i ^ 1 < segs.len() { i ^ 1 } else { i.wrapping_sub(1) };
-            if j < segs.len() && miss_split(segs[i].k.c) && !segs[i].layers.iter().all(|l| l.moe.all_tubes) {
+            if j < segs.len() && miss_split(segs[i].k.c, segs[j].k.c) && !segs[i].layers.iter().all(|l| l.moe.all_tubes) {
                 let (own, other) = (segs[i].k.c, segs[j].k.c);
                 segs[i].arena.mate = Mate::new(own, other, segs[i].k.d.sgu.max(segs[i].k.d.sd));
             }

@@ -1944,6 +1944,16 @@ impl Ctx {
         unsafe { cu::ctx::set_current(self.cuctx) }.map_err(derr)
     }
 
+    /// Whether NVLink joins this card to `other`: the driver says that one's atomics work in the other's memory, which
+    /// PCIe does not give two cards.
+    fn nvlink_to(&self, other: &Ctx) -> bool {
+        let (Ok(a), Ok(b)) = (cu::device::get(self.ordinal), cu::device::get(other.ordinal)) else { return false };
+        let mut v: i32 = 0;
+        // SAFETY: a plain driver query about two devices.
+        let r = unsafe { cs::cuDeviceGetP2PAttribute(&mut v, cs::CUdevice_P2PAttribute::CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC_SUPPORTED, a, b) };
+        r.result().is_ok() && v == 1
+    }
+
     /// Open this card's memory to `other` and the other's to this one, so a copy between them goes card to
     /// card (NVLink where they have it, PCIe peer-to-peer otherwise) and not through the host. `false`: the
     /// cards cannot reach each other and their copies go through the host. Leaves this context current.
