@@ -23,6 +23,7 @@
 
 use crate::pool::Pool;
 use crate::qtensor::{QTensor, sgemm_public};
+use crate::qwen4_exp::GatedResidual;
 use cortiq_core::quant::f16_to_f32;
 use cortiq_core::format::SelectionDescriptor;
 use cortiq_core::{CmfModel, TensorDtype};
@@ -56,6 +57,17 @@ pub fn sidecar_path(main: &Path) -> PathBuf {
     main.with_file_name(format!("{stem}.dflash.cmf"))
 }
 
+/// `<stem>.dmtp.cmf`: a block drafter that starts from the MTP head's draft (`Geometry::behind`). A name of its own, so
+/// that a release which does not know it goes on with the `.dflash.cmf` beside it.
+pub fn dmtp_path(main: &Path) -> PathBuf {
+    let name = main.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if name.ends_with(".dmtp.cmf") {
+        return main.to_path_buf();
+    }
+    let stem = name.strip_suffix(".cmf").unwrap_or(&name);
+    main.with_file_name(format!("{stem}.dmtp.cmf"))
+}
+
 /// Routed experts: a CUDA plan streams them into slots of their own.
 #[cfg(feature = "cuda")]
 fn routed(main: &CmfModel) -> bool {
@@ -78,6 +90,30 @@ pub fn fits_beside(main: &CmfModel) -> bool {
         return !routed(main);
     }
     trunk + side.len() + (1 << 30) <= crate::gpu::vram_budget()
+}
+
+/// A drafter behind the target's MTP head (DMTP, arXiv 2611.37561). The head's draft T1 is the block's second row, so
+/// the rows from it on draft what follows T1; the head's hidden row is added to T1's embedding through a low-rank map:
+///
+/// ```text
+/// rows      [anchor, T1 + up (down norm(h_head)), MASK, ...], each repeated into the streams of a hyper state R
+/// half      x = mix(R); x, d = conv_in(x); y = sub-layer(x); R += conv_out(y, d) 2 sigmoid(inject norm(R) / streams)
+/// attention o ((softmax(q k) v) sigmoid(gate x)), a quarter of a head rotated
+/// tokens    logits = head mix_last(R) of the rows from T1 on, then the selector with T1 before the first of them
+/// ```
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Behind {
+    /// Streams of the block's hyper state and the rank of their mix.
+    pub streams: usize,
+    pub lowrank: usize,
+    /// Dimensions of a head that turn with the position, from its first on.
+    pub rotary_dims: usize,
+    /// Rank of the map from the head's hidden row to T1's embedding.
+    pub residual_rank: usize,
+    /// The MLP half's output is cut to +-this; 0: it is not.
+    pub clip: f32,
+    /// Row `j` takes the token `mask_token + j - 1`, not the same one in every row.
+    pub mask_run: bool,
 }
 
 /// What a DFlash 2 checkpoint's config fixes.
@@ -115,6 +151,9 @@ pub struct Geometry {
     /// A block row sees the block's rows up to its own only (SpecForge's causal drafters); without it every one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub causal: bool,
+    /// A drafter that starts from the MTP head's draft, in a `<stem>.dmtp.cmf`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<Behind>,
 }
 
 impl Geometry {
@@ -135,6 +174,9 @@ impl Geometry {
             || g.hidden % g.conv_group != 0
             || !(g.windows.is_empty() || g.windows.len() == g.layers)
             || g.no_rope.iter().any(|&l| l >= g.layers)
+            || g.behind.as_ref().is_some_and(|b| {
+                g.block < 3 || b.streams == 0 || b.lowrank == 0 || b.residual_rank == 0 || b.rotary_dims % 2 != 0 || b.rotary_dims > g.head_dim
+            })
         {
             return Err(format!("unsupported DFlash geometry {g:?}"));
         }
@@ -412,11 +454,25 @@ pub(crate) struct PartLayer {
     pub down: QTensor,
 }
 
+/// The tensors of a drafter behind the MTP head (`Behind`) that a plain block does not have.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) struct PartBehind {
+    /// Per layer: the mix before attention, the one before the MLP, the attention's output gate.
+    pub layers: Vec<(GatedResidual, GatedResidual, QTensor)>,
+    pub mixer: GatedResidual,
+    /// T1's residual: the norm of the head's hidden row, the map down and up.
+    pub norm: Vec<f32>,
+    pub down: QTensor,
+    pub up: QTensor,
+}
+
 /// The sidecar's tensors for a target whose device runs the block inside its own passes
 /// (`gpu_cuda/qwen4/dflash.rs`): nothing is unpacked here.
 pub(crate) struct Parts {
     pub g: Geometry,
     pub layers: Vec<PartLayer>,
+    /// What a drafter behind the MTP head has beside them.
+    pub behind: Option<PartBehind>,
     pub fc: QTensor,
     pub hidden_norm: Vec<f32>,
     pub norm: Vec<f32>,
@@ -430,7 +486,15 @@ pub(crate) struct Parts {
 impl Parts {
     /// The sidecar beside `main`, when there is one; it must have been converted for this very file.
     pub(crate) fn for_target(main: &CmfModel) -> Option<Result<Self, String>> {
-        let path = sidecar_path(&main.path);
+        Self::at(sidecar_path(&main.path), main)
+    }
+
+    /// The same of the drafter that starts from the MTP head's draft (`dmtp_path`).
+    pub(crate) fn behind_target(main: &CmfModel) -> Option<Result<Self, String>> {
+        Self::at(dmtp_path(&main.path), main)
+    }
+
+    fn at(path: PathBuf, main: &CmfModel) -> Option<Result<Self, String>> {
         path.exists().then(|| {
             let p = Self::of(Arc::new(CmfModel::open(&path).map_err(|e| format!("{}: {e}", path.display()))?))?;
             bound(&p.model, &p.g, main).map(|()| p)
@@ -441,16 +505,20 @@ impl Parts {
         let g = Geometry::of(&model)?;
         let (hs, ffn, qd, kd) = (g.hidden, g.intermediate, g.heads * g.head_dim, g.kv_heads * g.head_dim);
         let conv = 2 * g.conv_kernel * (hs / g.conv_group);
+        // such a drafter's norms are stored around zero, and mixes stand where a plain block has its layer norms
+        let hyper = g.behind.is_some();
+        let gain = |w: Vec<f32>| -> Vec<f32> { if hyper { w.into_iter().map(|x| x + 1.0).collect() } else { w } };
         let layers = (0..g.layers)
             .map(|i| {
                 let p = format!("layers.{i}");
                 let v = |n: &str, len: usize| vector(&model, &format!("{p}.{n}"), len);
+                let own = |n: &str, len: usize| if hyper { Ok(Vec::new()) } else { v(n, len) };
                 let m = |n: &str, r: usize, c: usize| matrix(&model, &format!("{p}.{n}.weight"), r, c);
                 Ok(PartLayer {
-                    in_norm: v("input_layernorm.weight", hs)?,
-                    post_norm: v("post_attention_layernorm.weight", hs)?,
-                    q_norm: v("self_attn.q_norm.weight", g.head_dim)?,
-                    k_norm: v("self_attn.k_norm.weight", g.head_dim)?,
+                    in_norm: own("input_layernorm.weight", hs)?,
+                    post_norm: own("post_attention_layernorm.weight", hs)?,
+                    q_norm: gain(v("self_attn.q_norm.weight", g.head_dim)?),
+                    k_norm: gain(v("self_attn.k_norm.weight", g.head_dim)?),
                     attn_base: v("attention_conv.base_kernel", 2 * g.conv_kernel * hs)?,
                     mlp_base: v("mlp_conv.base_kernel", 2 * g.conv_kernel * hs)?,
                     attn_proj: m("attention_conv.kernel_projection", conv, hs)?,
@@ -465,11 +533,43 @@ impl Parts {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let behind = g
+            .behind
+            .as_ref()
+            .map(|b| -> Result<PartBehind, String> {
+                let w = b.streams * hs;
+                let mix = |p: &str, inject: bool| -> Result<GatedResidual, String> {
+                    let m = |n: &str, r: usize, c: usize| matrix(&model, &format!("{p}.{n}.weight"), r, c);
+                    Ok(GatedResidual::of_parts(
+                        vector(&model, &format!("{p}.hc_norm.weight"), w)?,
+                        m("input_mix_weight_down", b.lowrank, w)?,
+                        m("input_mix_weight_up", w, b.lowrank)?,
+                        inject.then(|| m("block_inject_weight", b.streams, w)).transpose()?,
+                    ))
+                };
+                let layers = (0..g.layers)
+                    .map(|i| {
+                        let p = format!("layers.{i}");
+                        let gate = matrix(&model, &format!("{p}.self_attn.output_gate_proj.weight"), qd, hs)?;
+                        Ok((mix(&format!("{p}.attn_hc"), true)?, mix(&format!("{p}.mlp_hc"), true)?, gate))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                let c = "mtp_prefix_conditioner";
+                Ok(PartBehind {
+                    layers,
+                    mixer: mix("hc_mixer", false)?,
+                    norm: vector(&model, &format!("{c}.norm.weight"), hs)?,
+                    down: matrix(&model, &format!("{c}.down_proj.weight"), b.residual_rank, hs)?,
+                    up: matrix(&model, &format!("{c}.proj.weight"), hs, b.residual_rank)?,
+                })
+            })
+            .transpose()?;
         Ok(Self {
             layers,
+            behind,
             fc: matrix(&model, "fc.weight", hs, g.tap_width())?,
-            hidden_norm: vector(&model, "hidden_norm.weight", hs)?,
-            norm: vector(&model, "norm.weight", hs)?,
+            hidden_norm: gain(vector(&model, "hidden_norm.weight", hs)?),
+            norm: if hyper { Vec::new() } else { vector(&model, "norm.weight", hs)? },
             sel: matrix(&model, "candidate_selector.hidden_projection.weight", g.selector_rank, hs)?,
             inv_freq: inv_freq(&g),
             books: [book(&model, &g, "predecessor_codebook")?, book(&model, &g, "successor_codebook")?],
@@ -529,7 +629,8 @@ fn book(model: &CmfModel, g: &Geometry, name: &str) -> Result<usize, String> {
 }
 
 fn inv_freq(g: &Geometry) -> Vec<f32> {
-    (0..g.head_dim / 2).map(|i| (g.rope_theta.powf(-(2.0 * i as f64) / g.head_dim as f64)) as f32).collect()
+    let dims = g.behind.as_ref().map_or(g.head_dim, |b| b.rotary_dims);
+    (0..dims / 2).map(|i| (g.rope_theta.powf(-(2.0 * i as f64) / dims as f64)) as f32).collect()
 }
 
 impl Drafter {
@@ -548,6 +649,9 @@ impl Drafter {
 
     pub fn new(model: Arc<CmfModel>) -> Result<Self, String> {
         let g = Geometry::of(&model)?;
+        if g.behind.is_some() {
+            return Err("a drafter behind the target's MTP head runs on CUDA only".into());
+        }
         let (hs, ffn, qd, kd) = (g.hidden, g.intermediate, g.heads * g.head_dim, g.kv_heads * g.head_dim);
         let conv = |p: &str| -> Result<Conv, String> {
             Ok(Conv {
@@ -1591,5 +1695,18 @@ mod tests {
     fn sidecar_name() {
         assert_eq!(sidecar_path(Path::new("/m/a.cmf")), PathBuf::from("/m/a.dflash.cmf"));
         assert_eq!(sidecar_path(Path::new("/m/a.dflash.cmf")), PathBuf::from("/m/a.dflash.cmf"));
+        assert_eq!(dmtp_path(Path::new("/m/a.cmf")), PathBuf::from("/m/a.dmtp.cmf"));
+        assert_eq!(dmtp_path(Path::new("/m/a.dmtp.cmf")), PathBuf::from("/m/a.dmtp.cmf"));
+    }
+
+    #[test]
+    fn a_record_without_an_mtp_head_reads_as_before() {
+        let plain = r#"{"hidden":64,"intermediate":128,"layers":2,"heads":4,"kv_heads":2,"head_dim":16,"vocab":100,"block":8,"mask_token":90,
+            "conv_group":16,"conv_kernel":2,"selector_rank":8,"selector_top":16,"taps":[1,3],"target_layers":4,"window":2048,"rope_theta":1e7,"eps":1e-6}"#;
+        let mut g: Geometry = serde_json::from_str(plain).unwrap();
+        assert_eq!(g.behind, None);
+        assert!(!serde_json::to_string(&g).unwrap().contains("behind"));
+        g.behind = Some(Behind { streams: 4, lowrank: 256, rotary_dims: 4, residual_rank: 256, clip: 1000.0, mask_run: true });
+        assert_eq!(serde_json::from_str::<Geometry>(&serde_json::to_string(&g).unwrap()).unwrap(), g);
     }
 }

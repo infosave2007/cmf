@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.74] — 2026-12-27
+
+### Added
+- Qwen4-35B-A3B on CUDA takes a DMTP block drafter, `<model>.dmtp.cmf` beside the file, which starts from the MTP head's draft. Its
+  output matches the PyTorch reference (worst cosine 0.9996); its speed with trained weights is not measured yet.
+
+### Changed
+- Qwen4-35B-A3B on one RTX PRO 6000 Blackwell answers and reads faster. Answers of up to 256 tokens (code, JSON, prose, Russian), the
+  harmonic mean of their speeds, thinking off; long prompts in a window of 163,840 tokens:
+
+  | | 0.9.73 | now |
+  |---|---|---|
+  | `nvfp4`, sampled (temperature 0.7, top-p 0.95) | 317.7 tok/s | 599.5 tok/s |
+  | the same with the server's default repetition penalty | 311.0 tok/s | 557.2 tok/s |
+  | `nvfp4`, greedy | 483.3 tok/s | 622.6 tok/s |
+  | `q8_2f`, sampled | 291.4 tok/s | 483.0 tok/s |
+  | `nvfp4`, sampled, 16 GB of the card free | 294.5 tok/s | 465.0 tok/s |
+  | 27,200 tokens read | 20.0K tok/s | 27.4K tok/s |
+  | code written after them | 338 tok/s | 746 tok/s |
+  | 91,400 tokens read | 18.1K tok/s | 25.1K tok/s |
+
+  - A round takes fewer and shorter launches; a draft's word is found by a 2-bit scan of the vocabulary head and the 64 best rows are
+    counted again in full; the check of the drafts reads the whole head as before.
+  - Prompts: expert kernels with one wait per 128 values, the next chunk's rows sent while the card runs the one before.
+  - The order of rounding changed, so a greedy answer can part from 0.9.73's after some hundred characters. With ample memory the
+    caches of the whole window are taken at the start (`CMF_QWEN_QSA_AMPLE=0`: they grow as before).
+- Qwen4-35B-A3B on two Tesla V100 (`q8_2f`, CUDA) answers and reads faster. Answers of up to 256 tokens (code, JSON, prose, Russian), the
+  harmonic mean of their speeds, two rounds of 0.9.72 and three of this one:
+
+  | | 0.9.72 | now |
+  |---|---|---|
+  | 2 × 32 GB, sampled (temperature 0.7, top-p 0.95) | 124.5 tok/s | 178.4 tok/s |
+  | 2 × 32 GB, greedy | 174.6 tok/s | 193.6 tok/s |
+  | 2 × 32 GB, first word after 397 / 1,778 / 7,349 tokens | 309 / 780 / 2,134 ms | 209 / 543 / 1,687 ms |
+  | 2 × 16 GB (32 GB cards kept to it), window 262,144, sampled | 112.0 tok/s | 144.5 tok/s |
+  | the same, greedy | 148.7 tok/s | 156.6 tok/s |
+  | the same, first word after 397 / 1,778 / 7,349 tokens | 528 / 1,064 / 2,703 ms | 290 / 675 / 2,002 ms |
+
+  - Prompts: a tensor form of the GDN scan for compute capability 7.0, the experts' int8 dot products straight from the slots, layers in
+    step over two cards (#333).
+  - The DFlash block and the MTP head share the rounds where the cards hold the whole file: before each one, the drafter that promises
+    more tokens for its time, and of a block as many drafts as pay for their rows (`CMF_DFLASH_PICK=auto`, the default on V100
+    cards and on one Blackwell card).
+    Prices are measured while it answers, so a seed need not repeat an answer to the letter; `CMF_DFLASH_PICK=dflash` does.
+  - A sampled round's rows come down to the host while the card is still at the later ones, and are drawn from on one thread with vectors:
+    0.3 ms a row. The tokens of a seed are the same (`CMF_QWEN_ROWS_AHEAD=0`, `CMF_QWEN_DRAW_POOL=1` go back).
+  - Where the experts do not all fit, half of an absent one comes over the other card's bus and the NVLink between the cards: 330 us
+    an expert and not 500 (`CMF_QWEN_MISS_SPLIT=0`: over its own card's bus alone).
+  - The matrix kernels read weights as streaming loads, and the GDN's gate rows go along with the other planes of the layer.
+
+### Fixed
+- GLM-5.4 on CUDA over several cards given by `--gpus N` alone stopped at the first prompt with `CUDA_ERROR_INVALID_VALUE` (#334).
+- Qwen4-35B-A3B on CUDA: the index scores read block keys past the end of an exactly sized cache.
+
 ## [0.9.73] — 2026-12-26
 
 ### Changed

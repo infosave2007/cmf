@@ -1091,7 +1091,8 @@ fn build(c: &'static Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &C
             let mut cnt = BufPool::Count(0);
             let _ = alloc_big_bufs(&mut cnt)?;
             let BufPool::Count(total) = cnt else { unreachable!() };
-            let peers = super::super::device_list();
+            // the cards the stack may lie on (`cards`): `--gpus N` takes more than `CMF_CUDA_DEVICES` lists
+            let (peers, _) = super::super::spread_ords();
             let vm = VmMem::sized(total, 0, c.ordinal, 32 << 20, &peers)?;
             let mut sl = BufPool::Slice { base: vm.ptr(), off: 0 };
             let bufs = alloc_big_bufs(&mut sl)?;
