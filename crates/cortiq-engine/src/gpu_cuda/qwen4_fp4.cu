@@ -1113,11 +1113,8 @@ extern "C" __global__ void q4_xf_quant(const void* __restrict__ x, u8* __restric
 }
 
 #ifdef FP4_MMA  // set by the host with the target compute_120a, the only one with the block-scaled mma
-#define XF_ST 3
-// Rows of a unit here: 128, two sets of four warps over the same weights. An expert's weights are the larger part of what
-// a block reads, and a unit of 64 rows reads them twice as often.
+// Rows of a unit here: 128, two sets of eight warps over the same weights.
 #define XF_UR 128
-#define XF_ROW 48
 // c += A B: 16 input rows by 8 weight rows over 64 values, E2M1 codes with their UE4M3 scales.
 __device__ __forceinline__ void xf_mma(float* c, const u32* a, u32 b0, u32 b1, u32 sfa, u32 sfb) {
     const unsigned short id = 0;
@@ -1126,98 +1123,148 @@ __device__ __forceinline__ void xf_mma(float* c, const u32* a, u32 b0, u32 b1, u
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(id), "h"(id), "r"(sfb), "h"(id), "h"(id));
 }
-__device__ __forceinline__ void xf_cp4(void* dst, const void* src, bool full) {
-    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
-    const int nb = full ? 4 : 0;
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(d), "l"(src), "r"(nb));
-}
 // Four scale bytes under the format's contract: bit 7 ignored, 0x7F (a NaN to the tensor cores) reads as zero.
 __device__ __forceinline__ u32 xf_sf(u32 v) {
     v &= 0x7F7F7F7Fu;
     return v & ~__vcmpeq4(v, 0x7F7F7F7Fu);
 }
 
-// A block's products: tile i of the warp is the eight rows r[i] .. r[i] + 7 of matrix m[i], [rows][K] in the file form;
-// the unit's `cnt` input rows are rows ridx[off + i] of the planes (or off + i without ridx). acc [tile of 16 input rows]
-// [weight tile][the mma's four], f32, without the factors. Rows are staged 64 values at a time, 48 bytes apart (codes,
-// scales, padding: an ldmatrix meets no bank twice).
-template <int TM>
-__device__ __forceinline__ void xf_run(float (&acc)[4][4][4], const u8* const (&m)[4], const int (&r)[4], int rows, int K,
-                                       const u8* __restrict__ codes, const u8* __restrict__ scales, const int* __restrict__ ridx,
-                                       int off, int cnt, u8 (*xs)[TM][XF_UR][XF_ROW])
+
+// What a block keeps in shared memory: 128 input rows (term by term) and 256 weight rows, the codes of 128 values of each,
+// this turn's and the next one's, and the scales of 256 values of each in a piece of 16 bytes.
+#define XF_WR 256
+template <int TM> struct XfSm {
+    u8 x[2][TM * XF_UR + XF_WR][64];
+    u8 s[2][TM * XF_UR + XF_WR][16];
+};
+// Piece p of the four of a row's codes: turned by the row, so an ldmatrix meets no bank twice.
+__device__ __forceinline__ int xf_at(int row, int p) { return 16 * (p ^ ((row >> 1) & 3)); }
+__device__ __forceinline__ u32 xf_sh(const void* p) { return (u32)__cvta_generic_to_shared(p); }
+
+// A block's products over K values: the warp has four tiles of eight weight rows and `ntl` tiles of 16 input rows from row
+// `base` of the unit on. acc [input tile][weight tile][the mma's four], f32, without the factors. `wrow(q, r)`: the matrix
+// of weight row q of the block, and the row's number r there ([rows][K] in the file form); the unit's `cnt` input rows are
+// rows ridx[off + i] of the planes (or off + i without ridx). 512 threads.
+// One wait of the whole block for every 128 values: behind it the copies of this turn are there and every warp is through
+// with the turn before, whose place the next one's take. Two waits for every 64 values, as it was, and a request to the L2
+// for four bytes of scales beside every 32 of codes took more than half of the tensor cores' time.
+template <int TM, class WP>
+__device__ __forceinline__ void xf_run(float (&acc)[4][4][4], WP wrow, int rows, int K, const u8* __restrict__ codes,
+                                       const u8* __restrict__ scales, const int* __restrict__ ridx, int off, int cnt, int base,
+                                       int ntl, XfSm<TM>& sm)
 {
-    const int tid = threadIdx.x, lane = tid & 31, gid = lane >> 2, tig = lane & 3, ks = K >> 6;
+    constexpr int NX = TM * XF_UR, NR = NX + XF_WR, NT = 512, NC = (4 * NR + NT - 1) / NT, NS = (NR + NT - 1) / NT;
+    const int tid = threadIdx.x, lane = tid & 31, wb = NX + ((tid >> 5) & 7) * 32, gid = lane >> 2, tig = lane & 3, ns = K >> 7;
     const u64 so = (u64)rows * K / 2;
-    const int row = tid >> 1, hf = tid & 1, j = row < cnt ? row : 0;
-    const bool in = row < cnt;
-    const u64 tok = (u64)(ridx ? ridx[off + j] : off + j) * TM;
-    auto stage = [&](int k, int buf) {
-#pragma unroll
-        for (int t = 0; t < TM; t++) {
-            xg_cp16(&xs[buf][t][row][hf * 16], codes + (tok + t) * (K >> 1) + k * 32 + hf * 16, in);
-            if (hf == 0) xf_cp4(&xs[buf][t][row][32], scales + (tok + t) * (K >> 4) + k * 4, in);
+    auto from = [&](int r, const u8*& c, const u8*& s, bool& in) {
+        if (r < NX) {
+            const int t = r / XF_UR, i = r % XF_UR;
+            in = i < cnt;
+            const int j = in ? i : 0;
+            const u64 tok = (u64)(ridx ? ridx[off + j] : off + j) * TM + t;
+            c = codes + tok * (K >> 1);
+            s = scales + tok * (K >> 4);
+        } else {
+            int q;
+            const u8* m = wrow(r - NX, q);
+            c = m + (u64)q * (K >> 1);
+            s = m + so + (u64)q * (K >> 4);
+            in = true;
         }
     };
+    const u8 *cp[NC], *sp[NS];
+    bool ci[NC], si[NS];
 #pragma unroll
-    for (int s = 0; s < XF_ST - 1; s++) {
-        if (s < ks) stage(s, s);
-        xg_commit();
+    for (int j = 0; j < NC; j++) {
+        const u8* s;
+        const int i = tid + NT * j;
+        if (i < 4 * NR) from(i >> 2, cp[j], s, ci[j]);
     }
-    const u8 *wr[4], *sr[4];
-    u32 w0[4], w1[4], sb[4];
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        const u64 q = (u64)(r[i] + gid);
-        wr[i] = m[i] + q * (K >> 1) + 4 * tig;
-        sr[i] = m[i] + so + q * (K >> 4);
-        w0[i] = *(const u32*)wr[i];
-        w1[i] = *(const u32*)(wr[i] + 16);
-        sb[i] = *(const u32*)sr[i];
+    for (int j = 0; j < NS; j++) {
+        const u8* c;
+        const int i = tid + NT * j;
+        if (i < NR) from(i, c, sp[j], si[j]);
     }
-    // the warp's 64 rows of the unit
-    const int base = (tid >> 7) * 64, ntl = min(4, (cnt - base + 15) >> 4);
+    auto stage = [&](int k, int buf) {
+#pragma unroll
+        for (int j = 0; j < NC; j++) {
+            const int i = tid + NT * j, r = i >> 2, p = i & 3;
+            if (i < 4 * NR) xg_cp16(&sm.x[buf][r][xf_at(r, p)], cp[j] + k * 64 + p * 16, ci[j]);
+        }
+    };
+    auto scale = [&](int q) {
+#pragma unroll
+        for (int j = 0; j < NS; j++)
+            if (tid + NT * j < NR) xg_cp16(&sm.s[q & 1][tid + NT * j][0], sp[j] + q * 16, si[j]);
+    };
+    stage(0, 0);
+    scale(0);
+    xg_commit();
     // the input row whose scales a lane hands the mma
     const int sfrow = ((lane & 1) << 3) | (lane >> 2);
-    for (int k = 0; k < ks; k++) {
-        if (k + XF_ST - 1 < ks) stage(k + XF_ST - 1, (k + XF_ST - 1) % XF_ST);
-        xg_commit();
-        xg_wait<XF_ST - 1>();
+    for (int k = 0; k < ns; k++) {
+        xg_wait<0>();
         __syncthreads();
-        u32 b0[4], b1[4], sfb[4];
-        const int kn = min(k + 1, ks - 1);
-#pragma unroll
-        for (int i = 0; i < 4; i++) {
-            b0[i] = w0[i];
-            b1[i] = w1[i];
-            sfb[i] = xf_sf(sb[i]);
-            w0[i] = *(const u32*)(wr[i] + kn * 32);
-            w1[i] = *(const u32*)(wr[i] + kn * 32 + 16);
-            sb[i] = *(const u32*)(sr[i] + kn * 4);
+        const int buf = k & 1;
+        if (k + 1 < ns) {
+            stage(k + 1, buf ^ 1);
+            if (buf) scale((k + 1) >> 1);
+            xg_commit();
         }
-        const int buf = k % XF_ST;
 #pragma unroll
-        for (int t = 0; t < 4; t++) {
-            if (t >= ntl) break;
+        for (int h = 0; h < 2; h++) {
+            u32 b0[4], b1[4], sfb[4];
 #pragma unroll
-            for (int tm = 0; tm < TM; tm++) {
-                u32 a[4];
-                const unsigned ad = (unsigned)__cvta_generic_to_shared(&xs[buf][tm][base + t * 16 + (lane & 15)][(lane >> 4) * 16]);
-                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
-                             : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(ad));
-                const u32 sfa = *(const u32*)&xs[buf][tm][base + t * 16 + sfrow][32];
+            for (int i = 0; i < 4; i++) {
+                const int r = wb + i * 8 + gid;
+                b0[i] = ((const u32*)&sm.x[buf][r][xf_at(r, 2 * h)])[tig];
+                b1[i] = ((const u32*)&sm.x[buf][r][xf_at(r, 2 * h + 1)])[tig];
+                sfb[i] = xf_sf(((const u32*)&sm.s[(k >> 1) & 1][r][0])[2 * buf + h]);
+            }
 #pragma unroll
-                for (int i = 0; i < 4; i++) xf_mma(acc[t][i], a, b0[i], b1[i], sfa, sfb[i]);
+            for (int t = 0; t < 4; t++) {
+                if (t >= ntl) break;
+#pragma unroll
+                for (int tm = 0; tm < TM; tm++) {
+                    const int r0 = tm * XF_UR + base + t * 16, r = r0 + (lane & 15);
+                    u32 a[4];
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+                                 : "r"(xf_sh(&sm.x[buf][r][xf_at(r, 2 * h + (lane >> 4))])));
+                    const u32 sfa = ((const u32*)&sm.s[(k >> 1) & 1][r0 + sfrow][0])[2 * buf + h];
+#pragma unroll
+                    for (int i = 0; i < 4; i++) xf_mma(acc[t][i], a, b0[i], b1[i], sfa, sfb[i]);
+                }
             }
         }
-        __syncthreads();
     }
     xg_wait<0>();
+}
+// The warp's rows of a unit of `cnt`: its tiles of 16 shared out between the two sets of warps.
+__device__ __forceinline__ void xf_rows(int cnt, int& base, int& ntl)
+{
+    const int nt = (cnt + 15) >> 4, a = (nt + 1) >> 1;
+    const bool two = threadIdx.x >= 256;
+    base = two ? a * 16 : 0;
+    ntl = two ? nt - a : a;
+}
+// Lane p of four has pair p of four tiles: afterwards the four pairs of tile p.
+__device__ __forceinline__ uint4 xf_turn(const u32 (&v)[4], int p)
+{
+    const bool o1 = p & 1, o2 = p & 2;
+    const u32 a0 = o1 ? v[1] : v[0], a2 = o1 ? v[3] : v[2];
+    const u32 b0 = __shfl_xor_sync(0xffffffffu, o1 ? v[0] : v[1], 1), b2 = __shfl_xor_sync(0xffffffffu, o1 ? v[2] : v[3], 1);
+    const u32 k0 = o2 ? a2 : a0, k1 = o2 ? b2 : b0;
+    const u32 g0 = __shfl_xor_sync(0xffffffffu, o2 ? a0 : a2, 2), g1 = __shfl_xor_sync(0xffffffffu, o2 ? b0 : b2, 2);
+    const u32 l0 = o1 ? k1 : k0, l1 = o1 ? k0 : k1, r0 = o1 ? g1 : g0, r1 = o1 ? g0 : g1;
+    return o2 ? make_uint4(r0, r1, l0, l1) : make_uint4(l0, l1, r0, r1);
 }
 
 template <int TM>
 __device__ __forceinline__ void xf_gu(const int4* __restrict__ units, const int* __restrict__ rowtok, const u8* __restrict__ codes,
                                       const u8* __restrict__ scales, const float* __restrict__ gs, u16* __restrict__ act, int inter,
-                                      int hid, float inv, u8 (*xs)[TM][XF_UR][XF_ROW])
+                                      int hid, float inv, XfSm<TM>& sm)
 {
     const int4 un = units[blockIdx.x];
     const u64 slot = ((u64)(u32)un.y << 32) | (u64)(u32)un.x;
@@ -1229,46 +1276,57 @@ __device__ __forceinline__ void xf_gu(const int4* __restrict__ units, const int*
     const u8 *mg = (const u8*)pg, *mu = (const u8*)pu;
     const float gg = lat_glob(mg, inter, hid), gu = lat_glob(mu, inter, hid);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, gid = lane >> 2, tig = lane & 3;
-    const int r0 = blockIdx.y * 64 + (warp & 3) * 16, base = (warp >> 2) * 64;
-    const u8* const m[4] = {mg, mg, mu, mu};
-    const int r[4] = {r0, r0 + 8, r0, r0 + 8};
+    const int o0 = blockIdx.y * (XF_WR / 2), r0 = o0 + (warp & 7) * 16;
+    // a warp's four tiles of weight rows: two of the gate, two of up
+    auto wrow = [&](int q, int& r) {
+        const int i = (q >> 3) & 3;
+        r = o0 + (q >> 5) * 16 + (i & 1) * 8 + (q & 7);
+        return i < 2 ? mg : mu;
+    };
     float acc[4][4][4];
+    int base, ntl;
+    xf_rows(cnt, base, ntl);
 #pragma unroll
     for (int t = 0; t < 4; t++)
 #pragma unroll
         for (int i = 0; i < 4; i++) acc[t][i][0] = acc[t][i][1] = acc[t][i][2] = acc[t][i][3] = 0.0f;
-    xf_run<TM>(acc, m, r, inter, hid, codes, scales, rowtok, off, cnt, xs);
+    xf_run<TM>(acc, wrow, inter, hid, codes, scales, rowtok, off, cnt, base, ntl, sm);
 #pragma unroll
-    for (int t = 0; t < 4; t++)
+    for (int t = 0; t < 4; t++) {
+        if (t >= ntl) break;
 #pragma unroll
         for (int h = 0; h < 2; h++) {
             const int j = base + t * 16 + gid + 8 * h;
-            if (j >= cnt) continue;
-            const float g = gs[rowtok[off + j]];
-            u16* ar = act + (u64)(off + j) * inter + r0 + 2 * tig;
+            const bool in = j < cnt;
+            const float g = in ? gs[rowtok[off + j]] : 0.0f;
+            u32 v[2];
 #pragma unroll
-            for (int e = 0; e < 4; e++) {
-                // tile (e >> 1) of the two, column e & 1 of the lane's pair
-                const int i = e >> 1, q = 2 * h + (e & 1);
-                ar[8 * i + (e & 1)] = f2h_sat(silu_f(g * gg * acc[t][i][q]) * (g * gu * acc[t][2 + i][q]) * inv);
-            }
+            for (int i = 0; i < 2; i++)
+                v[i] = (u32)f2h_sat(silu_f(g * gg * acc[t][i][2 * h]) * (g * gu * acc[t][2 + i][2 * h]) * inv)
+                     | (u32)f2h_sat(silu_f(g * gg * acc[t][i][2 * h + 1]) * (g * gu * acc[t][2 + i][2 * h + 1]) * inv) << 16;
+            // two lanes together: eight bytes of the first eight outputs, or of the next
+            const bool odd = tig & 1;
+            const u32 o = __shfl_xor_sync(0xffffffffu, odd ? v[0] : v[1], 1);
+            if (in) *(uint2*)(act + (u64)(off + j) * inter + r0 + (odd ? 8 : 0) + (tig & 2) * 2) = odd ? make_uint2(o, v[1]) : make_uint2(v[0], o);
         }
+    }
 }
-// Gate and up of every unit's rows from the chunk's quantized inputs: act as `q4_xg_gu4` writes it. Grid (units, inter / 64).
+// Gate and up of every unit's rows from the chunk's quantized inputs: act as `q4_xg_gu4` writes it. Grid (units, inter / 128),
+// 512 threads, sizeof(XfSm) bytes shared.
 #define XF_GU(TM) \
-    extern "C" __global__ void __launch_bounds__(256) q4_xf_gu##TM(const int4* __restrict__ units, const int* __restrict__ rowtok, \
+    extern "C" __global__ void __launch_bounds__(512) q4_xf_gu##TM(const int4* __restrict__ units, const int* __restrict__ rowtok, \
         const u8* __restrict__ codes, const u8* __restrict__ scales, const float* __restrict__ gs, u16* __restrict__ act, int inter, \
         int hid, float inv) \
     { PDL_PRO(); \
-        __shared__ __align__(16) u8 xs[XF_ST][TM][XF_UR][XF_ROW]; \
-        xf_gu<TM>(units, rowtok, codes, scales, gs, act, inter, hid, inv, xs); }
+        extern __shared__ __align__(16) u8 xf_raw[]; \
+        xf_gu<TM>(units, rowtok, codes, scales, gs, act, inter, hid, inv, *(XfSm<TM>*)xf_raw); }
 XF_GU(1)
 XF_GU(2)
 
 template <int TM>
 __device__ __forceinline__ void xf_dn(const int4* __restrict__ units, const int* __restrict__ rowpick, const u8* __restrict__ codes,
                                       const u8* __restrict__ scales, const float* __restrict__ gs, u16* __restrict__ y, int inter,
-                                      int hid, float alpha, u8 (*xs)[TM][XF_UR][XF_ROW])
+                                      int hid, float alpha, XfSm<TM>& sm)
 {
     const int4 un = units[blockIdx.x];
     const u64 slot = ((u64)(u32)un.y << 32) | (u64)(u32)un.x;
@@ -1279,37 +1337,41 @@ __device__ __forceinline__ void xf_dn(const int4* __restrict__ units, const int*
     const u8* md = (const u8*)pd;
     const float gd = alpha * lat_glob(md, hid, inter);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, gid = lane >> 2, tig = lane & 3;
-    const int r0 = blockIdx.y * 128 + (warp & 3) * 32, base = (warp >> 2) * 64;
-    const u8* const m[4] = {md, md, md, md};
-    const int r[4] = {r0, r0 + 8, r0 + 16, r0 + 24};
+    const int o0 = blockIdx.y * XF_WR, r0 = o0 + (warp & 7) * 32;
+    auto wrow = [&](int q, int& r) { r = o0 + q; return md; };
     float acc[4][4][4];
+    int base, ntl;
+    xf_rows(cnt, base, ntl);
 #pragma unroll
     for (int t = 0; t < 4; t++)
 #pragma unroll
         for (int i = 0; i < 4; i++) acc[t][i][0] = acc[t][i][1] = acc[t][i][2] = acc[t][i][3] = 0.0f;
-    xf_run<TM>(acc, m, r, hid, inter, codes, scales, nullptr, off, cnt, xs);
+    xf_run<TM>(acc, wrow, hid, inter, codes, scales, nullptr, off, cnt, base, ntl, sm);
 #pragma unroll
-    for (int t = 0; t < 4; t++)
+    for (int t = 0; t < 4; t++) {
+        if (t >= ntl) break;
 #pragma unroll
         for (int h = 0; h < 2; h++) {
             const int j = base + t * 16 + gid + 8 * h;
-            if (j >= cnt) continue;
-            const float g = gd * gs[off + j];
-            u16* yr = y + (u64)rowpick[off + j] * hid + r0 + 2 * tig;
+            const bool in = j < cnt;
+            const float g = in ? gd * gs[off + j] : 0.0f;
+            u32 v[4];
 #pragma unroll
-            for (int i = 0; i < 4; i++)
-                *(u32*)(yr + 8 * i) = (u32)f2h_sat(g * acc[t][i][2 * h]) | ((u32)f2h_sat(g * acc[t][i][2 * h + 1]) << 16);
+            for (int i = 0; i < 4; i++) v[i] = (u32)f2h_sat(g * acc[t][i][2 * h]) | ((u32)f2h_sat(g * acc[t][i][2 * h + 1]) << 16);
+            const uint4 w = xf_turn(v, tig);
+            if (in) *(uint4*)(y + (u64)rowpick[off + j] * hid + r0 + 8 * tig) = w;
         }
+    }
 }
 // Down of every unit's rows from the quantized activations (row off + i of the planes): y as `q4_xg_dn` writes it, in f16.
-// Grid (units, hid / 128).
+// Grid (units, hid / 256), 512 threads, sizeof(XfSm) bytes shared.
 #define XF_DN(TM) \
-    extern "C" __global__ void __launch_bounds__(256) q4_xf_dn##TM(const int4* __restrict__ units, const int* __restrict__ rowpick, \
+    extern "C" __global__ void __launch_bounds__(512) q4_xf_dn##TM(const int4* __restrict__ units, const int* __restrict__ rowpick, \
         const u8* __restrict__ codes, const u8* __restrict__ scales, const float* __restrict__ gs, u16* __restrict__ y, int inter, \
         int hid, float alpha) \
     { PDL_PRO(); \
-        __shared__ __align__(16) u8 xs[XF_ST][TM][XF_UR][XF_ROW]; \
-        xf_dn<TM>(units, rowpick, codes, scales, gs, y, inter, hid, alpha, xs); }
+        extern __shared__ __align__(16) u8 xf_raw[]; \
+        xf_dn<TM>(units, rowpick, codes, scales, gs, y, inter, hid, alpha, *(XfSm<TM>*)xf_raw); }
 XF_DN(1)
 XF_DN(2)
 #else

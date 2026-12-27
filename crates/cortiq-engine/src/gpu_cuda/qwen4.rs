@@ -44,7 +44,9 @@ const SBUF: usize = 512 << 20;
 /// Indexer score scratch (a part of the attention scratch).
 const DS_BUDGET: usize = 256 << 20;
 /// Largest chunk of tokens a call takes.
-pub(crate) const MAX_CHUNK: usize = 8192;
+pub(crate) const MAX_CHUNK: usize = 14336;
+/// Positions an attention cache starts with, and the least context window a card leaves room for.
+const FIRST_CELLS: usize = 8192;
 
 /// Qwen4's interleaved MRoPE sections `[t, h, w]` over its 32 rotary frequencies (`rope_parameters.mrope_section`).
 pub(crate) const MROPE_SECTIONS: [usize; 3] = [11, 11, 10];
@@ -53,19 +55,31 @@ pub(crate) const MROPE_SECTIONS: [usize; 3] = [11, 11, 10];
 /// chunk. The caches grow by half at a time up to it, and the arena leaves the room they take there.
 fn ctx_cap() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("CMF_MAX_SEQ").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(32_768).max(MAX_CHUNK))
+    *V.get_or_init(|| std::env::var("CMF_MAX_SEQ").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(32_768).max(FIRST_CELLS))
 }
 
-/// Initial QSA KV cache capacity per layer (`CMF_QWEN_QSA_INIT_CAP`, default `MAX_CHUNK`).
+/// Initial QSA KV cache capacity per layer (`CMF_QWEN_QSA_INIT_CAP`, default `FIRST_CELLS`).
 fn qsa_init_cap() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
     *V.get_or_init(|| {
         std::env::var("CMF_QWEN_QSA_INIT_CAP")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map(|v| v.clamp(256, MAX_CHUNK).next_multiple_of(4))
-            .unwrap_or_else(|| if lean_card() { 1280 } else { MAX_CHUNK })
+            .map(|v| v.clamp(256, FIRST_CELLS).next_multiple_of(4))
+            .unwrap_or_else(|| if lean_card() { 1280 } else { FIRST_CELLS })
     })
+}
+
+/// `CMF_QWEN_AHEAD=0`: a prompt chunk's host rows go to the card where they are used (`Ahead`).
+fn ahead_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_default_on("CMF_QWEN_AHEAD"))
+}
+
+/// Block keys an attention cache of `cap` positions holds: whole buckets of `Core::qsa_long`, all of which a window's
+/// scores read whatever the context fills.
+fn ix_blocks(cap: usize, cr: usize) -> usize {
+    (cap / cr.max(1) + 1).next_power_of_two().max(1024)
 }
 
 /// Bytes the attention caches of `caches` layers grow into from their first chunk to the context window `ctx`,
@@ -73,7 +87,7 @@ fn qsa_init_cap() -> usize {
 /// (`kv` floats each), the indexer's raw keys (`idim`) and a block key every `cr` positions.
 fn qsa_grow_bytes(caches: usize, kv: usize, idim: usize, cr: usize, ctx: usize) -> u64 {
     let ctx = ctx.next_multiple_of(cr.max(1));
-    let per = |n: usize| (4 * (2 * n * kv + n * idim + (n / cr.max(1) + 1) * idim)) as u64;
+    let per = |n: usize| (4 * (2 * n * kv + n * idim + ix_blocks(n, cr) * idim)) as u64;
     (per(ctx).saturating_sub(per(qsa_init_cap()))) * caches as u64 + (4 * ctx * kv) as u64
 }
 
@@ -218,7 +232,7 @@ struct ArenaMem {
 /// below `end` (`qsa_room`'s growth), with the largest new buffer that stands beside its old one meanwhile.
 fn kv_need(lws: &[LayerW], mtp: Option<&MtpW>, d: &Dims, end: usize) -> u64 {
     let kv = d.kvh * d.hd;
-    let bytes = |cap: usize| (4 * (2 * cap * kv + cap * d.idim + (cap / d.cr + 1) * d.idim)) as u64;
+    let bytes = |cap: usize| (4 * (2 * cap * kv + cap * d.idim + ix_blocks(cap, d.cr) * d.idim)) as u64;
     let (mut sum, mut big) = (0u64, 0u64);
     let mut one = |cap: usize| {
         if end > cap {
@@ -343,7 +357,7 @@ macro_rules! qfuncs {
 }
 qfuncs!(
     tile, grms, grms_inj, grms_inj4, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, hist_batch, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_conv_prep4, gdn_scan, gdn_scan_c, gdn_settle_p, gdn_ctl, gdn_blk, gdn_tc, gdn_out, gdn_out4, norm_rope, idx_reduce,
-    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_dec_part_g, qsa_dec_sum, qsa_half, qsa_uni, qsa_uatt, qsa_scatter_g, norm_rope_g, qsa_bkey_g, idx_score_g, idx_bits8, idx_bits32, idx_score2, idx_sel, idx_union_g, qsa_wsum, hc_uf, exp_sumh, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, route_units, router_f16, expand_exp, expand_exp_q8, expand_q8, expand_tubes, expand_q4t, h16_f32, h17_f32, to_wt, zero, gather, act,
+    idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_dec_part_g, qsa_dec_sum, qsa_half, qsa_uni, qsa_uatt, qsa_scatter_g, norm_rope_g, qsa_bkey_g, idx_score_g, idx_bits8, idx_bits32, idx_score2, idx_sel, idx_score2_c, idx_sel_c, idx_union_g, qsa_wsum, hc_uf, exp_sumh, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, route_units, router_f16, expand_exp, expand_exp_q8, expand_q8, expand_tubes, expand_q4t, h16_f32, h17_f32, to_wt, zero, gather, act,
     scatter, shared_add, argmax, argmax_p, argmax_m, rows_top, score, mtp_fuse, embed_q8, units, zc_note, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, xg_count, xg_plan, xg_put, expand_nv, xg_gu5, xg_dn5, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge, df_tk_part, df_tk_merge,
     df_tap, df_tap_scatter, df_norm, df_norm4, df_conv, df_conv4, df_qk, df_qk_g, df_ctx, df_ctx_g, df_attn, df_attn4, df_attn4_g, df_glu, df_walk, df_walk_g, df_ctx16, df_ctx16_g, df_gate, df_spread,
 );
@@ -765,8 +779,8 @@ fn qf(c: &'static Ctx) -> Res<&'static QFuncs> {
     let made = (|| -> Res<&'static QFuncs> {
         c.current()?;
         let q = QFuncs::load(c)?;
-        // a round of eight rows stages 64 KB of latent inputs in `q4_lat_gu3`; `q4_hc_uf` holds 96 KB
-        for f in [q.lat_gu3, q.lat_dn3, q.hc_uf] {
+        // a round of eight rows stages 64 KB of latent inputs in `q4_lat_gu3`; `q4_hc_uf` holds 96 KB, `q4_xf_*2` 80
+        for f in [q.lat_gu3, q.lat_dn3, q.hc_uf, q.xf_gu1, q.xf_gu2, q.xf_dn1, q.xf_dn2] {
             let _ = unsafe { cu::function::set_function_attribute(f, cs::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 96 << 10) };
         }
         Ok(Box::leak(Box::new(q)))
@@ -1328,6 +1342,11 @@ fn qsa_graph_on() -> bool {
 /// The most index blocks a captured window looks through (131,072 positions).
 const QSA_BLOCKS: usize = 32768;
 
+/// Rows of a unit on the FP4 tensor cores (`q4_xf_gu*`).
+const XF_UR: usize = 128;
+/// Weight rows a block of those kernels reads: outputs of down, or of gate and of up half as many each.
+const XF_WR: usize = 256;
+
 /// Experts a layer has at most where the card groups a chunk's rows (`q4_xg_plan`).
 const XG_NE: usize = 1024;
 
@@ -1340,6 +1359,9 @@ fn group_dev_on() -> bool {
 
 /// Bins of a row's score histogram (`IX_BINS` of qwen4_qsa.cu).
 const IX_BINS: usize = 4096;
+
+/// Rows of a prompt's chunk whose index blocks are chosen at a time (`q4_idx_score2_c`).
+const IX_ROWS: usize = 512;
 
 /// A window's index blocks chosen through a histogram of their scores (`q4_idx_score2`, `q4_idx_sel`): the same blocks as
 /// `q4_idx_score_g` and `q4_idx_bits*`, whose time grows with the context; `CMF_QWEN_IDX2=0` keeps those.
@@ -4492,14 +4514,14 @@ impl Build {
             keys: self.zeroed_direct(cap * kv)?,
             vals: self.zeroed_direct(cap * kv)?,
             ikraw: self.zeroed_direct(cap * d.idim)?,
-            bkey: self.zeroed_direct((cap / d.cr + 1) * d.idim)?,
+            bkey: self.zeroed_direct(ix_blocks(cap, d.cr) * d.idim)?,
             cap,
         })
     }
 
     /// The sequence state of the layer of `mix` for one extra pass of a looped stack: the buffers `gdn` / `qsa`
     /// make for the layer's own state, of the same sizes and as empty (the recurrent state zero, the attention
-    /// cache of `MAX_CHUNK` cells, grown by `Core::qsa_room` as the layer's own is).
+    /// cache of `FIRST_CELLS` cells, grown by `Core::qsa_room` as the layer's own is).
     fn state_set(&mut self, mix: &Mix, d: &Dims) -> Res<MixS> {
         Ok(match mix {
             Mix::Gdn(_) => MixS::Gdn {
@@ -4518,7 +4540,7 @@ impl Build {
                     keys: self.zeroed_direct(cap * kv)?,
                     vals: self.zeroed_direct(cap * kv)?,
                     ikraw: self.zeroed_direct(cap * d.idim)?,
-                    bkey: self.zeroed_direct((cap / d.cr + 1) * d.idim)?,
+                    bkey: self.zeroed_direct(ix_blocks(cap, d.cr) * d.idim)?,
                     cap,
                 }
             }
@@ -4987,9 +5009,133 @@ struct Core {
     picks_pin: Option<Pinned>,
     /// Dedicated non-blocking stream and sync events for overlapping prompt expert DMA with hit compute.
     dma: DmaPipe,
+    /// Where the prompt's call under way ends (0: no such call): the attention state grows to it at once. Growing by the
+    /// chunk, every layer waited for the card and copied its cache.
+    room: AtomicUsize,
     /// MoE layers that ran on the lean route (`Seg::run` learns from it which steps a graph may record).
     lean_hits: AtomicUsize,
 }
+
+/// A prompt chunk's host rows on their way to the card while it runs the chunk before (`Dev::forward_parts` on one card):
+/// the embedding rows, then every n-gram layer's. Two places on the card in turn, one stream of copies, a ring of
+/// page-locked pieces. Uploaded where they were used, each took the card's time and the host's: 60 ms of 1,120 for a prompt
+/// of 27,000 tokens on a PRO 6000. Made where memory is ample (`Seg::ample_room`).
+struct Ahead {
+    stream: cs::CUstream,
+    at: [Buf; 2],
+    /// Behind a place's last copy.
+    there: [cs::CUevent; 2],
+    pin: Pinned,
+    /// Behind the last copy out of a piece.
+    out: Vec<cs::CUevent>,
+    next: usize,
+}
+
+unsafe impl Send for Ahead {}
+
+/// Bytes of a piece of `Ahead`'s page-locked ring, and how many there are.
+const AHEAD_PIECE: usize = 8 << 20;
+const AHEAD_PIECES: usize = 6;
+
+impl Ahead {
+    /// For chunks of up to `bytes` of rows.
+    fn new(bytes: usize) -> Res<Self> {
+        let pin = Pinned::new(AHEAD_PIECE * AHEAD_PIECES).ok_or("no page-locked memory")?;
+        let at = [Buf::new(bytes)?, Buf::new(bytes)?];
+        let ev = || cu::event::create(cs::CUevent_flags::CU_EVENT_DISABLE_TIMING).map_err(derr);
+        let stream = cu::stream::create(cu::stream::StreamKind::NonBlocking).map_err(derr)?;
+        let mut a = Self { stream, at, there: [std::ptr::null_mut(); 2], pin, out: Vec::with_capacity(AHEAD_PIECES), next: 0 };
+        a.there = [ev()?, ev()?];
+        for _ in 0..AHEAD_PIECES {
+            a.out.push(ev()?);
+        }
+        Ok(a)
+    }
+
+    /// The rows of `part`, `n` tokens, to place `j % 2`: where each layer's lie, by the layer (0: none). The card must be
+    /// through with chunk `j - 2`.
+    fn send(&mut self, j: usize, part: &Part, n: usize) -> Res<DevPart> {
+        let to = j % 2;
+        let (base, room) = (self.at[to].ptr, self.at[to].bytes);
+        let (mut off, mut piece, mut fill, mut from) = (0usize, usize::MAX, 0usize, 0usize);
+        let mut ple = Vec::with_capacity(part.ple.len());
+        // floats after floats through the pieces: `off` bytes of the place are taken, `fill` of the piece, whose first
+        // byte goes to `from`
+        let mut put = |me: &mut Self, row: &[f32], off: &mut usize| -> Res<()> {
+            let (mut src, mut left) = (row.as_ptr() as *const u8, std::mem::size_of_val(row));
+            if *off + left > room {
+                return Err("qwen4 cuda: a chunk's rows do not fit their place".into());
+            }
+            while left > 0 {
+                if piece == usize::MAX || fill == AHEAD_PIECE {
+                    if piece != usize::MAX {
+                        me.copy(piece, base + from as u64, fill)?;
+                    }
+                    piece = me.next;
+                    me.next = (me.next + 1) % AHEAD_PIECES;
+                    unsafe { cu::event::synchronize(me.out[piece]) }.map_err(derr)?;
+                    (from, fill) = (*off, 0);
+                }
+                let take = left.min(AHEAD_PIECE - fill);
+                // SAFETY: `take` bytes of the row and of the piece, whose last copy is through
+                unsafe { std::ptr::copy_nonoverlapping(src, me.pin.ptr.add(piece * AHEAD_PIECE + fill), take) };
+                src = unsafe { src.add(take) };
+                left -= take;
+                fill += take;
+                *off += take;
+            }
+            Ok(())
+        };
+        put(self, &part.emb, &mut off)?;
+        for rows in &part.ple {
+            if rows.is_empty() {
+                ple.push(0);
+                continue;
+            }
+            if rows.len() != n || rows.iter().any(|r| r.len() != rows[0].len()) {
+                return Err("qwen4 cuda: unexpected PLE rows".into());
+            }
+            ple.push(base + off as u64);
+            for r in rows {
+                put(self, r, &mut off)?;
+            }
+        }
+        if piece != usize::MAX && fill > 0 {
+            self.copy(piece, base + from as u64, fill)?;
+        }
+        unsafe { cu::event::record(self.there[to], self.stream) }.map_err(derr)?;
+        Ok(DevPart { emb: base, ple, there: self.there[to] })
+    }
+
+    fn copy(&self, piece: usize, to: u64, bytes: usize) -> Res<()> {
+        // SAFETY: the piece is not written again before `out[piece]` has passed
+        let src = unsafe { std::slice::from_raw_parts(self.pin.ptr.add(piece * AHEAD_PIECE), bytes) };
+        unsafe { cu::memcpy_htod_async(to, src, self.stream) }.map_err(derr)?;
+        unsafe { cu::event::record(self.out[piece], self.stream) }.map_err(derr)
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        let _ = unsafe { cu::stream::synchronize(self.stream) };
+        for &e in self.out.iter().chain(&self.there).filter(|e| !e.is_null()) {
+            let _ = unsafe { cu::event::destroy(e) };
+        }
+        let _ = unsafe { cu::stream::destroy(self.stream) };
+    }
+}
+
+/// Where a chunk's rows lie on the card (`Ahead::send`).
+struct DevPart {
+    emb: u64,
+    /// By the layer of the stack; 0: the layer takes none.
+    ple: Vec<u64>,
+    /// The copies are through.
+    there: cs::CUevent,
+}
+
+unsafe impl Send for DevPart {}
+unsafe impl Sync for DevPart {}
 
 /// Owned CUDA stream + event pair for async prompt expert DMA overlap.
 struct DmaPipe {
@@ -5462,6 +5608,9 @@ struct Seg {
     /// The same rows cut to what a draw needs, and what the next window's draws ask for (`None`: whole rows).
     rows_top: Option<RowsTop>,
     want_top: Option<TopAsk>,
+    /// The attention caches have their size for the whole context window (`ample_room`): they are never given back.
+    ample: bool,
+    ahead: Option<Ahead>,
     /// Slot index in `s.ple_all` for each layer that carries PLE weights.
     ple_slot: Vec<Option<usize>>,
     /// Elements per layer slot in `s.ple_all` (`SMALL_ROWS * pin_max`).
@@ -5840,7 +5989,7 @@ impl Seg {
             kraw: b.buf(n * d.kvh * d.hd * 4)?,
             qsa_pos: b.buf(16)?,
             qsa_keep: b.buf(QSA_BLOCKS / 8 * SMALL_ROWS + (QSA_BLOCKS + 1) * 4)?,
-            qsa_hist: b.zeroed(IX_BINS * SMALL_ROWS)?,
+            qsa_hist: b.zeroed(IX_BINS * IX_ROWS)?,
             xg_cnt: b.zeroed(2 * XG_NE)?,
             iq: b.buf(n * d.ih * d.idim * 4)?,
             sbuf: b.buf(sbuf_b)?,
@@ -6218,7 +6367,7 @@ impl Seg {
         // an extra pass of a looped stack's core layer holds the same again
         let gdn_state = (4 * (2 * (d.kk - 1).max(1) * d.c_dim + 2 * d.nv * d.dk * d.dv + tape * (2 * d.c_dim + 2 * d.nv))) as u64;
         let kv_cells = qsa_init_cap();
-        let qsa_cache = (4 * (2 * kv_cells * d.kvh * d.hd + kv_cells * d.idim + (kv_cells / d.cr + 1) * d.idim)) as u64;
+        let qsa_cache = (4 * (2 * kv_cells * d.kvh * d.hd + kv_cells * d.idim + ix_blocks(kv_cells, d.cr) * d.idim)) as u64;
         // what function this card runs: the line names the passes, the core, the cache policy and what the extra
         // passes hold here
         if let Some(a) = looped {
@@ -6350,6 +6499,7 @@ impl Seg {
                 up,
                 picks_pin,
                 dma,
+                room: AtomicUsize::new(0),
                 lean_hits: AtomicUsize::new(0),
             },
             layers: lws,
@@ -6385,6 +6535,8 @@ impl Seg {
             want_rows: false,
             rows_top: None,
             want_top: None,
+            ample: false,
+            ahead: None,
             ple_slot,
             ple_stride: SMALL_ROWS * pin_max,
             teacher,
@@ -7265,6 +7417,47 @@ impl Seg {
             && self.arena.pins.is_none()
     }
 
+    /// On a card with memory to spare the attention caches and the index masks take their size for the whole context
+    /// window before the first token: a cache that grows in the middle of a prompt makes the card wait for the host (50 ms
+    /// of a first prompt of 27,000 tokens), and the captured windows are of no use after it. `CMF_QWEN_QSA_AMPLE=0`: off.
+    fn ample_room(&mut self) -> Res<()> {
+        if !env_default_on("CMF_QWEN_QSA_AMPLE") || !self.arena.holds_main() {
+            return Ok(());
+        }
+        let k = &self.k;
+        super::on_card(k.c, || {
+            let _st = k.c.st.lock().unwrap();
+            k.c.current()?;
+            let (ctx, d) = (ctx_cap(), &k.d);
+            let masks = k.n_cap * (ctx / d.cr).next_multiple_of(512) / 8;
+            let ple: usize = self.layers.iter().filter_map(|l| l.ple.as_ref()).map(|p| p.pin).sum();
+            let need = kv_need(&self.layers, self.mtp.as_ref(), d, ctx) + (masks + 2 * k.n_cap * (d.h + ple) * 4) as u64;
+            if super::mem_free().unwrap_or(0) < 3 * need + (4 << 30) {
+                return Ok(());
+            }
+            let mut grown = 0u64;
+            for lw in self.layers.iter_mut().chain(self.mtp.as_mut().map(|m| &mut m.lw)) {
+                if let Mix::Qsa(a) = &mut lw.mix {
+                    grown += k.qsa_room(a, 0, ctx)?;
+                }
+            }
+            if self.maskb.bytes < masks {
+                grown += (masks - self.maskb.bytes) as u64;
+                self.maskb = Buf::new(masks)?;
+            }
+            self.held += grown;
+            k.c.resident.fetch_add(grown, Ordering::Relaxed);
+            self.ample = true;
+            if ahead_on() {
+                self.ahead = Ahead::new(k.n_cap * (d.h + ple) * 4).map_err(|e| eprintln!("qwen4 cuda: a prompt's rows are not sent ahead: {e}")).ok();
+                let held = self.ahead.as_ref().map_or(0, |a| (a.at[0].bytes + a.at[1].bytes) as u64);
+                self.held += held;
+                k.c.resident.fetch_add(held, Ordering::Relaxed);
+            }
+            Ok(())
+        })
+    }
+
     /// Forget the sequence: recurrent state to zero, attention state empty.
     pub(crate) fn reset(&mut self) -> Res<()> {
         let k = &self.k;
@@ -7493,6 +7686,9 @@ impl Dev {
             None
         };
         super::set_active_spread(ords.clone(), cut.clone(), direct, drafter);
+        for seg in &mut segs {
+            seg.ample_room()?;
+        }
         Ok(Self { segs, cut, pos: 0, launch_ms: 0.0, want_trace: false, trace: Vec::new(), mrope_key: 0 })
     }
 
@@ -7769,8 +7965,9 @@ impl Dev {
     /// order: its recurrent state and histories move as in one pass after another. `next(j)` makes chunk
     /// `j`'s host rows on the calling thread while the cards run the chunks before it; the last card's last
     /// chunk gives `logits`. Whole chunks only: a chunk's cost is mostly the read of its experts' weights,
-    /// the same for 400 rows as for 4000, so a chunk cut into parts is no faster than the cards in turn.
-    pub(crate) fn forward_parts(&mut self, layers: &[Layer], n_parts: usize, next: &mut dyn FnMut(usize) -> Res<Part>, pos0: usize, logits: Option<&mut Vec<f32>>) -> Res<()> {
+    /// the same for 400 rows as for 4000, so a chunk cut into parts is no faster than the cards in turn. `end`:
+    /// the position behind the last chunk (`Core::room`).
+    pub(crate) fn forward_parts(&mut self, layers: &[Layer], n_parts: usize, next: &mut dyn FnMut(usize) -> Res<Part>, pos0: usize, end: usize, logits: Option<&mut Vec<f32>>) -> Res<()> {
         use std::sync::mpsc::{Receiver, Sender, channel};
         let Self { segs, cut, pos, launch_ms, trace, .. } = self;
         let ns = segs.len();
@@ -7781,7 +7978,11 @@ impl Dev {
         let cut = &*cut;
         // where each card's finished chunk lies: the card after it copies from there
         let ups: Vec<(&'static Ctx, u64)> = segs.iter().map(|sg| (sg.k.c, sg.k.s.hyper.ptr)).collect();
+        let mut ahead = if ns == 1 { segs[0].ahead.take() } else { None };
         trace.clear();
+        for sg in segs.iter() {
+            sg.k.room.store(end.min(ctx_cap()), Ordering::Relaxed);
+        }
         let mut out = Some(match logits {
             Some(l) => Out::Last(l),
             None => Out::None,
@@ -7790,7 +7991,7 @@ impl Dev {
         let (mut fed, mut prep_err): (usize, Option<String>) = (0, None);
         let done: Vec<Res<f64>> = std::thread::scope(|sc| {
             let mut hs = Vec::with_capacity(ns);
-            let mut inbox: Vec<Sender<(usize, std::sync::Arc<Part>)>> = Vec::with_capacity(ns);
+            let mut inbox: Vec<Sender<(usize, std::sync::Arc<(Part, Option<DevPart>)>)>> = Vec::with_capacity(ns);
             // from the card before: "a chunk is final"; to the card before: "it is copied"
             let mut from_up: Option<(Receiver<()>, Sender<()>)> = None;
             for (i, seg) in segs.iter_mut().enumerate() {
@@ -7798,7 +7999,7 @@ impl Dev {
                 let last = i + 1 == ns;
                 let (tx_ready, rx_ready) = channel::<()>();
                 let (tx_taken, rx_taken) = channel::<()>();
-                let (tx_work, rx_work) = channel::<(usize, std::sync::Arc<Part>)>();
+                let (tx_work, rx_work) = channel::<(usize, std::sync::Arc<(Part, Option<DevPart>)>)>();
                 inbox.push(tx_work);
                 let up = from_up.take();
                 from_up = Some((rx_ready, tx_taken));
@@ -7815,14 +8016,18 @@ impl Dev {
                     super::on_card(c, || {
                         let mut ms = 0.0f64;
                         for j in 0..n_parts {
-                            let (at, part) = rx_work.recv().map_err(|_| "qwen4 cuda: the prompt's rows stopped".to_string())?;
+                            let (at, work) = rx_work.recv().map_err(|_| "qwen4 cuda: the prompt's rows stopped".to_string())?;
+                            let (part, there) = (&work.0, &work.1);
                             let n = part.emb.len() / h;
                             let input = match (src, &up) {
                                 (Some((from, ptr)), Some((ready, _))) => {
                                     ready.recv().map_err(|_| "qwen4 cuda: the card before stopped".to_string())?;
                                     In::Peer { from, ptr, ev: None, n, emb: &part.emb }
                                 }
-                                _ => In::Emb(&part.emb),
+                                _ => match there {
+                                    Some(p) => In::EmbDev(&part.emb, p),
+                                    None => In::Emb(&part.emb),
+                                },
                             };
                             let own = |li: usize| part.ple.get(li + lo).cloned().unwrap_or_default();
                             let oj = if last && j + 1 == n_parts { o.take().unwrap_or(Out::None) } else { Out::None };
@@ -7865,7 +8070,26 @@ impl Dev {
                             prep_err = Some(format!("qwen4 cuda: a chunk of {} floats for rows of {h}", part.emb.len()));
                             break;
                         }
-                        let part = std::sync::Arc::new(part);
+                        let there = match ahead.as_mut() {
+                            Some(a) => {
+                                // its place on the card is free once chunk `j - 2` is through
+                                while j >= 2 && finished < j - 1 && done_rx.recv().is_ok() {
+                                    finished += 1;
+                                }
+                                if j >= 2 && finished < j - 1 {
+                                    break;
+                                }
+                                match super::on_card(ups[0].0, || a.send(j, &part, n)) {
+                                    Ok(p) => Some(p),
+                                    Err(e) => {
+                                        prep_err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            None => None,
+                        };
+                        let part = std::sync::Arc::new((part, there));
                         if inbox.iter().any(|tx| tx.send((at, part.clone())).is_err()) {
                             break;
                         }
@@ -7881,6 +8105,12 @@ impl Dev {
             drop(inbox);
             hs.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("qwen4 cuda: a card's thread panicked".into()))).collect()
         });
+        for sg in segs.iter() {
+            sg.k.room.store(0, Ordering::Relaxed);
+        }
+        if ns == 1 {
+            segs[0].ahead = ahead;
+        }
         // a card's own error names the cause; "stopped" lines are its echoes
         let mut total = 0.0;
         let mut err = prep_err;
@@ -9371,7 +9601,7 @@ impl Core {
         let mut grown = 0u64;
         if pos0 + n > a.cap {
             // by half, but not past the context window the arena left room for
-            let cap = (pos0 + n).max((a.cap + a.cap / 2).min(ctx_cap())).next_multiple_of(d.cr);
+            let cap = (pos0 + n).max((a.cap + a.cap / 2).min(ctx_cap())).max(self.room.load(Ordering::Relaxed)).next_multiple_of(d.cr);
             let mut regrow = |old: &mut Buf, bytes: usize, keep: usize| -> Res<()> {
                 let nb = Buf::new(bytes)?;
                 go!(c, q.zero, (blocks(bytes / 4), 1), 256; nb.ptr, (bytes / 4) as u64);
@@ -9390,7 +9620,7 @@ impl Core {
             regrow(&mut a.keys, cap * kv * 4, kept * kv * 4)?;
             regrow(&mut a.vals, cap * kv * 4, kept * kv * 4)?;
             regrow(&mut a.ikraw, cap * d.idim * 4, kept * d.idim * 4)?;
-            regrow(&mut a.bkey, (cap / d.cr + 1) * d.idim * 4, (kept / d.cr) * d.idim * 4)?;
+            regrow(&mut a.bkey, ix_blocks(cap, d.cr) * d.idim * 4, (kept / d.cr) * d.idim * 4)?;
             a.cap = cap;
         }
         Ok(grown)
@@ -9419,7 +9649,7 @@ impl Core {
         a.keys = fresh(cap * kv * 4)?;
         a.vals = fresh(cap * kv * 4)?;
         a.ikraw = fresh(cap * d.idim * 4)?;
-        a.bkey = fresh((cap / d.cr + 1) * d.idim * 4)?;
+        a.bkey = fresh(ix_blocks(cap, d.cr) * d.idim * 4)?;
         a.cap = cap;
         let new = (a.keys.bytes + a.vals.bytes + a.ikraw.bytes + a.bkey.bytes) as u64;
         Ok(old.saturating_sub(new))
@@ -9529,7 +9759,10 @@ impl Core {
         let (mut sp_rows, mut sp_off) = (0usize, 0usize);
         if t_act0 < n {
             let nb = (pos0 + n) / d.cr;
-            mwords = nb.div_ceil(32);
+            // the choice through a histogram (`idx2_on`) takes blocks of 512 scores
+            let cap = nb.next_multiple_of(512);
+            let by_hist = idx2_on() && n > SMALL_ROWS && (d.ih, d.idim) == (4, 128) && cap <= QSA_BLOCKS && 8 * cap * 4 <= s.sc.bytes;
+            mwords = if by_hist { cap / 32 } else { nb.div_ceil(32) };
             mask_p0 = pos0 + t_act0;
             let per = nb.div_ceil(256).next_multiple_of(32);
             let nact = n - t_act0;
@@ -9539,13 +9772,24 @@ impl Core {
             let need = if sp_rows > 0 { sp_off + sp_rows * (lmax + 1) * 4 } else { nact * mwords * 4 };
             if need > maskb.bytes {
                 c.sync()?;
-                let nbuf = Buf::new(need * 3 / 2)?;
+                // the masks of the last chunk of this call, when more are to come
+                let last = n * (self.room.load(Ordering::Relaxed) / d.cr).next_multiple_of(512) / 8;
+                let nbuf = Buf::new((need * 3 / 2).max(last))?;
                 grown += nbuf.bytes.saturating_sub(maskb.bytes) as u64;
                 *maskb = nbuf;
             }
             let rmax = (self.ds / (d.ih * nb * 4)).max(1);
             let inv = 1.0 / (d.idim as f32).sqrt();
             let mut row = 0usize;
+            while by_hist && row < nact {
+                let r = IX_ROWS.min(s.sc.bytes / (cap * 4) / 8 * 8).min(nact - row);
+                let at = (pos0 + t_act0 + row) as i32;
+                go!(c, q.idx_score2_c, ((cap / 128) as u32, r.div_ceil(8) as u32), 128;
+                    s.iq.ptr + ((t_act0 + row) * qi * 4) as u64, a.bkey.ptr, s.sc.ptr, s.qsa_hist.ptr, at, r as i32, d.cr as i32, cap as i32, inv);
+                go!(c, q.idx_sel_c, (r as u32, 1), 512;
+                    s.sc.ptr, s.qsa_hist.ptr, maskb.ptr + (row * mwords * 4) as u64, at, d.cr as i32, d.keep as i32, cap as i32);
+                row += r;
+            }
             while row < nact {
                 let r = rmax.min(nact - row);
                 let t = t_act0 + row;
@@ -11006,7 +11250,7 @@ impl Core {
     /// the rows and of their activations (9 places a token at the most the pass takes) must fit the idle gate plane.
     fn xf_terms(&self, n: usize) -> usize {
         let d = &self.d;
-        if d.gbits != GB_NV || !d.inter.is_multiple_of(64) || !d.h.is_multiple_of(64) || n < xf_min() {
+        if d.gbits != GB_NV || !d.inter.is_multiple_of(XF_WR / 2) || !d.h.is_multiple_of(XF_WR) || n < xf_min() {
             return 0;
         }
         if self.q.fp4 { prompt_fp4() } else { 0 }
@@ -11068,9 +11312,9 @@ impl Core {
         if !per_quant && tm > 0 {
             quant(io.folded, 0, tp_full, n, d.h)?;
         }
-        // an expert's rows (token, place) into units of 64 (128 on the FP4 cores, `XF_UR`): the unit words, row -> token,
+        // an expert's rows (token, place) into units of 64 (`XF_UR` on the FP4 cores): the unit words, row -> token,
         // row -> place
-        let ur = if tm > 0 { 128 } else { 64 };
+        let ur = if tm > 0 { XF_UR } else { 64 };
         let unitize = |slot: u64, rows: &[(i32, i32)], units: &mut Vec<i32>, rt: &mut Vec<i32>, rk: &mut Vec<i32>| {
             for ch in rows.chunks(ur) {
                 units.extend([slot as u32 as i32, (slot >> 32) as u32 as i32, rt.len() as i32, ch.len() as i32]);
@@ -11116,14 +11360,7 @@ impl Core {
                 if tp.3 + ap.3 > s.wg.bytes {
                     return Err("qwen4 cuda: the quantized activations do not fit their scratch".into());
                 }
-                let (fgu, fdn) = if tm == 1 { (q.xf_gu1, q.xf_dn1) } else { (q.xf_gu2, q.xf_dn2) };
-                unsafe {
-                    c.launch(fgu, (nu as u32, (d.inter / 64) as u32), 256, 0, kargs!(up, rtp, tp.0, tp.1, tp.2, s.wu.ptr, d.inter as i32, d.h as i32, inv))
-                }?;
-                quant(s.wu.ptr, 1, ap, rows, d.inter)?;
-                unsafe {
-                    c.launch(fdn, (nu as u32, (d.h / 128) as u32), 256, 0, kargs!(up, rkp, ap.0, ap.1, ap.2, s.sbuf.ptr, d.inter as i32, d.h as i32, alpha))
-                }?;
+                self.xf_units(tm, nu, up, (rtp, rkp), (tp.0, tp.1, tp.2), || quant(s.wu.ptr, 1, ap, rows, d.inter), (ap.0, ap.1, ap.2), (inv, alpha))?;
             } else if nu > 0 {
                 unsafe {
                     c.launch(gu, (nu as u32, (d.inter / 64) as u32), 128, 0, kargs!(up, rtp, fh, s.wu.ptr, d.inter as i32, d.h as i32, inv))
@@ -11208,11 +11445,10 @@ impl Core {
     /// experts, all of them held. `false`: the tables do not fit the scratch.
     fn moe_grouped_dev(&self, lw: &MoeW, tbl: u64, n: usize) -> Res<bool> {
         let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
-        const UR: usize = 128;
         let (topk, tm) = (lw.topk, self.xf_terms(n));
         let kk = topk + lw.shared.is_some() as usize;
-        let (rows, nsh) = (n * kk, if lw.shared.is_some() { n.div_ceil(UR) } else { 0 });
-        let nu = nsh + lw.ne.min(n * topk) + n * topk / UR;
+        let (rows, nsh) = (n * kk, if lw.shared.is_some() { n.div_ceil(XF_UR) } else { 0 });
+        let nu = nsh + lw.ne.min(n * topk) + n * topk / XF_UR;
         let plane = |at: u64, rows: usize, cols: usize| -> (u64, u64, u64, u64) {
             let (cb, sb) = (rows * tm * cols / 2, (rows * tm * cols / 16).next_multiple_of(16));
             (at, at + cb as u64, at + (cb + sb) as u64, at + (cb + sb + rows * 4).next_multiple_of(256) as u64)
@@ -11230,20 +11466,31 @@ impl Core {
         };
         go!(c, q.xg_count, ((n * topk).div_ceil(4096) as u32, 1), 256; s.picks.ptr, s.xg_cnt.ptr, (n * topk) as i32, lw.ne as i32);
         go!(c, q.xg_plan, (1u32, 1), 256;
-            s.xg_cnt.ptr, tbl, lw.shared.as_ref().map_or(0, |b| b.ptr), units, n as i32, lw.ne as i32, UR as i32, nsh as i32, nu as i32);
+            s.xg_cnt.ptr, tbl, lw.shared.as_ref().map_or(0, |b| b.ptr), units, n as i32, lw.ne as i32, XF_UR as i32, nsh as i32, nu as i32);
         go!(c, q.xg_put, (blocks(rows), 1), 256;
             s.picks.ptr, s.xg_cnt.ptr + (lw.ne * 4) as u64, rt, rk, refs, n as i32, topk as i32, kk as i32, lw.ne as i32);
         // the activations scaled into f16 and back, as `moe_grouped_inner` does
         let (inv, alpha) = (1.0f32 / 16.0, 16.0f32);
-        let (fgu, fdn) = if tm == 1 { (q.xf_gu1, q.xf_dn1) } else { (q.xf_gu2, q.xf_dn2) };
         quant(s.folded.ptr, 0, x, n, d.h)?;
-        go!(c, fgu, (nu as u32, (d.inter / 64) as u32), 256; units, rt, x.0, x.1, x.2, s.wu.ptr, d.inter as i32, d.h as i32, inv);
-        quant(s.wu.ptr, 1, a, rows, d.inter)?;
-        go!(c, fdn, (nu as u32, (d.h / 128) as u32), 256; units, rk, a.0, a.1, a.2, s.sbuf.ptr, d.inter as i32, d.h as i32, alpha);
+        self.xf_units(tm, nu, units, (rt, rk), (x.0, x.1, x.2), || quant(s.wu.ptr, 1, a, rows, d.inter), (a.0, a.1, a.2), (inv, alpha))?;
         go!(c, q.exp_sumh, (blocks(n * d.h / 4), 1), 256;
             refs, s.sbuf.ptr, s.wts.ptr, s.logits.ptr, s.blk.ptr, n as i32, kk as i32, topk as i32, d.h as i32, lw.r as i32, lw.gcol);
         self.lap(7)?;
         Ok(true)
+    }
+
+    /// The units `up` on the FP4 tensor cores: gate and up from the quantized inputs `x` into `wu`, `quant` (the activations
+    /// into the planes `a`), down into the places' rows of `sbuf`. `maps`: a unit's rows to the inputs and to the places.
+    #[allow(clippy::too_many_arguments)]
+    fn xf_units(&self, tm: usize, nu: usize, up: u64, maps: (u64, u64), x: (u64, u64, u64), quant: impl Fn() -> Res<()>, a: (u64, u64, u64), f: (f32, f32)) -> Res<()> {
+        let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
+        let (gu, dn) = if tm == 1 { (q.xf_gu1, q.xf_dn1) } else { (q.xf_gu2, q.xf_dn2) };
+        let shared = 2 * (tm * XF_UR + XF_WR) * (64 + 16);
+        unsafe {
+            c.launch(gu, (nu as u32, (2 * d.inter / XF_WR) as u32), 512, shared, kargs!(up, maps.0, x.0, x.1, x.2, s.wu.ptr, d.inter as i32, d.h as i32, f.0))?;
+            quant()?;
+            c.launch(dn, (nu as u32, (d.h / XF_WR) as u32), 512, shared, kargs!(up, maps.1, a.0, a.1, a.2, s.sbuf.ptr, d.inter as i32, d.h as i32, f.1))
+        }
     }
 
     /// A latent layer's MoE (Edge0): the route as the base model's, D, the routed experts in their
@@ -12511,6 +12758,8 @@ struct GroupedIo {
 enum In<'a> {
     /// The tokens' embedding rows `[n][h]`: the first segment.
     Emb(&'a [f32]),
+    /// The same with every host row of the chunk on the card already, or on its way (`Ahead`).
+    EmbDev(&'a [f32], &'a DevPart),
     /// The hyper state `[n][w]` (f32) the segment before left at `ptr` on the card of `from`; `emb` are the tokens'
     /// embedding rows on the host, which the last card's MTP fill pairs with that state (`Core::mtp_keep`).
     Peer { from: &'static Ctx, ptr: u64, ev: Option<cs::CUevent>, n: usize, emb: &'a [f32] },
@@ -12760,18 +13009,18 @@ impl Seg {
     /// then go on with its next part.
     #[allow(clippy::too_many_arguments)]
     fn run(&mut self, layers: &[Layer], input: In, ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, hold: bool, out: Out, taken: Option<&dyn Fn()>, tap_slot: usize) -> Res<()> {
-        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, l0, flash, tap_tx, tap_rx, launch_ms, lat, done_ev, head_ev, logits_pin, ids_pin, rows_pin, want_rows, rows_top, want_top, ple_slot, ple_stride, graphs, lean_rows, teacher, sched, lp, .. } =
+        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, l0, flash, tap_tx, tap_rx, launch_ms, lat, done_ev, head_ev, logits_pin, ids_pin, rows_pin, want_rows, rows_top, want_top, ample, ple_slot, ple_stride, graphs, lean_rows, teacher, sched, lp, .. } =
             self;
         let t_run = Instant::now();
         let k = &*k;
         let (sched, lp) = (&*sched, lp.as_ref());
         let (d, s, c, q) = (&k.d, &k.s, k.c, k.q);
         let n = match &input {
-            In::Emb(emb) => emb.len() / d.h,
+            In::Emb(emb) | In::EmbDev(emb, _) => emb.len() / d.h,
             In::Peer { n, .. } => *n,
         };
         let whole = match &input {
-            In::Emb(emb) => emb.len() == n * d.h,
+            In::Emb(emb) | In::EmbDev(emb, _) => emb.len() == n * d.h,
             In::Peer { .. } => true,
         };
         if n == 0 || n > k.n_cap || !whole || layers.len() != lws.len() || pos0 != *pos {
@@ -12816,7 +13065,7 @@ impl Seg {
         // position 0 gives the caches' cells back and the arena its slots, and a pass whose caches will not fit
         // beside `ELASTIC_MARGIN` takes the arena's last slots
         if arena.buf.vm.is_some() {
-            if pos0 == 0 && !hold {
+            if pos0 == 0 && !hold && !*ample {
                 let mut back = 0u64;
                 for lw in lws.iter_mut().chain(mtp.as_mut().map(|m| &mut m.lw)) {
                     if let Mix::Qsa(a) = &mut lw.mix {
@@ -12993,9 +13242,16 @@ impl Seg {
             }
         }
         let wait_done_ev = matches!(input, In::Peer { ev: Some(_), .. });
+        let on_dev = if let In::EmbDev(_, p) = &input { Some(*p) } else { None };
         match input {
-            In::Emb(emb) => {
-                k.put_rows(s.emb.ptr, emb)?;
+            In::Emb(emb) | In::EmbDev(emb, _) => {
+                match on_dev {
+                    Some(p) => {
+                        c.wait_event(p.there)?;
+                        unsafe { cu::memcpy_dtod_async(s.emb.ptr, p.emb, n * d.h * 4, c.stream) }.map_err(derr)?;
+                    }
+                    None => k.put_rows(s.emb.ptr, emb)?,
+                }
                 if !tile_in_graph {
                     go!(c, q.tile, (blocks(n * d.h), 1), 256; s.emb.ptr, s.hyper.ptr, n as i32, d.h as i32, d.hc as i32);
                 }
@@ -13085,6 +13341,19 @@ impl Seg {
             // a stage's name in the trace: its own in pass 0, with the pass number in an extra pass
             let lab = |what: &'static str| pass_label(what, pass);
             if let Some(p) = &mut lw.ple
+                && let Some(&at) = on_dev.and_then(|o| o.ple.get(li)).filter(|&&at| at != 0)
+            {
+                if pend {
+                    k.inject(n)?;
+                    pend = false;
+                }
+                k.ple_dev(p, at, n, hold, s.hyper.ptr)?;
+                if tr {
+                    trace.push((lab("post_ple"), li, last(s.hyper.ptr, d.w)?));
+                }
+                k.lap(1)?;
+            } else if let Some(p) = &mut lw.ple
+                && on_dev.is_none()
                 && let rows = if graph { ple_rows[li].take().unwrap_or_default() } else { ple(li) }
                 && !rows.is_empty()
             {

@@ -6173,6 +6173,9 @@ pub fn prefill_chunk() -> usize {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(if crate::gpu_cuda::qwen4::lean_card() {
                 lean
+            } else if crate::gpu_cuda::vram_budget() >= 72 << 30 {
+                // 3 % over 8192 for 1.4 GB of scratch
+                crate::gpu_cuda::qwen4::MAX_CHUNK
             } else if crate::gpu_cuda::vram_budget() >= 36 << 30 {
                 // an expert's weights are read once for more rows: 5 % over 4096 on Qwen4-35B-A3B for 0.8 GB of scratch
                 8192
@@ -6506,6 +6509,8 @@ fn cuda_run_chunks(
             .clamp(PIPE_MIN, chunk.max(PIPE_MIN))
             .min(chunk);
         let n_chunks = ids.len().div_ceil(chunk);
+        // one card: parts of one size, or the last one reads every expert for a few rows
+        let chunk = if dev.cards() > 1 { chunk } else { ids.len().div_ceil(n_chunks).next_multiple_of(8).min(chunk) };
         let mut prep = |j: usize| -> Result<crate::gpu_cuda::qwen4::Part, String> {
             let (off, end) = (j * chunk, ((j + 1) * chunk).min(ids.len()));
             let part = &ids[off..end];
@@ -6532,7 +6537,7 @@ fn cuda_run_chunks(
             Ok(crate::gpu_cuda::qwen4::Part { emb, ple })
         };
         if n_chunks > 1 {
-            return dev.forward_parts(layers, n_chunks, &mut prep, pos0, logits);
+            return dev.forward_parts(layers, n_chunks, &mut prep, pos0, pos0 + ids.len(), logits);
         }
     }
     let mut off = 0usize;

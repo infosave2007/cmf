@@ -688,9 +688,11 @@ __device__ __forceinline__ int ix_bin(u32 v)   // of the bits of a score >= 0
     const int b = (int)(v >> 15) - ((127 - 8) << 8);
     return b < 0 ? 0 : b >= IX_BINS ? IX_BINS - 1 : b;
 }
-extern "C" __global__ void __launch_bounds__(128) q4_idx_score2(const float* __restrict__ iq, const float* __restrict__ bkey,
-                                                                float* __restrict__ sc, u32* __restrict__ hist, const int* __restrict__ pos_p,
-                                                                int n, int cr, int cap, float inv)
+// `*_c`: the same for the rows of a prompt's chunk, the first of them at position `pos`: eight rows a grid row, and a row a
+// block. (Its scores were a GEMM of all four heads' products into memory, their sum from there, and a search over that.)
+__device__ __forceinline__ void idx_score_core(const float* __restrict__ iq, const float* __restrict__ bkey, float* __restrict__ sc,
+                                               u32* __restrict__ hist, const int* __restrict__ pos_p, int pos_v, int n, int cr, int cap,
+                                               int keys, float inv)
 {
     // four index heads of 128, the four quarters of a query side by side: a load of a warp has no two lanes in one bank
     __shared__ float4 q[8 * 4 * 32];
@@ -699,9 +701,9 @@ extern "C" __global__ void __launch_bounds__(128) q4_idx_score2(const float* __r
 #pragma unroll
     for (int j = 0; j < 4; j++)
 #pragma unroll
-        for (int i = 0; i < 8; i++) k[j][i] = b0 + j < cap ? ((const float4*)(bkey + (u64)(b0 + j) * 128))[8 * part + i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int i = 0; i < 8; i++) k[j][i] = b0 + j < keys ? ((const float4*)(bkey + (u64)(b0 + j) * 128))[8 * part + i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     PDL_PRO();
-    const int pos = pos_p[0];
+    const int pos = pos_p ? pos_p[0] : pos_v;
     if (128 * (int)blockIdx.x >= (pos + n) / cr) return;
     {
         float4 v[8];
@@ -756,10 +758,26 @@ extern "C" __global__ void __launch_bounds__(128) q4_idx_score2(const float* __r
     }
 }
 
+extern "C" __global__ void __launch_bounds__(128) q4_idx_score2(const float* __restrict__ iq, const float* __restrict__ bkey,
+                                                                float* __restrict__ sc, u32* __restrict__ hist, const int* __restrict__ pos_p,
+                                                                int n, int cr, int cap, float inv)
+{
+    idx_score_core(iq, bkey, sc, hist, pos_p, 0, n, cr, cap, cap, inv);
+}
+extern "C" __global__ void __launch_bounds__(128) q4_idx_score2_c(const float* __restrict__ iq, const float* __restrict__ bkey,
+                                                                  float* __restrict__ sc, u32* __restrict__ hist, int pos, int n, int cr,
+                                                                  int cap, float inv)
+{
+    // the launch before may have written the keys of the chunk's own blocks: the wait comes before the core's early loads
+    PDL_PRO();
+    const int r0 = 8 * (int)blockIdx.y, m = min(8, n - r0);
+    idx_score_core(iq + (u64)r0 * 512, bkey, sc + (u64)r0 * cap, hist + (u64)r0 * IX_BINS, nullptr, pos + r0, m, cr, cap, (pos + r0 + m) / cr, inv);
+}
+
 // bits[t][cap / 32] as `q4_idx_bits*` leaves them: the `keep` best complete blocks of row t, ties to the lower number. A
 // block a row, 512 threads; pass k of the scores is places 512 k + tid, so a warp's ballot is a word of the bits.
-extern "C" __global__ void __launch_bounds__(512) q4_idx_sel(const float* __restrict__ sc, u32* __restrict__ hist, u32* __restrict__ bits,
-                                                             const int* __restrict__ pos_p, int cr, int keep, int cap)
+__device__ __forceinline__ void idx_sel_core(const float* __restrict__ sc, u32* __restrict__ hist, u32* __restrict__ bits,
+                                             const int* __restrict__ pos_p, int pos_v, int cr, int keep, int cap)
 {
     __shared__ int cw[16];
     __shared__ int edge, above, cnt;
@@ -768,9 +786,9 @@ extern "C" __global__ void __launch_bounds__(512) q4_idx_sel(const float* __rest
     __shared__ u32 bm[1024];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, r = blockIdx.x, mw = cap >> 5, kn = cap >> 9;
     PDL_PRO();
-    const int complete = (pos_p[0] + r + 1) / cr;
+    const int complete = ((pos_p ? pos_p[0] : pos_v) + r + 1) / cr;
     u32* out = bits + (u64)r * mw;
-    u32* hs = hist + r * IX_BINS;
+    u32* hs = hist + (u64)r * IX_BINS;
     u32 c[8];
 #pragma unroll
     for (int j = 0; j < 8; j++) c[j] = hs[8 * (511 - tid) + 7 - j];   // from the top bin down
@@ -879,6 +897,17 @@ extern "C" __global__ void __launch_bounds__(512) q4_idx_sel(const float* __rest
     }
     __syncthreads();
     for (int i = tid; i < mw; i += 512) out[i] = bm[i];
+}
+
+extern "C" __global__ void __launch_bounds__(512) q4_idx_sel(const float* __restrict__ sc, u32* __restrict__ hist, u32* __restrict__ bits,
+                                                             const int* __restrict__ pos_p, int cr, int keep, int cap)
+{
+    idx_sel_core(sc, hist, bits, pos_p, 0, cr, keep, cap);
+}
+extern "C" __global__ void __launch_bounds__(512) q4_idx_sel_c(const float* __restrict__ sc, u32* __restrict__ hist, u32* __restrict__ bits,
+                                                               int pos, int cr, int keep, int cap)
+{
+    idx_sel_core(sc, hist, bits, nullptr, pos, cr, keep, cap);
 }
 
 // The rows' kept blocks together: ent[0] entries `block | rows << 24` in ascending order, of the blocks complete before the
