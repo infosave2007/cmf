@@ -3989,6 +3989,35 @@ fn ple_host_pinned() -> bool {
     }
 }
 
+/// The n-gram rows of tokens `from..` of `ids` (which follow `history`), one after another into `out`, as many as fit it.
+#[cfg(feature = "cuda")]
+fn ple_rows_into(pw: &PleWeights, cfg: &Cfg, history: &[u32], ids: &[u32], from: usize, out: &mut [f32], pool: Option<&Pool>) {
+    let n_heads = cfg.ngram_size.saturating_sub(1) * cfg.heads_per_ngram;
+    let row_len = n_heads * pw.row_dim;
+    let n = out.len() / row_len;
+    // the tokens a row can look back at, then the rows' own
+    let back = cfg.ngram_size.min(from);
+    let mut hist: Vec<u32> = history[history.len() - (cfg.ngram_size - back).min(history.len())..].to_vec();
+    hist.extend_from_slice(&ids[from - back..from + n]);
+    let tail = hist.len() - n;
+    let hist = &hist[..];
+    let base = crate::pool::SendMut::new(out.as_mut_ptr());
+    let work = |s: usize, e: usize| {
+        let (mut shifted, mut rid) = (vec![0i64; cfg.ngram_size], vec![0i64; n_heads]);
+        for t in s..e {
+            ple_row_ids_into(pw, cfg, &hist[..tail + t], hist[tail + t], &mut shifted, &mut rid);
+            for (h, &id) in rid.iter().enumerate() {
+                // SAFETY: each (token, head) writes its own `row_dim` floats of `out`, once
+                ple_row(pw, id, unsafe { std::slice::from_raw_parts_mut(base.at(t * row_len + h * pw.row_dim), pw.row_dim) });
+            }
+        }
+    };
+    match pool {
+        Some(p) if n > 1 => p.run_rows(n, &work),
+        _ => work(0, n),
+    }
+}
+
 /// `ple_frame_rows`, for layer `only` alone when given (the others empty).
 fn ple_rows_of(
     layers: &[Layer],
@@ -6174,7 +6203,7 @@ pub fn prefill_chunk() -> usize {
             .unwrap_or(if crate::gpu_cuda::qwen4::lean_card() {
                 lean
             } else if crate::gpu_cuda::vram_budget() >= 72 << 30 {
-                // 3 % over 8192 for 1.4 GB of scratch
+                // 2 % over 8192 on prompts of 27,000 and 91,000 tokens, for 1.4 GB of scratch
                 crate::gpu_cuda::qwen4::MAX_CHUNK
             } else if crate::gpu_cuda::vram_budget() >= 36 << 30 {
                 // an expert's weights are read once for more rows: 5 % over 4096 on Qwen4-35B-A3B for 0.8 GB of scratch
@@ -6494,6 +6523,26 @@ fn cuda_run_chunks(
     // pipeline brings back the last chunk's logits alone, and every chunk of a score brings its rows' results,
     // so its chunks take the cards one after another.
     // One card takes whole chunks the same way: it stood idle while this thread made the rows of the next one.
+    if score.is_none() && ids.len() >= 1024 && dev.sends_ahead() && crate::gpu_cuda::qwen4::pipe_on() {
+        // parts of one size, or the last one reads every expert for a few rows
+        let part = ids.len().div_ceil(ids.len().div_ceil(chunk)).next_multiple_of(8).min(chunk);
+        let fill = |from: usize, layer: Option<usize>, out: &mut [f32]| match layer {
+            None => {
+                out.fill(0.0);
+                fill_embed_rows(&globals.embed, &ids[from..from + out.len() / h], out, h, pool);
+                if let Some(m) = media {
+                    m.apply(pos0 + from, out);
+                }
+            }
+            Some(li) => match layers[li].ple.as_ref().filter(|_| !no_ple) {
+                Some(pw) => ple_rows_into(pw, cfg, history, ids, from, out, pool),
+                None => out.fill(0.0),
+            },
+        };
+        if !no_ple {
+            return dev.forward_ahead(layers, ids.len(), part, &fill, pos0, logits);
+        }
+    }
     let ahead = dev.cards() > 1 || (chunk >= PIPE_MIN && ids.len() > chunk && !crate::gpu_cuda::qwen4::lean_card());
     if ahead && !dev.want_trace && crate::gpu_cuda::qwen4::pipe_on() && ids.len() >= 2 * PIPE_MIN && score.is_none() {
         // The part a card takes at a time. A part costs a card about 90 ms whatever its rows (every expert of
@@ -6509,8 +6558,6 @@ fn cuda_run_chunks(
             .clamp(PIPE_MIN, chunk.max(PIPE_MIN))
             .min(chunk);
         let n_chunks = ids.len().div_ceil(chunk);
-        // one card: parts of one size, or the last one reads every expert for a few rows
-        let chunk = if dev.cards() > 1 { chunk } else { ids.len().div_ceil(n_chunks).next_multiple_of(8).min(chunk) };
         let mut prep = |j: usize| -> Result<crate::gpu_cuda::qwen4::Part, String> {
             let (off, end) = (j * chunk, ((j + 1) * chunk).min(ids.len()));
             let part = &ids[off..end];
