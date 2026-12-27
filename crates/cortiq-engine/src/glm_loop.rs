@@ -946,7 +946,7 @@ fn host_times(experts: usize, parts: [std::time::Duration; 3]) {
 }
 
 /// out = silu(g) * u; with a `limit` the one at most that, the other within it and its negative.
-fn silu_mul(g: &[f32], u: &[f32], out: &mut [f32], limit: f32) {
+pub(crate) fn silu_mul(g: &[f32], u: &[f32], out: &mut [f32], limit: f32) {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
         // SAFETY: checked above.

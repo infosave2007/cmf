@@ -30,6 +30,7 @@ mod delta;
 mod places;
 use ahead::{NEAR, Odds};
 use delta::{BlockD, DeltaD, DeskD, Fd, Stands};
+pub(in crate::gpu_cuda) use places::Pace;
 use places::{Packers, Places, RAW, Ring, STAGES, Shape};
 
 const SRC: &str = include_str!("../glm_loop.cu");

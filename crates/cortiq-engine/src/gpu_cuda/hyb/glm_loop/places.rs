@@ -506,7 +506,7 @@ impl Drop for Ring {
 /// What an expert without a place costs, in ms: a first launch behind the bus, bringing one; a row of one on the host, a
 /// further row of the same one there.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Pace {
+pub(in crate::gpu_cuda) struct Pace {
     pub(super) start: f32,
     pub(super) bus: f32,
     pub(super) host: f32,
@@ -527,13 +527,36 @@ impl Pace {
         Self { start: 0.05, bus: ms(50.0), host, row: host * 0.25, given: given.is_some(), row_seen: false }
     }
 
+    /// First guesses in ms, before either way has been timed.
+    pub(in crate::gpu_cuda) fn guess(bus: f32, host: f32) -> Self {
+        Self { start: 0.02, bus, host, row: host * 0.25, given: false, row_seen: false }
+    }
+
+    /// The bus took `ms` for `n` experts.
+    pub(in crate::gpu_cuda) fn bus_took(&mut self, n: usize, ms: f32) {
+        if n > 0 && ms > 0.0 {
+            self.bus *= (ms / (self.start + self.bus * n as f32)).clamp(0.5, 2.0).powf(0.1);
+        }
+    }
+
+    /// A way that got nothing of a layer looks a little better by the next, until it is timed again.
+    pub(in crate::gpu_cuda) fn idle(&mut self, host: bool, bus: bool) {
+        if host && !self.given {
+            self.host *= 0.9998;
+            self.row *= 0.9998;
+        }
+        if bus {
+            self.bus *= 0.9998;
+        }
+    }
+
     pub(super) fn on_host(&self, rows: usize) -> f32 {
         self.host + self.row * (rows - 1) as f32
     }
 
     /// Of experts with `rows` rows each, the fewest first, how many the host takes, so that it and the bus end early; the
     /// bus takes `most` at most, and only after the `behind` ms it is busy already.
-    pub(super) fn share(&self, rows: &[usize], most: usize, behind: f32) -> usize {
+    pub(in crate::gpu_cuda) fn share(&self, rows: &[usize], most: usize, behind: f32) -> usize {
         let (mut best, mut host) = ((f32::INFINITY, rows.len()), 0.0f32);
         for n in 0..=rows.len() {
             let over = rows.len() - n;
@@ -550,7 +573,7 @@ impl Pace {
     }
 
     /// The host took `ms` for experts with `rows` rows each.
-    pub(super) fn took(&mut self, rows: impl Iterator<Item = usize>, ms: f32) {
+    pub(in crate::gpu_cuda) fn took(&mut self, rows: impl Iterator<Item = usize>, ms: f32) {
         if self.given || ms <= 0.0 {
             return;
         }

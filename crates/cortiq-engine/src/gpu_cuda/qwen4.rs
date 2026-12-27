@@ -1482,6 +1482,25 @@ fn cpu_experts() -> bool {
     })
 }
 
+/// Threads of the host that take a part of the misses beside the bus on a processor with AVX2 alone.
+const BESIDE: usize = 4;
+
+/// A host without the fast kernel still takes a part of the misses beside the bus ([`Shared`]), with [`BESIDE`] threads:
+/// on a V100's PCIe 3 x8 within 12 GB, 128 tok/s against the 112 of the bus alone, 98-104 against 70 after 7,300 tokens.
+/// It asks for eight threads and for every expert in page-locked memory, which leaves the split free.
+/// Its rows have 16-bit inputs (0.001 % off), and the times measured decide which experts it takes: the exact modes of
+/// `CMF_CUDA_PREC` leave it out. `CMF_QWEN_CPU_EXPERTS=0` or `CMF_QWEN_SHARE=0`: the bus alone.
+fn cpu_beside() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("CMF_QWEN_CPU_EXPERTS").map_or(true, |v| v.trim().is_empty())
+            && !cpu_experts()
+            && crate::qtensor::host_q4_ready()
+            && prec().0 == Gemm::Half
+            && std::thread::available_parallelism().map_or(1, |n| n.get()) >= 8
+    })
+}
+
 /// Whether the host's kernels take experts of this kind: q4tp (the int8 kernels of the CPU path), and NVFP4 with
 /// `CMF_QWEN_CPU_NV=1` (the kernel of Edge0's latent experts, the same SwiGLU). NVFP4 misses stay admissions by
 /// default: within 16 GB of an RTX PRO 6000 (PCIe 5, 48 EPYC threads) the host's took 154 / 207 / 183 tok/s
@@ -1499,14 +1518,22 @@ fn host_kind(gbits: usize) -> bool {
 fn cpu_pool() -> &'static crate::pool::Pool {
     static P: OnceLock<crate::pool::Pool> = OnceLock::new();
     P.get_or_init(|| {
-        let n = std::env::var("CMF_QWEN_CPU_EXPERT_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or_else(|| {
-            let n = std::thread::available_parallelism().map_or(1, |n| n.get());
-            n.saturating_sub(if n >= 16 { 3 } else { 1 }).max(1)
-        });
-        let spin = std::env::var("CMF_QWEN_CPU_EXPERT_SPIN").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(400_000);
-        eprintln!("qwen4 cuda: {n} host threads compute the experts outside the arena (spin {spin})");
-        crate::pool::Pool::with_spin(n, spin)
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+        expert_pool(n.saturating_sub(if n >= 16 { 3 } else { 1 }).max(1))
     })
+}
+
+/// The workers beside the bus ([`cpu_beside`]): [`BESIDE`] of them unless `CMF_QWEN_CPU_EXPERT_THREADS` says otherwise.
+fn beside_pool() -> &'static crate::pool::Pool {
+    static P: OnceLock<crate::pool::Pool> = OnceLock::new();
+    P.get_or_init(|| expert_pool(BESIDE))
+}
+
+fn expert_pool(n: usize) -> crate::pool::Pool {
+    let set = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let (n, spin) = (set("CMF_QWEN_CPU_EXPERT_THREADS").unwrap_or(n), set("CMF_QWEN_CPU_EXPERT_SPIN").unwrap_or(400_000));
+    eprintln!("qwen4 cuda: {n} host threads compute the experts outside the arena (spin {spin})");
+    crate::pool::Pool::with_spin(n, spin)
 }
 
 /// `CMF_QWEN_CPU_FAST=0`: the host's experts go through the two row kernels, not the fast kernel (the
@@ -1519,7 +1546,8 @@ fn cpu_fast() -> bool {
 /// `CMF_QWEN_ADMIT=<n>[:<heat>[:<decay>]]`: with the host computing the arena's misses, up to `n` of a layer's
 /// misses a window move into the arena for the windows to come (default 1; 0: the arena stays as the request
 /// filled it), the ones picked most lately first: an expert's heat is one a window that picked it, times
-/// `decay` (default 0.95) a pass since; `heat` (default 0) is the least that is admitted.
+/// `decay` (default 0.95) a pass since; `heat` (default 0) is the least that is admitted. Set, the bus takes no part of
+/// the misses themselves ([`Shared`]).
 fn admit_policy() -> (usize, f32, f32) {
     static V: OnceLock<(usize, f32, f32)> = OnceLock::new();
     *V.get_or_init(|| {
@@ -1559,14 +1587,15 @@ fn wait_stream(c: &Ctx) -> Res<()> {
 /// on the host, into `out`: `[place in that order][hid]`. Whole experts in one dispatch at the speed of the
 /// memory bus where the cores have AVX-512 VNNI, the two row kernels otherwise. False: a matrix the CPU kernels
 /// do not cover.
-fn cpu_expert_rows(moe: &MoeFfn, miss: &[usize], by_expert: &[Vec<usize>], kk: usize, xs: &[f32], hid: usize, out: &mut [f32]) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn cpu_expert_rows(moe: &MoeFfn, miss: &[usize], by_expert: &[Vec<usize>], kk: usize, xs: &[f32], hid: usize, out: &mut [f32], pool: &crate::pool::Pool) -> bool {
     let groups: Vec<Vec<usize>> = miss.iter().map(|&e| by_expert[e].iter().map(|&p| p / kk).collect()).collect();
     let n_pairs: usize = groups.iter().map(|g| g.len()).sum();
     let Some(&first) = miss.first() else { return false };
     if out.len() != n_pairs * hid {
         return false;
     }
-    let pool = Some(cpu_pool());
+    let pool = Some(pool);
     let experts: Vec<(&QTensor, &QTensor, &QTensor)> = miss
         .iter()
         .map(|&e| {
@@ -1578,7 +1607,7 @@ fn cpu_expert_rows(moe: &MoeFfn, miss: &[usize], by_expert: &[Vec<usize>], kk: u
         // the kernel of Edge0's latent experts: the same SwiGLU, AVX-512 VNNI rows where the cores have them
         return QTensor::nvfp4_latent_rows(&experts, &groups, xs, out, pool);
     }
-    if cpu_fast() && QTensor::moe_expert_rows_fast(&experts, &groups, xs, out, pool) {
+    if cpu_fast() && (QTensor::moe_expert_rows_fast(&experts, &groups, xs, out, pool) || crate::qtensor::q4tp_host_experts(&experts, &groups, xs, out, pool)) {
         return true;
     }
     let pairs: Vec<(&QTensor, &QTensor)> = miss.iter().map(|&e| (&moe.experts[e].gate_proj, &moe.experts[e].up_proj)).collect();
@@ -3274,6 +3303,9 @@ struct Arena {
     host_at: Option<(usize, Instant)>,
     /// Where the host's share of a layer meets the card.
     host: HostScratch,
+    shared: Option<Shared>,
+    /// The host takes its part though it has no fast kernel ([`cpu_beside`]); set once the pins are chosen.
+    beside: bool,
 }
 
 /// Copy the experts' file bytes `parts` into the slot-sized `dst` slices, on
@@ -3855,13 +3887,9 @@ impl Arena {
         if budget == 0 || self.zc_full || off + lne > self.heat.len() {
             return Ok(());
         }
-        let pass = self.pass;
         let mut cand: Vec<(f32, usize)> = Vec::with_capacity(miss.len());
         for &e in miss.iter().filter(|&&e| e < lne) {
-            let i = off + e;
-            let idle = pass.saturating_sub(self.heat_at[i]).min(512) as i32;
-            let h = self.heat[i] * decay.powi(idle) + 1.0;
-            (self.heat[i], self.heat_at[i]) = (h, pass);
+            let h = self.warm(off + e, decay);
             if h >= least {
                 cand.push((h, e));
             }
@@ -3892,6 +3920,69 @@ impl Arena {
         }
         let mut slot_of = vec![0u64; lne];
         self.admit_layer(li, &order, experts, d, c, &mut slot_of)
+    }
+
+    /// Another window has picked the expert: its heat, at `i` of all.
+    fn warm(&mut self, i: usize, decay: f32) -> f32 {
+        let idle = self.pass.saturating_sub(self.heat_at[i]).min(512) as i32;
+        let h = self.heat[i] * decay.powi(idle) + 1.0;
+        (self.heat[i], self.heat_at[i]) = (h, self.pass);
+        h
+    }
+
+    /// Whether the layer's misses are shared between the host and the bus.
+    fn shares(&self, li: usize) -> bool {
+        let sticky = if self.sticky_from == u32::MAX { 0 } else { self.tbl_ne.get(self.main_layers()).copied().unwrap_or(0) };
+        self.shared.is_some() && li < self.main_layers() && !self.zc_full && (li + 1) * self.hist_ne <= self.heat.len() && self.n >= sticky + 5 * self.hist_ne.min(64)
+    }
+
+    /// Of a layer's misses, in `rows` rows each, those the bus brings for this very step: they leave `miss`, the host
+    /// computes the others meanwhile. The bus takes those picked most lately, which the next windows ask for again.
+    fn by_bus(&mut self, li: usize, miss: &mut Vec<usize>, rows: impl Fn(usize) -> usize) -> Vec<usize> {
+        if miss.is_empty() || !self.shares(li) {
+            return Vec::new();
+        }
+        let (ne, decay) = (self.hist_ne, admit_policy().2);
+        let mut by_heat: Vec<(bool, f32, usize)> = miss.iter().map(|&e| (self.pins.as_ref().is_some_and(|p| p.has(li, e)), 0.0, e)).collect();
+        for m in &mut by_heat {
+            m.1 = self.warm(li * ne + m.2, decay);
+        }
+        // the host's come first: those without page-locked bytes, then the coldest
+        by_heat.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let Some(sh) = &mut self.shared else { return Vec::new() };
+        sh.learn();
+        let most = by_heat.iter().filter(|m| m.0).count();
+        let of: Vec<usize> = by_heat.iter().map(|m| rows(m.2)).collect();
+        let host = sh.pace.share(&of, most, 0.0);
+        sh.pace.idle(host == 0, host == of.len() && most > 0);
+        *miss = by_heat[..host].iter().map(|m| m.2).collect();
+        by_heat[host..].iter().map(|m| m.2).collect()
+    }
+
+    /// The experts `order` over the bus on a stream of its own, for this very step.
+    fn send(&mut self, li: usize, order: &[usize], experts: &[DenseFfn], d: &Dims, c: &Ctx, slot_of: &mut [u64]) -> Res<()> {
+        let Some(sh) = &self.shared else { return Ok(()) };
+        let (stream, clock) = (sh.stream, (sh.timed == 0).then_some(sh.clock));
+        if let Some([t0, _]) = clock {
+            unsafe { cu::event::record(t0, stream) }.map_err(derr)?;
+        }
+        self.admit_layer_on(li, order, experts, d, c, stream, slot_of)?;
+        if let Some([_, t1]) = clock {
+            unsafe { cu::event::record(t1, stream) }.map_err(derr)?;
+        }
+        if let Some(sh) = &mut self.shared {
+            if clock.is_some() {
+                sh.timed = order.len();
+            }
+            sh.count[0] += order.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Whether the host takes its part of the layer's misses though it has no fast kernel ([`cpu_beside`]): not
+    /// while the layer's experts wait for their page locks, nor under a masked route, which has no misses.
+    fn beside(&self, li: usize) -> bool {
+        self.beside && !self.masked && self.shares(li) && self.pins.as_ref().is_some_and(|p| p.ready.get(li).is_some_and(|f| f.load(Ordering::Acquire)))
     }
 
     fn all_pinned(&self, li: usize, miss: &[usize]) -> bool {
@@ -4932,6 +5023,10 @@ impl Prof {
                 "qwen4 cuda: host path, {} layers: launches up to the route {:.2}, wait for the picks {:.2}, units and launches {:.2}, admissions {:.2}, kernel {:.2}, rows up and sum {:.2} ms",
                 arena.host_layers, h[0], h[1], h[2], h[3], arena.cpu_ms, h[4]
             );
+            if let Some(sh) = &mut arena.shared {
+                let n = std::mem::take(&mut sh.count);
+                eprintln!("qwen4 cuda: absent experts: {} by the bus, {} by the host; {:?}", n[0], n[1], sh.pace);
+            }
         }
         if let Some(st) = &arena.stagers {
             let (busy, ring) = (st.sh.busy_us.swap(0, Ordering::Relaxed), st.sh.ring_jobs.swap(0, Ordering::Relaxed));
@@ -5221,6 +5316,67 @@ impl Drop for DmaPipe {
         let _ = unsafe { cu::event::destroy(self.done) };
         let _ = unsafe { cu::event::destroy(self.ready) };
         let _ = unsafe { cu::stream::destroy(self.stream) };
+    }
+}
+
+/// The misses of a decode step's layer, shared between the host's cores and the bus so that both end together
+/// (`CMF_QWEN_SHARE=0`, or a set `CMF_QWEN_ADMIT`: all of them to the host). What the bus brings is computed on the card
+/// and stays there. More of them brought in behind the host's work, for the windows to come, made it slower: they
+/// take the places of better ones (within 12 GB of a V100 117 tok/s with none, 114 with 1 ms of the bus a layer, 112
+/// with 3). Nor did a larger part for the bus than ends with the host's help (127.5 against 128.4 tok/s).
+struct Shared {
+    /// The bus, its own stream beside the windows'.
+    stream: cs::CUstream,
+    pace: super::hyb::glm_loop::Pace,
+    /// Around the last timed copies, and how many experts those were (0: none under way).
+    clock: [cs::CUevent; 2],
+    timed: usize,
+    /// By the bus, by the host, since the last report.
+    count: [u64; 2],
+}
+
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+
+impl Shared {
+    fn new(stream: cs::CUstream, bytes: usize) -> Option<Self> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| env_default_on("CMF_QWEN_SHARE") && std::env::var("CMF_QWEN_ADMIT").map_or(true, |v| v.trim().is_empty())) {
+            return None;
+        }
+        let event = || cu::event::create(cs::CUevent_flags::CU_EVENT_DEFAULT).ok();
+        let first = event()?;
+        let Some(second) = event() else {
+            // SAFETY: made above, used nowhere
+            let _ = unsafe { cu::event::destroy(first) };
+            return None;
+        };
+        // guesses until both have been timed: a bus of 20 GB/s, a memory of 60
+        let ms = |gbs: f32| bytes as f32 / gbs / 1e6;
+        let pace = super::hyb::glm_loop::Pace::guess(ms(20.0), ms(60.0));
+        Some(Self { stream, pace, clock: [first, second], timed: 0, count: [0; 2] })
+    }
+
+    /// The bus's pace from the last timed copies, once they are through.
+    fn learn(&mut self) {
+        // SAFETY: the events are this struct's own
+        if self.timed == 0 || unsafe { cs::cuEventQuery(self.clock[1]) }.result().is_err() {
+            return;
+        }
+        let mut ms = 0f32;
+        if unsafe { cs::cuEventElapsedTime(&mut ms, self.clock[0], self.clock[1]) }.result().is_ok() {
+            self.pace.bus_took(self.timed, ms);
+        }
+        self.timed = 0;
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        for e in self.clock {
+            // SAFETY: the events are this struct's own; the driver keeps one until the stream is through with it
+            let _ = unsafe { cu::event::destroy(e) };
+        }
     }
 }
 
@@ -6351,6 +6507,8 @@ impl Seg {
             host_layers: 0,
             host_at: None,
             host: HostScratch::new(),
+            shared: None,
+            beside: false,
             epoch: 1,
         };
         // every expert of these layers goes in at load when the arena holds them all with the MTP head's beside
@@ -6410,6 +6568,9 @@ impl Seg {
         let up = if std::env::var("CMF_QWEN_UP_PIN").is_ok_and(|v| v.trim() == "0") { None } else { UpPin::new(SMALL_ROWS * d.h.max(pin_max) * 4) };
         let picks_pin = Pinned::new(4096);
         let dma = DmaPipe::new()?;
+        if (cpu_experts() || cpu_beside()) && host_kind(d.gbits) && arena.stagers.is_none() {
+            arena.shared = Shared::new(dma.stream, slot);
+        }
         c.sync()?;
         c.resident.fetch_add(b.held, std::sync::atomic::Ordering::Relaxed);
         // the recurrent state and tape of a GDN layer, the attention cache of a QSA layer (the MTP head's too);
@@ -7425,6 +7586,7 @@ impl Seg {
                     // (0 stands for a host that does not tell; an account used up is not that)
                     ram.0 = ram.0.saturating_sub(total).max(1);
                 }
+                arena.beside = cpu_beside() && sel.iter().zip(layers).all(|(s, l)| s.iter().take(l.moe.experts.len()).all(|&p| p));
                 // an arena filled by index has to learn what is hot, which zero copy stops unless the swaps do it
                 let zc_on = zero_copy() && (!ranked.is_empty() || zc_swaps()) && !layers.iter().any(|l| l.moe.experts.iter().any(|f| !is_arena_exp(f, d)));
                 // zero copy waits for the pins: a prompt that came first would evict experts nobody maps
@@ -8250,7 +8412,6 @@ impl Dev {
         n > seg.k.n_cap
             && !seg.arena.holds_main()
             && seg.lp.is_none()
-            && seg.mtp.is_none()
             && seg.k.d.gbits != 0
             && seg.layers.iter().all(|l| l.lat.is_none() && !l.moe.has_tubes && seg.k.xg_per(&l.moe, seg.arena.slot, seg.k.n_cap) > 0)
     }
@@ -10366,7 +10527,7 @@ impl Core {
                 // the host computes the misses: the route stays whole and the host path runs, with no table (a
                 // backbone held whole has none: its route stays on the card)
                 let whole = !head && whole_route() && arena.whole();
-                let cpu_on = small && !whole && cpu_experts() && (!head || arena.head_host) && host_kind(d.gbits) && !lw.has_tubes;
+                let cpu_on = small && !whole && (cpu_experts() || arena.beside(li)) && (!head || arena.head_host) && host_kind(d.gbits) && !lw.has_tubes;
                 if !cpu_on {
                     arena.land();
                 }
@@ -10686,7 +10847,13 @@ impl Core {
                             None => cpu_miss.push(e),
                         }
                     }
-                    (held, Vec::new())
+                    let over = arena.by_bus(li, &mut cpu_miss, |e| by_expert[e].len());
+                    if !over.is_empty() {
+                        arena.send(li, &over, &layer.moe.experts, d, c, slot_of)?;
+                        unsafe { cs::cuEventRecord(self.dma.done, self.dma.stream) }.result().map_err(derr)?;
+                        use_ov = true;
+                    }
+                    (held, over)
                 } else if decode_overlap_on() && !zc_swaps() && !arena.zc_full && !lw.has_tubes {
                     let (mut hit_e, mut miss_e) = (Vec::with_capacity(cold.len()), Vec::new());
                     let pass = arena.pass;
@@ -10856,7 +11023,9 @@ impl Core {
                 let t_units = Instant::now();
                 if cpu_on && !cpu_miss.is_empty() {
                     // behind the layer's kernels, under the host's work on this window's rows
-                    arena.admit_hot(li, &cpu_miss, &layer.moe.experts, d, c)?;
+                    if !arena.shares(li) {
+                        arena.admit_hot(li, &cpu_miss, &layer.moe.experts, d, c)?;
+                    }
                 }
                 let t_admit = Instant::now();
                 if cpu_on {
@@ -10868,11 +11037,16 @@ impl Core {
                     // the card runs the held experts meanwhile
                     let t0 = Instant::now();
                     let rows = &mut rows_host[..cpu_rows * d.h];
-                    if !cpu_expert_rows(&layer.moe, &cpu_miss, &by_expert, kk, xs_host, d.h, rows) {
+                    let pool = if cpu_experts() { cpu_pool() } else { beside_pool() };
+                    if !cpu_expert_rows(&layer.moe, &cpu_miss, &by_expert, kk, xs_host, d.h, rows, pool) {
                         return Err("qwen4 cuda: the CPU expert kernels do not cover this layer (CMF_QWEN_CPU_EXPERTS)".into());
                     }
                     t_rows = Instant::now();
                     arena.cpu_ms += (t_rows - t0).as_secs_f64() * 1e3;
+                    if let Some(sh) = &mut arena.shared {
+                        sh.pace.took(cpu_miss.iter().map(|&e| by_expert[e].len()), (t_rows - t0).as_secs_f32() * 1e3);
+                        sh.count[1] += cpu_miss.len() as u64;
+                    }
                     self.put(s.d.ptr + (cpu_base * d.h * 4) as u64, rows)?;
                     arena.cpu_rows += cpu_rows as u64;
                     arena.cpu_experts += cpu_miss.len() as u64;
@@ -12910,7 +13084,7 @@ impl Seg {
     /// Run a long prompt layer-major over all `n` tokens, borrowing temporary workspace from the tail of `arena` so each
     /// spilled expert is admitted at most once per layer instead of once per chunk.
     fn forward_layer_major(&mut self, layers: &[Layer], emb: &[f32], ple: &[Vec<Vec<f32>>], pos0: usize, logits: Option<&mut Vec<f32>>) -> Res<bool> {
-        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, l0, flash, logits_pin, .. } = self;
+        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, mtp, l0, flash, logits_pin, .. } = self;
         let k = &*k;
         let (d, s, c, q) = (&k.d, &k.s, k.c, k.q);
         let n = emb.len() / d.h;
@@ -12937,7 +13111,7 @@ impl Seg {
                 *held += got;
                 c.resident.fetch_add(got, Ordering::Relaxed);
             }
-            let kv_g = kv_need(lws, None, d, pos0 + kv_n, 0);
+            let kv_g = kv_need(lws, mtp.as_ref(), d, pos0 + kv_n, 0);
             if kv_g > 0 {
                 let need = kv_g + ELASTIC_MARGIN;
                 let free = super::mem_free().unwrap_or(u64::MAX);
@@ -12958,7 +13132,7 @@ impl Seg {
                 }
             }
         }
-        for lw in lws.iter_mut() {
+        for lw in lws.iter_mut().chain(mtp.as_mut().map(|m| &mut m.lw)) {
             if let Mix::Qsa(a) = &mut lw.mix {
                 let g = k.qsa_room(a, pos0, kv_n)?;
                 *held += g;
@@ -13133,6 +13307,15 @@ impl Seg {
                 k.head(head, lm, 1, lg, logits_pin.as_ref().filter(|_| k.up.is_some()))?;
             } else {
                 c.sync()?;
+            }
+            // the draft head's rows, a chunk at a time as after a chunk's own pass
+            let mut t0 = 0usize;
+            while t0 < n && mtp.is_some() {
+                let t1 = (t0 + chunk).min(n);
+                unsafe { cu::memcpy_dtod_async(s.hyper.ptr, p_hyper + (t0 * d.w * 4) as u64, (t1 - t0) * d.w * 4, c.stream) }.map_err(derr)?;
+                k.put_rows(s.emb.ptr, &emb[t0 * d.h..t1 * d.h])?;
+                mtp_keep_or_off(k, mtp, held, pos0 + t0, t1 - t0)?;
+                t0 = t1;
             }
             *pos = pos0 + n;
             Ok(())

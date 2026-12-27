@@ -102,7 +102,7 @@ impl Input {
 /// A row by `K` inputs, in their own units.
 ///
 /// # Safety
-/// The processor has the registers; `row` has 16 bytes a group, `sc` a number, the inputs the row's length, whole fours of steps.
+/// The processor has the registers; `row` has 16 bytes a group, `sc` a number, the inputs the row's length, whole eights of groups.
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dots<const K: usize>(row: &[u8], xs: [&Input; K], sc: &[f32]) -> [f32; K] {
     // SAFETY: as said above.
@@ -132,11 +132,9 @@ unsafe fn dots<const K: usize>(row: &[u8], xs: [&Input; K], sc: &[f32]) -> [f32;
         for k in 0..K {
             // the codes stand for c - 8
             let mut h = [_mm256_setzero_ps(); 4];
-            for i in 0..sc.len() / 32 {
-                for (j, h) in h.iter_mut().enumerate() {
-                    let at = 32 * i + 8 * j;
-                    *h = _mm256_fmadd_ps(_mm256_loadu_ps(sc.as_ptr().add(at)), _mm256_loadu_ps(xs[k].half.as_ptr().add(at)), *h);
-                }
+            for i in 0..sc.len() / 8 {
+                let (h, at) = (&mut h[i % 4], 8 * i);
+                *h = _mm256_fmadd_ps(_mm256_loadu_ps(sc.as_ptr().add(at)), _mm256_loadu_ps(xs[k].half.as_ptr().add(at)), *h);
             }
             let v = _mm256_sub_ps(acc[k], _mm256_add_ps(_mm256_add_ps(h[0], h[1]), _mm256_add_ps(h[2], h[3])));
             let v = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
@@ -151,6 +149,11 @@ unsafe fn dots<const K: usize>(row: &[u8], xs: [&Input; K], sc: &[f32]) -> [f32;
 fn here() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_Q4_HOST").as_deref() != Ok("0") && has() && !q2_host::wide())
+}
+
+/// Whether [`q4_rows`] takes a set of plain q4tp matrices.
+pub(crate) fn ready() -> bool {
+    here() && a8w8_enabled()
 }
 
 fn has() -> bool {
@@ -180,7 +183,7 @@ fn rows(sets: &mut [HostBatch<'_>], xs: &[&[f32]], pool: Option<&Pool>) -> bool 
         let Some(cols) = s.x_offs.first().and_then(|&i| xs.get(i)).map(|x| x.len()) else { return false };
         if s.dtype != TensorDtype::Q4TiledP
             || cols == 0
-            || cols % (32 * GROUP_SIZE) != 0
+            || cols % (8 * GROUP_SIZE) != 0
             || !s.x_offs.iter().all(|&i| xs.get(i).is_some_and(|x| x.len() == cols))
             || s.out.len() < s.x_offs.len() * s.rows
         {
@@ -249,6 +252,66 @@ fn rows(sets: &mut [HostBatch<'_>], xs: &[&[f32]], pool: Option<&Pool>) -> bool 
     true
 }
 
+/// Whole experts (gate, up, down) for the rows `groups[e]` of `xs`, one output after another in that order, as
+/// [`QTensor::moe_expert_rows_fast`] has them on wider registers. False: matrices for the other kernels.
+pub(crate) fn experts(experts: &[(&QTensor, &QTensor, &QTensor)], groups: &[Vec<usize>], xs: &[f32], out: &mut [f32], pool: Option<&Pool>) -> bool {
+    let Some(&(first, _, down)) = experts.first() else { return false };
+    let (inter, cols, hid) = (first.rows(), first.cols(), down.rows());
+    let total: usize = groups.iter().map(Vec::len).sum();
+    let plain = |t: &QTensor, rows: usize, cols: usize| {
+        matches!(t, QTensor::Mapped { dtype: TensorDtype::Q4TiledP, .. }) && !t.has_prism_contract() && !t.per_tensor_only() && (t.rows(), t.cols()) == (rows, cols)
+    };
+    if !ready()
+        || experts.len() != groups.len()
+        || cols == 0
+        || xs.len() % cols != 0
+        || out.len() != total * hid
+        || [inter, cols].iter().any(|n| n % (8 * GROUP_SIZE) != 0)
+        || !experts.iter().all(|(g, u, d)| plain(g, inter, cols) && plain(u, inter, cols) && plain(d, hid, inter))
+        || experts.iter().any(|&(g, u, d)| QTensor::any_exact_cpu_default(&[g, u, d]))
+    {
+        return false;
+    }
+    // grown to the largest layer and kept
+    static MID: std::sync::Mutex<[Vec<f32>; 2]> = std::sync::Mutex::new([Vec::new(), Vec::new()]);
+    let mut mid = MID.lock().unwrap_or_else(|e| e.into_inner());
+    let [gu, mid] = &mut *mid;
+    gu.resize(gu.len().max(2 * total * inter), 0.0);
+    mid.resize(mid.len().max(total * inter), 0.0);
+    let set = |w: &'_ QTensor| (TensorDtype::Q4TiledP, w.rows());
+    let xs: Vec<&[f32]> = xs.chunks_exact(cols).collect();
+    let mut sets = Vec::with_capacity(2 * experts.len());
+    let mut rest = &mut gu[..2 * total * inter];
+    for (&(g, u, _), x_offs) in experts.iter().zip(groups) {
+        for w in [g, u] {
+            let (own, tail) = rest.split_at_mut(x_offs.len() * inter);
+            rest = tail;
+            let (dtype, rows) = set(w);
+            sets.push(HostBatch { dtype, bytes: w.quant_bytes(), rows, x_offs, out: own });
+        }
+    }
+    if !q4_rows(&mut sets, &xs, pool) {
+        return false;
+    }
+    drop(sets);
+    let (mut at, mut own) = (0, Vec::with_capacity(groups.len()));
+    for n in groups.iter().map(Vec::len) {
+        let (g, u) = gu[2 * at * inter..2 * (at + n) * inter].split_at(n * inter);
+        crate::glm_loop::silu_mul(g, u, &mut mid[at * inter..(at + n) * inter], 0.0);
+        own.push((at..at + n).collect::<Vec<usize>>());
+        at += n;
+    }
+    let mids: Vec<&[f32]> = mid[..total * inter].chunks_exact(inter).collect();
+    let (mut sets, mut rest) = (Vec::with_capacity(experts.len()), out);
+    for (&(_, _, d), x_offs) in experts.iter().zip(&own) {
+        let (own, tail) = rest.split_at_mut(x_offs.len() * hid);
+        rest = tail;
+        let (dtype, rows) = set(d);
+        sets.push(HostBatch { dtype, bytes: d.quant_bytes(), rows, x_offs, out: own });
+    }
+    q4_rows(&mut sets, &mids, pool)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,7 +343,12 @@ mod tests {
         if !has() {
             return;
         }
-        let (rows, cols) = (200, 2048);
+        for cols in [2048, 512, 768] {
+            as_decoded(200, cols);
+        }
+    }
+
+    fn as_decoded(rows: usize, cols: usize) {
         let mut next = numbers(0x1234_5678_9abc_def1);
         let mats: Vec<Vec<u8>> = (0..3).map(|_| matrix(rows, cols, &mut next)).collect();
         let xs: Vec<Vec<f32>> = (0..5).map(|k| (0..cols).map(|i| if k < 3 && i == 77 * (k + 1) { 40.0 } else { (next() % 2001) as f32 / 1000.0 - 1.0 }).collect()).collect();
