@@ -113,6 +113,24 @@ pub(in crate::gpu_cuda) struct VmMem {
     seen: Vec<i32>,
 }
 
+/// The cards `seen`, and the card `own` with them: without access of its own a card refuses even the first copy into
+/// its memory (`CUDA_ERROR_INVALID_VALUE`).
+fn with_own(seen: &[i32], own: i32) -> Vec<i32> {
+    let mut v = seen.to_vec();
+    if !v.contains(&own) {
+        v.push(own);
+    }
+    v
+}
+
+#[cfg(test)]
+#[test]
+fn a_card_reaches_its_own_memory() {
+    assert_eq!(with_own(&[0], 1), [0, 1]);
+    assert_eq!(with_own(&[0, 1, 2], 1), [0, 1, 2]);
+    assert_eq!(with_own(&[], 3), [3]);
+}
+
 impl VmMem {
     fn prop(ordinal: i32) -> cs::CUmemAllocationProp {
         // SAFETY: plain C data; zero is each enum's INVALID / NONE and every flag off
@@ -127,7 +145,7 @@ impl VmMem {
         Self::sized(size, bytes, ordinal, 32 << 20, &[ordinal])
     }
 
-    /// The same in chunks of `chunk` bytes at least, for the kernels of the cards `seen`.
+    /// The same in chunks of `chunk` bytes at least, for the kernels of the cards `seen` and of the card it lies on.
     pub(in crate::gpu_cuda) fn sized(size: usize, bytes: usize, ordinal: i32, chunk: usize, seen: &[i32]) -> Res<Self> {
         let prop = Self::prop(ordinal);
         let mut gran = 0usize;
@@ -138,7 +156,7 @@ impl VmMem {
         let size = size.max(bytes).next_multiple_of(chunk);
         let mut ptr: cs::CUdeviceptr = 0;
         unsafe { cs::cuMemAddressReserve(&mut ptr, size, 0, 0, 0) }.result().map_err(derr)?;
-        let mut m = Self { ptr, size, chunk, handles: Vec::new(), ordinal, seen: seen.to_vec() };
+        let mut m = Self { ptr, size, chunk, handles: Vec::new(), ordinal, seen: with_own(seen, ordinal) };
         m.map_to(bytes)?;
         Ok(m)
     }
