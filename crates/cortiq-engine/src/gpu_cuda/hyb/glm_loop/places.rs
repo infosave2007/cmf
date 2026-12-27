@@ -91,11 +91,6 @@ impl Shape {
         self.down.end
     }
 
-    /// Whether the card can lay it back out as the file has it.
-    fn returns(&self) -> bool {
-        !self.pair.two_bits && !self.down.two_bits
-    }
-
     /// Bytes of the file's planes on the card while they become tiles.
     fn stage(&self) -> usize {
         let one = |two: bool, rows: usize, cols: usize| {
@@ -190,8 +185,9 @@ fn plan(held: &ExpertBytes<'_>, ids: Ids, s: &Shape, base: u64, stage: u64) -> R
 pub(super) struct Packers {
     pub(super) hfx: Arc<HFuncs>,
     pub(super) ladder: cs::CUfunction,
-    /// The ways back: the codes; the ladders and the scales' codes.
+    /// The ways back: the codes of four bits, of two; the ladders and the scales' codes.
     pub(super) unpack: cs::CUfunction,
+    pub(super) unpack2: cs::CUfunction,
     pub(super) unrung: cs::CUfunction,
 }
 
@@ -683,10 +679,8 @@ impl Mover {
         let (mut at, mut j) = (self.stage.ptr, 0);
         for (p, n) in [(&s.pair, 2usize), (&s.down, 1)] {
             let rows = p.rows / n;
-            if p.two_bits {
-                return Err("no way back for an expert of two bits".into());
-            }
-            let (params, codes, stride) = q4tp_sections(rows, p.cols);
+            let (params, codes, stride) = if p.two_bits { q2tp_sections(rows, p.cols) } else { q4tp_sections(rows, p.cols) };
+            let unpack = if p.two_bits { self.fx.unpack2 } else { self.fx.unpack };
             let mut raw = [(0u64, 0u64); 2];
             for r in &mut raw[..n] {
                 let (to, len) = room.matrix(j);
@@ -707,7 +701,7 @@ impl Mover {
             let (rows_i, cols_i, stride_i, ccb) = (p.rows as i32, p.cols as i32, stride as i32, cc_bytes() as i32);
             let lanes = (p.rows as u64).div_ceil(16) * p.cols as u64;
             unsafe {
-                self.c.launch_on(self.stream, self.fx.unpack, (lanes.div_ceil(256) as u32, 1), 256, 0, kargs!(job.w, a.0, b.0, pair, rows_i, cols_i))?;
+                self.c.launch_on(self.stream, unpack, (lanes.div_ceil(256) as u32, 1), 256, 0, kargs!(job.w, a.0, b.0, pair, rows_i, cols_i))?;
                 self.c.launch_on(self.stream, self.fx.unrung, (p.rows as u32, 1), 256, 0, kargs!(job.aux0, job.aux1, la, lb, a.1, b.1, stride_i, pair, rows_i, cols_i, ccb))?;
             }
         }
@@ -1281,7 +1275,7 @@ impl Places {
                 };
                 // it goes to the shelf, where the one that comes leaves its place to somebody
                 let shape = self.shapes[old as usize];
-                if let Some(room) = Some(()).filter(|()| shape.returns()).and_then(|()| shelf.take_back(first + old as usize)) {
+                if let Some(room) = shelf.take_back(first + old as usize) {
                     found = Some((slot, Some((room, self.ids[old as usize], shape))));
                     break;
                 }

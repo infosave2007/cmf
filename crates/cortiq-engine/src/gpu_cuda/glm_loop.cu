@@ -1459,6 +1459,206 @@ extern "C" __global__ void hy_gl_gather(const u32* __restrict__ x0, const u32* _
     }
 }
 
+// Below sm_80 (no bf16 tensor-core shape): a few rows' routed experts, bit for bit what `hy_mmpk_1_1_16_1` (`hy_gl_duo2`,
+// gate and up in two bits) and `hy_mmpk_1_1_16_6` (`hy_gl_duo4`, `down` in four) of hyb.cu write: their arithmetic and their
+// order of sums (a lane's 8 columns a group, four lanes, then the 16 warps). There a warp asks for the words of two of its
+// groups at a time and waits for them; here for all of its groups at once, and the rows come as f32 (`hy_gl_both`), one load
+// for the two halves of both planes. Four rows of a job at the most. Grid (jobs * tiles), 512 threads.
+// BITS: 4; 2, the mid-rise (c - 1.5) s; 1, the affine (c - 1) s of two bits. C: the columns. G: the groups at once.
+template <int BITS, int C, int G = (C / 32 + 15) / 16>
+__device__ __forceinline__ void duo_sums(const HyJob& jb, int tile, const float* __restrict__ x, int stride, int nr, int ccb, float (&acc)[4][2])
+{
+    constexpr int ALL = (C / 32 + 15) / 16, WORDS = BITS == 4 ? 2 : 1;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, gid = lane >> 2, tig = lane & 3;
+    const float2 pa = ((const float2*)jb.aux1)[tile * 16 + gid], pb = ((const float2*)jb.aux1)[tile * 16 + gid + 8];
+    const float* __restrict__ x0 = x + jb.xoff + 2 * tig;
+    for (int from = 0; from < ALL; from += G) {
+        const int g0 = warp * ALL + from, gs = min(C / 32, min(g0 + G, warp * ALL + ALL)) - g0;
+        const size_t tg = (size_t)tile * (C / 32) + g0;
+        x = x0 + g0 * 32;
+        const u32* W = (const u32*)jb.w + (tg * 32 + lane) * WORDS;
+        const u8* Cc = (const u8*)jb.aux0 + tg * ccb;
+        u32 w[G][WORDS], c[G];
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+#pragma unroll
+            for (int k = 0; k < WORDS; k++) w[g][k] = 0u;
+            c[g] = 0u;
+            if (g >= gs) continue;
+            if (WORDS == 2) {
+                const uint2 v = *(const uint2*)(W + g * 64);
+                w[g][0] = v.x;
+                w[g][WORDS - 1] = v.y;
+            } else {
+                w[g][0] = W[g * 32];
+            }
+            if (ccb == 16) {
+                c[g] = (u32)Cc[g * 16 + gid] | (u32)Cc[g * 16 + gid + 8] << 8;
+            } else {
+                const int at = (10 * gid) >> 3, sh = (10 * gid) & 7;
+                const u32 v = ((u32)Cc[g * 10 + at] | (u32)Cc[g * 10 + at + 1] << 8) >> sh;
+                c[g] = (v & 31u) | ((v >> 5) & 31u) << 8;
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+            if (g >= gs) break;
+            const u32 ca = c[g] & 255u, cb = c[g] >> 8;
+            float sa, sb;
+            if (BITS == 4) {
+                const float fa = __fsub_rn(__uint_as_float(0x4B000000u | ca), 8388608.0f), fb = __fsub_rn(__uint_as_float(0x4B000000u | cb), 8388608.0f);
+                sa = exp2f(fmaf(fa, pa.y, pa.x)), sb = exp2f(fmaf(fb, pb.y, pb.x));
+            } else {
+                // a code less one, exactly, by its bits
+                const float half = BITS == 1 ? 1.0f : 0.5f;
+                const float fa = __fsub_rn(__uint_as_float(0x4B000000u | ca), 8388609.0f), fb = __fsub_rn(__uint_as_float(0x4B000000u | cb), 8388609.0f);
+                sa = ca ? half * exp2f(fmaf(fa, pa.y, pa.x)) : 0.0f, sb = cb ? half * exp2f(fmaf(fb, pb.y, pb.x)) : 0.0f;
+            }
+            float al[4], ah[4], bl[4], bh[4];
+#pragma unroll
+            for (int q = 0; q < 4; q++) {
+                const float z = BITS == 4 ? 136.0f : BITS == 1 ? 129.0f : 131.0f;
+                u32 a, b;
+                if (BITS == 4) {
+                    const u32 v = w[g][(q >> 1) & (WORDS - 1)] >> (8 * (q & 1));
+                    a = (v & 0x000F000Fu) | 0x43004300u;
+                    b = ((v >> 4) & 0x000F000Fu) | 0x43004300u;
+                } else {
+                    a = w[g][0] >> (4 * q), b = w[g][0] >> (4 * q + 2);
+                    a = BITS == 1 ? (a & 0x00030003u) | 0x43004300u : (a & 0x00030003u) << 1 | 0x43004300u;
+                    b = BITS == 1 ? (b & 0x00030003u) | 0x43004300u : (b & 0x00030003u) << 1 | 0x43004300u;
+                }
+                al[q] = __fsub_rn(__uint_as_float(a << 16), z);
+                ah[q] = __fsub_rn(__uint_as_float(a & 0xFFFF0000u), z);
+                bl[q] = __fsub_rn(__uint_as_float(b << 16), z);
+                bh[q] = __fsub_rn(__uint_as_float(b & 0xFFFF0000u), z);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                if (j >= nr) break;
+                const float2* X = (const float2*)(x + (size_t)j * stride + g * 32);
+                float2 v[4];
+#pragma unroll
+                for (int q = 0; q < 4; q++) v[q] = X[4 * q];
+                float da = 0.0f, db = 0.0f;
+#pragma unroll
+                for (int q = 0; q < 4; q++) {
+                    da = fmaf(al[q], v[q].x, da);
+                    da = fmaf(ah[q], v[q].y, da);
+                    db = fmaf(bl[q], v[q].x, db);
+                    db = fmaf(bh[q], v[q].y, db);
+                }
+                acc[j][0] = fmaf(sa, da, acc[j][0]);
+                acc[j][1] = fmaf(sb, db, acc[j][1]);
+            }
+        }
+    }
+}
+
+// The block's job among `njobs`, the last whose first block is at most this one.
+__device__ __forceinline__ int duo_job(const HyJob* __restrict__ jobs, int njobs)
+{
+    const int bid = blockIdx.x, lane = threadIdx.x & 31;
+    int jx = 0;
+    if (njobs <= 32) {
+        const int b0 = lane < njobs ? jobs[lane].blk0 : 0x7fffffff;
+        const unsigned m = __ballot_sync(0xffffffffu, b0 <= bid);
+        return m ? 31 - __clz(m) : 0;
+    }
+    for (int hi = njobs - 1; jx < hi;) {
+        const int mid = (jx + hi + 1) >> 1;
+        if (bid >= jobs[mid].blk0) jx = mid;
+        else hi = mid - 1;
+    }
+    return jx;
+}
+
+// The four lanes' sums of a warp into its part; behind the barrier output i of 8 nr (row, gid) is their sum over the warps.
+__device__ __forceinline__ void duo_part(float (*part)[4][8][2], const float (&acc)[4][2], int nr)
+{
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        if (j >= nr) break;
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            float v = acc[j][h];
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 1));
+            v = __fadd_rn(v, __shfl_xor_sync(0xffffffffu, v, 2));
+            if ((lane & 3) == 0) part[warp][j][lane >> 2][h] = v;
+        }
+    }
+    __syncthreads();
+}
+__device__ __forceinline__ float duo_sum(const float (*part)[4][8][2], int j, int gd, int h)
+{
+    float v = part[0][j][gd][h];
+#pragma unroll
+    for (int k = 1; k < 16; k++) v = __fadd_rn(v, part[k][j][gd][h]);
+    return v;
+}
+
+extern "C" __global__ void __launch_bounds__(512) hy_gl_duo2(const HyJob* __restrict__ jobs, int njobs, const float* __restrict__ x, int stride, int n, int ccb)
+{
+    __shared__ float part[16][4][8][2];
+    const HyJob jb = jobs[duo_job(jobs, njobs)];
+    if (jb.rows <= 0) return;
+    const int nr = jb.nr > 0 ? min(n, jb.nr) : n, tile = blockIdx.x - jb.blk0, tid = threadIdx.x;
+    float acc[4][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+    if ((jb.kind & 0xFF) == 9) duo_sums<1, H>(jb, tile, x, stride, nr, ccb, acc);
+    else duo_sums<2, H>(jb, tile, x, stride, nr, ccb, acc);
+    duo_part(part, acc, nr);
+    if (tid >= nr * 8) return;
+    const int j = tid >> 3, gd = tid & 7, r = tile * 8 + gd;
+    if (2 * r >= jb.rows) return;
+    float g = duo_sum(part, j, gd, 0), u = duo_sum(part, j, gd, 1);
+    if (jb.lim > 0.0f) {
+        g = fminf(g, jb.lim);
+        u = fminf(fmaxf(u, -jb.lim), jb.lim);
+    }
+    const float v = __fmul_rn(__fdiv_rn(g, __fadd_rn(1.0f, expf(-g))), u);
+    const size_t at = (size_t)j * jb.ystride + r;
+    const u16 a = f2bf(v);
+    ((u16*)jb.y)[at] = a;
+    ((u16*)jb.res)[at] = f2bf(__fsub_rn(v, bf2f(a)));
+}
+
+template <int C, int G>
+__device__ __forceinline__ void duo_four(const HyJob* __restrict__ jobs, int njobs, const float* __restrict__ x, int stride, int n, int ccb)
+{
+    __shared__ float part[16][4][8][2];
+    const HyJob jb = jobs[duo_job(jobs, njobs)];
+    if (jb.rows <= 0) return;
+    const int nr = jb.nr > 0 ? min(n, jb.nr) : n, tile = blockIdx.x - jb.blk0, tid = threadIdx.x;
+    float acc[4][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+    duo_sums<4, C, G>(jb, tile, x, stride, nr, ccb, acc);
+    duo_part(part, acc, nr);
+    if (tid >= nr * 16) return;
+    const int j = tid >> 4, h = (tid >> 3) & 1, gd = tid & 7, r = tile * 16 + gd + 8 * h;
+    if (r < jb.rows) ((float*)jb.y)[(size_t)j * jb.ystride + r] = duo_sum(part, j, gd, h);
+}
+extern "C" __global__ void __launch_bounds__(512) hy_gl_duo4(const HyJob* __restrict__ jobs, int njobs, const float* __restrict__ x, int stride, int n, int ccb)
+{
+    duo_four<EI, (EI / 32 + 15) / 16>(jobs, njobs, x, stride, n, ccb);
+}
+// the attention's output product, 32 groups a warp and more: eight at a time
+extern "C" __global__ void __launch_bounds__(512) hy_gl_duo_out(const HyJob* __restrict__ jobs, int njobs, const float* __restrict__ x, int stride, int n, int ccb)
+{
+    duo_four<NH * VD, 8>(jobs, njobs, x, stride, n, ccb);
+}
+
+// y[q] = both planes of row q (or, of the first nk, of row src[q]; behind them row q - nk), summed, f32: rows of w numbers.
+// Grid (rows), 256 threads.
+extern "C" __global__ void hy_gl_both(const u32* __restrict__ x0, const u32* __restrict__ x1, const int* __restrict__ src, int nk, float2* __restrict__ y, int w)
+{
+    const int q = blockIdx.x, r = q < nk ? src[q] : q - nk;
+    for (int i = threadIdx.x; i < w / 2; i += 256) {
+        const u32 a = x0[(size_t)r * (w / 2) + i], b = x1[(size_t)r * (w / 2) + i];
+        y[(size_t)q * (w / 2) + i] = make_float2(__fadd_rn(__uint_as_float(a << 16), __uint_as_float(b << 16)),
+                                                 __fadd_rn(__uint_as_float(a & 0xFFFF0000u), __uint_as_float(b & 0xFFFF0000u)));
+    }
+}
+
 // A prompt's picks: every row's k experts and weights. A warp a row, 256 threads.
 extern "C" __global__ void hy_gl_topk(const float* __restrict__ logits, const float* __restrict__ bias, int n, int E, int k, float route_scale,
                                       int* __restrict__ pidx, float* __restrict__ pwt)
@@ -1557,6 +1757,32 @@ extern "C" __global__ void hy_gl_unpack(const uint2* __restrict__ T, u8* __restr
             const u32 x = (q >> 1) ? X.y : X.x;
             const int m = 2 * (q & 1) + h;
             to[4 * q] = (u8)(((x >> (4 * m)) & 0xFu) | (((x >> (4 * m + 16)) & 0xFu) << 4));
+        }
+    }
+}
+
+// `hy_gl_unpack` of two bits, the inverse of `hy_repack2`: [row][group][8 bytes]. A byte has the codes of two lanes, written by the
+// even one.
+extern "C" __global__ void hy_gl_unpack2(const u32* __restrict__ T, u8* __restrict__ A, u8* __restrict__ B, int pair, int rows, int cols)
+{
+    PDL_PRO();
+    const int gpr = cols >> 5, ntile = (rows + 15) >> 4;
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (size_t)ntile * gpr * 32 || (idx & 1)) return;
+    const int lane = (int)(idx & 31), gid = lane >> 2, tig = lane & 3;
+    const size_t tg = idx >> 5;
+    const int tile = (int)(tg / gpr), g = (int)(tg - (size_t)tile * gpr);
+    const u32 x = T[idx], y = T[idx + 1];
+    for (int h = 0; h < 2; h++) {
+        const int r = tile * 16 + gid + 8 * h;
+        if (r >= rows) continue;
+        int second;
+        const int sr = un_row(r, pair, &second);
+        u8* to = (second ? B : A) + ((size_t)sr * gpr + g) * 8 + (tig >> 1);
+        for (int q = 0; q < 4; q++) {
+            // columns 8 q + 2 tig and the next one, of this lane and of the one behind it
+            const int at = 2 * ((q >> 1) * 4 + 2 * (q & 1) + h);
+            to[2 * q] = (u8)(((x >> at) & 3u) | (((x >> (16 + at)) & 3u) << 2) | (((y >> at) & 3u) << 4) | (((y >> (16 + at)) & 3u) << 6));
         }
     }
 }

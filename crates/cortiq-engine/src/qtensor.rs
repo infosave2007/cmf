@@ -46,6 +46,21 @@ pub(crate) fn q2tp_host_rows(sets: &mut [HostBatch<'_>], xs: &[&[f32]], pool: Op
     }
 }
 
+/// A few rows through several q4tp experts at once (AVX2).
+#[cfg(target_arch = "x86_64")]
+mod q4_host;
+
+/// [`q4_host::q4_rows`]; false, with nothing done, on another processor.
+pub(crate) fn q4tp_host_rows(sets: &mut [HostBatch<'_>], xs: &[&[f32]], pool: Option<&Pool>) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return q4_host::q4_rows(sets, xs, pool);
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (sets, xs, pool);
+        false
+    }
+}
+
 /// D5 GPU-matmat gate telemetry: large-GEMM calls that reached the gate
 /// vs those the q8_2f device kernel actually consumed (SAM3 profiling).
 pub static MATMAT_GATE: AtomicU64 = AtomicU64::new(0);

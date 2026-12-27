@@ -839,7 +839,7 @@ fn host_experts_with(
     xs: &[&[f32]],
     on_done: impl FnOnce(&HostScratch),
 ) -> Result<(), String> {
-    use crate::qtensor::{HostBatch, float_activations_scope, q2tp_host_rows, tiledp_matmat_host_own_then};
+    use crate::qtensor::{HostBatch, float_activations_scope, q2tp_host_rows, q4tp_host_rows, tiledp_matmat_host_own_then};
     const OUT: &str = "an expert outside the file";
     let (dim, inter, total) = (cfg.dim, cfg.moe_inter, away.len());
     let mut sets: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -873,7 +873,7 @@ fn host_experts_with(
             }
         }
         let done = match exact {
-            true => float_activations_scope(|| tiledp_matmat_host_own_then(&mut batch, xs, Some(pool), true, None)),
+            true => q4tp_host_rows(&mut batch, xs, Some(pool)) || float_activations_scope(|| tiledp_matmat_host_own_then(&mut batch, xs, Some(pool), true, None)),
             false => q2tp_host_rows(&mut batch, xs, Some(pool)) || tiledp_matmat_host_own_then(&mut batch, xs, Some(pool), false, None),
         };
         if !done {
@@ -1334,7 +1334,94 @@ pub fn forward_prompt(g: &Globals, layers: &[Layer], cfg: &Cfg, st: &mut State, 
 }
 
 /// What a check of drafts costs here, from the rounds so far.
-static DRAFT_COST: std::sync::Mutex<crate::nemochonk::DraftCost> = std::sync::Mutex::new(crate::nemochonk::DraftCost::NONE);
+static DRAFT_COST: std::sync::Mutex<RowPrice> = std::sync::Mutex::new(RowPrice::NEW);
+
+/// What a round takes where the host computes a part of the experts: nearly as much for every further row as for the first one.
+/// The times fall while the experts of a talk find their places, so a row's price comes from neighbouring rounds alone.
+#[derive(Clone, Copy)]
+struct RowPrice {
+    /// The first row, in ms, and the round before: its rows, its time.
+    one: f32,
+    last: (f32, f32),
+    /// Over pairs of neighbours, each counting for 5 % less with every later one: the rows between them squared, and times the ms.
+    apart: f32,
+    apart_ms: f32,
+    /// Tokens, all the time, drafts made and theirs, alike.
+    tokens: f32,
+    ms: f32,
+    drafts: f32,
+    draft_ms: f32,
+}
+
+impl RowPrice {
+    /// Before there were any: a further row as a part of the first one, and how many pairs that is worth.
+    const FIRST: (f32, f32) = (0.65, 4.0);
+    const NEW: Self = Self { one: 0.0, last: (0.0, 0.0), apart: 0.0, apart_ms: 0.0, tokens: 0.0, ms: 0.0, drafts: 0.0, draft_ms: 0.0 };
+
+    /// A further row, in ms.
+    fn row(&self) -> f32 {
+        let (part, pairs) = Self::FIRST;
+        ((self.apart_ms + pairs * part * self.one) / (self.apart + pairs)).clamp(0.1 * self.one, self.one)
+    }
+
+    fn add(&mut self, rows: usize, ms: f32, drafts: usize, draft_ms: f32, tokens: usize) {
+        let n = rows as f32;
+        for v in [&mut self.apart, &mut self.apart_ms, &mut self.tokens, &mut self.ms, &mut self.drafts, &mut self.draft_ms] {
+            *v *= 0.95;
+        }
+        if self.one == 0.0 {
+            self.one = ms / (1.0 + Self::FIRST.0 * (n - 1.0));
+        } else {
+            let by = n - self.last.0;
+            if by != 0.0 {
+                // one that waited for the disk says nothing of a row
+                let row = ((ms - self.last.1) / by).clamp(0.0, 1.5 * self.one);
+                self.apart += by * by;
+                self.apart_ms += by * by * row;
+            }
+            let one = (ms - self.row() * (n - 1.0)).clamp(0.3 * self.one, 3.0 * self.one);
+            self.one += 0.2 * (one - self.one);
+        }
+        self.last = (n, ms);
+        self.tokens += tokens as f32;
+        self.ms += ms + draft_ms;
+        self.drafts += drafts as f32;
+        self.draft_ms += draft_ms;
+    }
+
+    /// A further row, and a draft, in tokens that the same time gives without them.
+    fn shares(&self) -> (f32, f32) {
+        if self.one == 0.0 {
+            return (Self::FIRST.0, 0.02);
+        }
+        // never slower than without any drafts
+        let speed = (self.tokens / self.ms).max(1.0 / self.one);
+        ((self.row() * speed).min(0.95), (self.draft_ms / self.drafts.max(1.0) * speed).min(0.3))
+    }
+
+    /// The share of a row in a round that has one for each of `others` conversations too.
+    fn beside(&self, others: usize) -> f32 {
+        let k = others as f32;
+        if self.one == 0.0 {
+            return (0.15 + 0.15 * k).min(0.75);
+        }
+        let (row, speed) = (self.row(), (self.tokens / self.ms).max(1.0 / self.one));
+        // so many tokens in the time of a round alone, and one more for each of the others
+        (row * (speed * self.one + k) / (self.one + k * row)).clamp(0.03, 0.95)
+    }
+
+    /// How many drafts with these chances to stand are worth their rows: none, too.
+    fn worth(chances: &[f32], row: f32) -> usize {
+        let (mut sum, mut best) = (0.0f32, (0.0f32, 0usize));
+        for (i, p) in chances.iter().enumerate() {
+            sum += p - row;
+            if sum > best.0 {
+                best = (sum, i + 1);
+            }
+        }
+        best.1
+    }
+}
 
 /// The token at `next_pos` (the last of `all_ids`) with a few drafts behind it, checked in one pass on the card: drafts of
 /// the text's own repeats, else of the file's draft layer, as many as its chances are worth here. None: no drafts, an
@@ -1352,7 +1439,7 @@ pub fn spec_round(
     is_stop: &dyn Fn(u32) -> bool,
     pick: Option<crate::nemochonk::SpecPick<'_>>,
 ) -> Option<crate::nemochonk::SpecRound> {
-    use crate::nemochonk::{DraftCost, nc_lookup_continuation};
+    use crate::nemochonk::nc_lookup_continuation;
     static FIXED: OnceLock<Option<usize>> = OnceLock::new();
     const MOST: usize = crate::gpu::GLM_LOOP_STEP - 1;
     // a delta layer's state cannot go back behind a draft that did not hold
@@ -1379,13 +1466,13 @@ pub fn spec_round(
     } else if st.spec.rest == 0 {
         drafts = nc_lookup_continuation(all_ids, 2, if st.spec.wide { MOST } else { 3 }.min(budget));
     }
-    let (looked_up, mut made, mut same) = (!drafts.is_empty(), 0, 0);
+    let (looked_up, mut made, mut same, mut sure) = (!drafts.is_empty(), 0, 0, 0.0);
     if !looked_up {
         st.spec.rest = st.spec.rest.saturating_sub(1);
         let cost = *DRAFT_COST.lock().unwrap();
-        let (mut row, draft, step) = cost.shares();
+        let (mut row, draft) = cost.shares();
         if others > 0 {
-            row = cost.row_beside(others);
+            row = cost.beside(others);
         }
         let mut chance = 1.0f32;
         let mut told: Vec<f32> = Vec::new();
@@ -1403,12 +1490,11 @@ pub fn spec_round(
             fixed.is_some() || chance >= (row + draft) / 0.75
         });
         made = got.len();
+        sure = told.first().copied().unwrap_or(0.0);
         let n = if got.is_empty() || fixed.is_some() {
             made
-        } else if others > 0 && told[0] <= row {
-            0
         } else {
-            DraftCost::worth(&told, row, step)
+            RowPrice::worth(&told, row)
         };
         drafts.extend(got[..n].iter().map(|d| d.0));
         // the layer followed the text all the way: the text goes on alone
@@ -1416,7 +1502,8 @@ pub fn spec_round(
             drafts.extend_from_slice(&before[n..]);
         }
     }
-    if drafts.is_empty() {
+    // alone, a step without drafts is a round too: its time says what the first row takes
+    if drafts.is_empty() && (made == 0 || others > 0) {
         return None;
     }
     let draft_ms = start.elapsed().as_secs_f32() * 1e3;
@@ -1450,8 +1537,43 @@ pub fn spec_round(
         st.spec.gain = 0.8 * st.spec.gain + 0.2 * a as f32;
         st.spec.rest = if a == 0 && st.spec.gain < 0.35 { 8 } else { 0 };
     } else if others == 0 {
-        DRAFT_COST.lock().unwrap().add(k + 1, check.elapsed().as_secs_f32() * 1e3, made, draft_ms, a + 1);
+        let mut cost = DRAFT_COST.lock().unwrap();
+        cost.add(k + 1, check.elapsed().as_secs_f32() * 1e3, made, draft_ms, a + 1);
+        tracing::debug!("{ARCH_NAME}: a row for {:.0} ms, {:.0} each further one, a share of {:.2}", cost.one, cost.row(), cost.shares().0);
     }
-    tracing::debug!("{ARCH_NAME}: {k} drafts ({}) in {draft_ms:.1} ms, {a} held, check {:.1} ms", if looked_up { "text" } else if same > 0 { "layer and text" } else { "layer" }, check.elapsed().as_secs_f32() * 1e3);
+    tracing::debug!("{ARCH_NAME}: {k} drafts of {made} ({}, the first {sure:.2}) in {draft_ms:.1} ms, {a} held, check {:.1} ms", if looked_up { "text" } else if same > 0 { "layer and text" } else { "layer" }, check.elapsed().as_secs_f32() * 1e3);
     Some(crate::nemochonk::SpecRound { drafted: k, accepted, logits: Vec::new(), bonus: Some(bonus) })
+}
+
+#[cfg(test)]
+mod price_tests {
+    use super::RowPrice;
+
+    /// Rounds that become three times faster while they go on, as with a new talk: the price of a row stays what it is.
+    #[test]
+    fn a_rows_price_survives_the_warming_up() {
+        let mut c = RowPrice::NEW;
+        for i in 0..60 {
+            let (rows, slow) = ([2, 5, 4, 6, 3, 1][i % 6], 1.0 + 2.0 * (-(i as f32) / 8.0).exp());
+            c.add(rows, slow * (40.0 + 95.0 * rows as f32), rows - 1, 2.5 * (rows - 1) as f32, 1 + rows / 2);
+        }
+        assert!((c.row() - 95.0).abs() < 12.0, "a row for {}", c.row());
+        assert!((c.one - 135.0).abs() < 20.0, "the first for {}", c.one);
+        // a draft that stands every other time is not worth its row, one that nearly always does is
+        let (row, _) = c.shares();
+        assert_eq!(RowPrice::worth(&[0.5, 0.3], row), 0);
+        assert_eq!(RowPrice::worth(&[0.95, 0.4], row), 1);
+    }
+
+    /// Where a further row costs little, all the likely drafts go.
+    #[test]
+    fn cheap_rows_take_more_drafts() {
+        let mut c = RowPrice::NEW;
+        for i in 0..40 {
+            let rows = [4, 3, 5, 2][i % 4];
+            c.add(rows, 30.0 + 3.0 * rows as f32, rows - 1, 0.5 * (rows - 1) as f32, rows);
+        }
+        assert!(c.row() < 5.0, "a row for {}", c.row());
+        assert_eq!(RowPrice::worth(&[0.9, 0.7, 0.5, 0.35], c.shares().0), 4);
+    }
 }
