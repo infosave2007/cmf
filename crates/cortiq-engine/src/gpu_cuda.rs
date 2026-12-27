@@ -1294,6 +1294,12 @@ pub(crate) fn volta() -> bool {
     VOLTA.load(Ordering::SeqCst)
 }
 
+/// Compute capability 8.6 (RTX 30).
+static CC_86: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn cc_86() -> bool {
+    CC_86.load(Ordering::SeqCst)
+}
+
 /// The device's multiprocessors; 0 before the context.
 static SM_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub(crate) fn sm_count() -> u32 {
@@ -1439,6 +1445,7 @@ fn init_at(ordinal: i32) -> Res<Ctx> {
     let minor = attr(cs::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR);
     CC_MAJOR.store(major as u32, Ordering::SeqCst);
     VOLTA.store((major, minor) == (7, 0), Ordering::SeqCst);
+    CC_86.store((major, minor) == (8, 6), Ordering::SeqCst);
     SM_COUNT.store(attr(cs::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT) as u32, Ordering::SeqCst);
     let arch = match (major, minor) {
         (7, 0) => Some("compute_70"),

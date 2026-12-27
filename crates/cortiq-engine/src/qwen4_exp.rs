@@ -6727,7 +6727,8 @@ fn flash_beside(layers: &[Layer]) -> bool {
 
 /// Whether the MTP head and the DFlash drafter share the rounds of an answer (`DraftRace`): `CMF_DFLASH_PICK=auto`, and
 /// unset where it was measured, on V100 and on one Blackwell card (a PRO 6000, the NVFP4 file, sampled: 593 tok/s with
-/// both, 554 with the block alone, 551 with the head alone; Russian 428, 368, 463). `dflash` and `mtp` pin one of them,
+/// both, 554 with the block alone, 551 with the head alone; Russian 428, 368, 463), and on an RTX 3060 (the `q4tp` file,
+/// greedy: 104 with both, 97 with the block alone; Russian 80 and 70). `dflash` and `mtp` pin one of them,
 /// `CMF_DFLASH=1` (the web panel's "DFlash") the block.
 #[cfg(feature = "cuda")]
 fn race_on() -> bool {
@@ -6735,7 +6736,8 @@ fn race_on() -> bool {
         Ok("auto") => true,
         Ok("dflash" | "mtp") => false,
         _ => {
-            (crate::gpu_cuda::volta() || (crate::gpu_cuda::cc_major() == 12 && crate::gpu_cuda::spread_ords().0.len() <= 1))
+            let one = crate::gpu_cuda::spread_ords().0.len() <= 1;
+            (crate::gpu_cuda::volta() || one && (crate::gpu_cuda::cc_major() == 12 || crate::gpu_cuda::cc_86()))
                 && std::env::var("CMF_DFLASH").as_deref().map(str::trim) != Ok("1")
         }
     }
@@ -6743,13 +6745,13 @@ fn race_on() -> bool {
 
 /// Whether the cards hold the whole file with 2 GB to spare: only then is there room for a second drafter. Where experts
 /// come and go, the MTP head's half a gigabyte is worth more as their places (two V100 kept to 16 GB: 125 tok/s with
-/// both drafters, 134 with the DFlash block alone; one Blackwell card with 16 GB free: 461 and 465).
-/// `CMF_DFLASH_PICK=auto` loads both all the same.
+/// both drafters, 134 with the DFlash block alone; one Blackwell card with 16 GB free: 461 and 465). An RTX 3060, whose
+/// steps are long and whose bus is wide, is faster with both ([`race_on`]). `CMF_DFLASH_PICK=auto` loads both all the same.
 #[cfg(feature = "cuda")]
 fn cards_hold(layers: &[Layer]) -> bool {
     let file = model_of(layers).and_then(|m| std::fs::metadata(&m.path).ok()).map_or(u64::MAX, |m| m.len());
     let cards = crate::gpu_cuda::spread_ords().0.len() as u64;
-    std::env::var("CMF_DFLASH_PICK").is_ok_and(|v| v.trim() == "auto") || file.saturating_add(2 << 30) <= cards * crate::gpu_cuda::vram_budget()
+    std::env::var("CMF_DFLASH_PICK").is_ok_and(|v| v.trim() == "auto") || crate::gpu_cuda::cc_86() || file.saturating_add(2 << 30) <= cards * crate::gpu_cuda::vram_budget()
 }
 
 /// `CMF_QWEN_DRAFT_TRACE=1`: every round drafts with both, the answer moves by one token, and the round's drafts, their

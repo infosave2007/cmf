@@ -841,7 +841,7 @@ fn mv_tc() -> bool {
                 Some("0") => false,
                 _ => {
                     let arch = TC_ARCH.load(Ordering::Relaxed);
-                    crate::qwen4_exp::measured_default() && (arch / 10 == 12 || arch == 70)
+                    crate::qwen4_exp::measured_default() && (arch / 10 == 12 || arch == 86 || arch == 70)
                 }
             }
     })
@@ -874,11 +874,22 @@ fn tc_switch(env: &str) -> bool {
         }
 }
 
+/// [`tc_switch`] for what an RTX 3060 (compute capability 8.6) ran faster too, on by default there as well: the `q4tp` file
+/// with 12 GB, greedy, the mean of code, JSON, prose, Russian and an answer after 1,778 tokens at 100 tok/s with `mv_tc`,
+/// `hc_tc`, `hc2` and `route2` against 83 without.
+fn tc_switch_86(env: &str) -> bool {
+    tc_switch(env)
+        || prec().0 == Gemm::Half
+            && std::env::var_os(env).is_none()
+            && crate::qwen4_exp::measured_default()
+            && TC_ARCH.load(Ordering::Relaxed) == 86
+}
+
 /// `CMF_QWEN_HC_TC=1` (with the q8 mix): the small path's hyper-connection mix on the TF32 tensor cores
 /// (`q4_hc_dqh*` / `q4_hc_uqh4_*`), as `mv_tc` does the trunk's matvecs.
 fn hc_tc() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| tc_switch("CMF_QWEN_HC_TC"))
+    *V.get_or_init(|| tc_switch_86("CMF_QWEN_HC_TC"))
 }
 
 /// The most rows of a window whose mix takes two launches (`q4_hc_nd*`, `q4_hc_uf*`): at 2 rows 7.3 -> 5.6 us beside
@@ -911,13 +922,13 @@ const EXP_ALL_ROWS: usize = 3;
 /// (`q4_route_units2`); by default on Blackwell.
 fn route2() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| tc_switch("CMF_QWEN_ROUTE2"))
+    *V.get_or_init(|| tc_switch_86("CMF_QWEN_ROUTE2"))
 }
 
 /// `CMF_QWEN_HC2`: those two launches; by default where `hc_tc` is on by default (Blackwell).
 fn hc2() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| tc_switch("CMF_QWEN_HC2"))
+    *V.get_or_init(|| tc_switch_86("CMF_QWEN_HC2"))
 }
 
 /// The column chunk of `q4_hc_dqh*`: a block's 16 rows over 1024 columns, its warps two 64-column steps each.
@@ -9607,6 +9618,15 @@ impl Core {
         exp_all() && arch_num(self.c) >= 90 && self.hi != 0 && (self.d.h, self.d.inter) == (2048, 512)
     }
 
+    /// The shared memory a block of the gate and up takes for units of up to `rows` rows: the staged inputs and the ladders
+    /// of its rows. The int8 groups of the fast precision (`stage_q8`) are a third of the f32 ones, and with them three
+    /// blocks of 512 threads fit a multiprocessor where two did.
+    fn gate_sh(&self, rows: usize) -> usize {
+        let (gg, lad) = (self.d.h >> 5, 2 * self.tune.g_rb * 32);
+        let int8 = prec().0 == Gemm::Half && !matches!(self.d.gbits, 2 | GB_NV | GB_Q8);
+        (rows * if int8 { gg * 12 } else { 32 * (gg | 1) + gg } + lad) * 4
+    }
+
     /// Gate and up of `nu` units (`s.folded` -> `s.g`).
     fn exp_gate_up(&self, nu: usize, gsh: usize, meta: u64) -> Res<()> {
         self.exp_gate_up_at(0, nu, gsh, meta)
@@ -10703,7 +10723,7 @@ impl Core {
                             )
                         }?;
                     } else {
-                        let gsh = (unit_rows() * (32 * (gg | 1) + gg) + 2 * t.g_rb * 32) * 4;
+                        let gsh = self.gate_sh(unit_rows());
                         let dsh = (unit_rows() * (32 * (gd | 1) + gd) + t.d_rb * 32) * 4;
                         self.exp_gate_up(nu, gsh, s.units_meta.ptr)?;
                         self.exp_down(nu, dsh, s.units_meta.ptr)?;
@@ -10955,7 +10975,7 @@ impl Core {
                 let refs_at = s.slots.ptr + (units.len() * 4) as u64;
                 units.extend(refs.iter().map(|&r| r as u32));
                 self.put_u32_pin(s.slots.ptr, &units)?;
-                let gsh = (cmax * (32 * (gg | 1) + gg) + 2 * t.g_rb * 32) * 4;
+                let gsh = self.gate_sh(cmax);
                 let dsh = (cmax * (32 * (gd | 1) + gd) + t.d_rb * 32) * 4;
                 if use_ov {
                     if nu_a > 0 {

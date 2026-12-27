@@ -6179,8 +6179,13 @@ extern "C" __global__ void q4_exp_gu(const u32* __restrict__ units, const float*
     unit_parts(slot, sgu, pg, pu, pd);
     (void)pd;
     float* xs = sh;                 // [cnt][32][GP]
+#if EXP_DP4A
+    (void)XS;
+    float* lad = xs + cnt * gpr * XQ_G;  // [2][rb][32], after the int8 groups (`Core::gate_sh`)
+#else
     float* gs = xs + cnt * XS;      // [cnt][gpr]
     float* lad = gs + cnt * gpr;    // [2][rb][32]
+#endif
     const int r0 = blockIdx.x * rb;
     // the words of this warp's rows in one sequence: row q, word it; the first round is asked for before the staging
     const int nit = (gpr + 31) >> 5;
