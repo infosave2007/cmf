@@ -363,7 +363,7 @@ impl Drop for Idle<'_> {
 
 /// The rows of `segs` through the model and the head, those from conversation `cut` on in the second lane.
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn take_turns(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, segs: &[Seg], cut: usize, record_tape: bool) -> Res<()> {
+pub(super) unsafe fn take_turns(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, segs: &[Seg], cut: usize, drafts: bool) -> Res<()> {
     let second = d.second.as_ref().ok_or("no second lane")?;
     let (first, rest) = segs.split_at(cut);
     let row = rest[0].row;
@@ -373,7 +373,7 @@ pub(super) unsafe fn take_turns(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, s
     let mut tp = std::time::Instant::now();
     let mut launch = |i: usize, from: usize| {
         let (ln, segs) = &lanes[i];
-        unsafe { go(c, d, ln, layers, cfg, segs, None, record_tape, from, &mut tp) }
+        unsafe { go(c, d, ln, layers, cfg, segs, None, drafts, from, &mut tp) }
     };
     let mut turns = [launch(0, 0)?, launch(1, 0)?];
     let mut both = Picked::default();
