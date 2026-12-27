@@ -1096,8 +1096,17 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=129 CMF
 | `CMF_QWEN_PDL=0\|1` | Qwen4-35B-A3B 的程序化依赖启动。compute capability 12.0 起默认开启 |
 | `CMF_QWEN_PROMPT_FP4=0\|1\|2` | 提示词块的 NVFP4 专家：输入为 f16（0），或在 FP4 张量核心上以一项或两项表示。默认 2 |
 | `CMF_QWEN_QSA_UNION=0`、`CMF_QWEN_SCAN_TC=0`、`CMF_QWEN_SCAN_B=0`、`CMF_QWEN_HC_UF=0` | 提示词：稠密注意力；f32 的 delta 规则，或每步一个 token；超连接的折叠改为单独的 GEMM 和启动 |
-| `CMF_QWEN_CUDA_CHUNK=N` | 该模型每块的提示词行数（`CMF_CUDA_BATCH` 对其无效）：36 GB 及以上 8192，以下 4096，26 GB 以下按层优先提示词为 2048（否则 1024） |
-| `CMF_QWEN_DFLASH_KEEP=P` | DFlash 一轮只保留成立概率不低于该值的草稿。默认 0.4 |
+| `CMF_QWEN_CUDA_CHUNK=N` | 该模型每块的提示词行数（`CMF_CUDA_BATCH` 对其无效）：72 GB 及以上 14336，36 GB 及以上 8192，以下 4096，26 GB 以下按层优先提示词为 2048（否则 1024） |
+| `CMF_QWEN_AHEAD=0`、`CMF_QWEN_QSA_AMPLE=0` | 单卡且显存充裕时：提示词一块的行在该块开始时才准备并发送，而不是在显卡计算上一块时；注意力缓存随上下文增长，而不是一开始就按整个窗口分配 |
+| `CMF_QWEN_LATE=0`、`CMF_QWEN_GROUP_DEV=0`、`CMF_QWEN_IDX2=0` | 提示词：每层的两半之后各写一次超连接状态；由主机对一块的专家分组；索引块用排序而非直方图选出 |
+| `CMF_QWEN_HEAD_SCAN=0\|1` | Qwen4-35B-A3B：草稿的词先由词表头的 2 比特扫描查找，再对最好的 64 行完整重算。草稿的校验仍读取整个词表头。Blackwell 上默认 1 |
+| `CMF_QWEN_DRAFT_DRAW=P` | 不带 seed 的 Qwen4 采样轮次以请求温度的 P 倍抽取 DFlash 块的草稿，并在校验时予以修正，因此回答的分布不变。默认 0.4；0：始终取最可能的草稿 |
+| `CMF_QWEN_ROWS_TOP=0` | 采样轮次从显卡取回词表的整行，而不是截断线以上的部分和该行之和。分布相同 |
+| `CMF_QWEN_QSA_WIN=0`、`CMF_QWEN_QSA_LONG=0`、`CMF_QWEN_HC2=0`、`CMF_QWEN_EXP_ALL=0`、`CMF_QWEN_ROUTE2=0` | 解码窗口的注意力逐行计算；超过 2 051 个位置时不在录制的图中执行；窗口的超连接、专家与路由沿用 0.9.73 的启动方式。后三项仅在 Blackwell 上默认开启 |
+| `CMF_QWEN_DFLASH_KEEP=P` | 仅由 DFlash 文件起草时（见 `CMF_DFLASH_PICK`），DFlash 一轮只保留成立概率不低于该值的草稿。默认 0.4 |
+| `CMF_DFLASH_PICK=auto\|dflash\|mtp` | Qwen4-35B-A3B 每轮由谁起草：`auto` 在每轮之前选择 DFlash 块或 MTP 头：单位时间内预计产出更多 token 的一方。DFlash 块的一轮保留的草稿数以在本机上值得一行校验为限，MTP 头的一轮按 `CMF_QWEN_DRAFT_KEEP` 决定。两者的开销以及 MTP 头草稿的成立情况都在回答过程中测得，因此相同的 seed 不一定逐字重现同一回答。在 V100 或单张 Blackwell 上，显卡装得下整个文件时默认 `auto`，否则只用 DFlash 文件；`CMF_DFLASH=1` 同样表示只用 DFlash 文件 |
+| `CMF_QWEN_MISS_SPLIT=0\|1` | Qwen4-35B-A3B 分布在多张装不下全部专家的显卡上时：缺失专家的一半经相邻显卡的总线传入，再在显卡之间转交。仅适用于锁定在内存中的专家（`CMF_QWEN_CUDA_REG`）以及能够直接互相复制的显卡。由 NVLink 相连的 V100 上默认 1 |
+| `CMF_QWEN_ROWS_AHEAD=0`、`CMF_QWEN_DRAW_POOL=1` | Qwen4 采样轮次轮到某一行时才从显卡取回该行；用全部线程而不是单线程采样。所得 token 相同 |
 | `CMF_DFLASH=0`、`CMF_DFLASH_PICK=mtp` | Qwen4-35B-A3B 不使用旁边的 DFlash 文件；由 MTP 头起草。Apple M5 上也会自动使用该文件，其他不用 CUDA 的显卡需设 `CMF_DFLASH=1` |
 | `CMF_NLL_SERIAL=1` | `cortiq loglik` 和困惑度路径对 Fast Code 堆栈逐个解码步骤打分，而不是在显卡上按提示词分块 |
 | `CMF_DSV41_ROWS=N` | DeepSeek-V4.1 每次调用的提示词行数：CUDA 默认 512（最多 1024），wgpu 默认 64（最多 256） |

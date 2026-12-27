@@ -376,6 +376,9 @@ pub struct State {
     media_lost: bool,
     /// How deep the MTP head drafts on the CUDA path, from what its drafts have been worth (`DraftDepth`).
     cuda_draft: DraftDepth,
+    /// Whose drafts a round takes where the MTP head and the DFlash block are both loaded.
+    #[cfg(feature = "cuda")]
+    cuda_race: DraftRace,
     /// How deep the MTP head drafts on the Vulkan/wgpu path (`DraftDepth`).
     vk_draft: DraftDepth,
     /// Check mode (`CMF_QWEN_CUDA_CHECK=1`): the host path's own state over
@@ -473,6 +476,15 @@ pub struct State {
     /// Tokens the request still takes after the one in hand (`set_draft_budget`).
     #[cfg(feature = "gpu")]
     draft_budget: usize,
+    /// The temperature the block drafter's drafts are drawn at (`set_draft_draw`); 0: the best of each row. And the
+    /// numbers they are drawn with, apart from the sampler's.
+    #[cfg(feature = "gpu")]
+    draft_draw: f32,
+    /// What the request's draws ask of a row, where a card may cut it (`set_top_ask`).
+    #[cfg(feature = "cuda")]
+    top_ask: Option<crate::gpu_cuda::qwen4::TopAsk>,
+    #[cfg(feature = "cuda")]
+    draft_rng: crate::sampler::SplitMix64,
     /// The caller samples the next forward greedily and reads nothing else of its row
     /// (`set_greedy_argmax`): the wgpu path may bring back the argmax alone.
     #[cfg(feature = "gpu")]
@@ -765,6 +777,8 @@ impl State {
             media: None,
             media_lost: false,
             cuda_draft: DraftDepth::default(),
+            #[cfg(feature = "cuda")]
+            cuda_race: DraftRace::default(),
             vk_draft: DraftDepth::default(),
             #[cfg(feature = "cuda")]
             cuda_ref: None,
@@ -825,6 +839,12 @@ impl State {
             #[cfg(feature = "gpu")]
             draft_budget: usize::MAX,
             #[cfg(feature = "gpu")]
+            draft_draw: 0.0,
+            #[cfg(feature = "cuda")]
+            top_ask: None,
+            #[cfg(feature = "cuda")]
+            draft_rng: crate::sampler::SplitMix64::from_entropy(),
+            #[cfg(feature = "gpu")]
             greedy_argmax: false,
             #[cfg(feature = "gpu")]
             greedy_id: None,
@@ -863,6 +883,28 @@ impl State {
     #[cfg(feature = "gpu")]
     pub fn set_draft_budget(&mut self, n: usize) {
         self.draft_budget = n;
+    }
+
+    /// The request samples at `temperature`, and its draws take the shares a draft came from into account
+    /// (`SpecPick`): the block drafter's drafts are then drawn as well, at a part of that temperature
+    /// (`CMF_QWEN_DRAFT_DRAW=<part>`, 0: never). A request with a seed of its own keeps the best drafts: its text is
+    /// then the one the seed gives without a drafter. `None`: the best drafts.
+    #[cfg(feature = "gpu")]
+    pub fn set_draft_draw(&mut self, temperature: Option<f32>, seeded: bool) {
+        static PART: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+        let set = *PART.get_or_init(|| std::env::var("CMF_QWEN_DRAFT_DRAW").ok().and_then(|v| v.trim().parse().ok()));
+        let part = if seeded { 0.0 } else { set.unwrap_or(0.4).max(0.0) };
+        self.draft_draw = temperature.map_or(0.0, |t| t.min(2.0) * part);
+    }
+
+    /// The request's draws need no more of a row than its largest values and the row's sum (`sampler::cuts_rows`), at
+    /// `temperature`, with the tokens of `barred` left out: a CUDA card then sends those down instead of the rows.
+    #[cfg(feature = "cuda")]
+    pub fn set_top_ask(&mut self, temperature: Option<f32>, barred: &[u32]) {
+        self.top_ask = temperature.filter(|_| barred.len() <= 4).map(|temperature| crate::gpu_cuda::qwen4::TopAsk {
+            temperature,
+            bar: std::array::from_fn(|i| barred.get(i).map_or(-1, |&t| t as i32)),
+        });
     }
 
     pub(crate) fn reset(&mut self) {
@@ -2474,6 +2516,11 @@ fn load_hc(model: &Arc<CmfModel>, prefix: &str, inject: bool) -> Result<GatedRes
 }
 
 impl GatedResidual {
+    /// A mix of a drafter's sidecar (`dflash::PartBehind`): its card path reads the tensors themselves.
+    pub(crate) fn of_parts(norm: Vec<f32>, down: QTensor, up: QTensor, inject: Option<QTensor>) -> Self {
+        Self { norm, down, up, inject, down_idx: None, up_idx: None, inject_idx: None }
+    }
+
     fn idxs(&self) -> Vec<usize> {
         let mut v = Vec::new();
         v.extend(self.down_idx);
@@ -3594,9 +3641,10 @@ fn ple_row_ids(w: &PleWeights, cfg: &Cfg, history: &[u32], token: u32) -> Vec<i6
 /// table are dropped from this process's mapping and from the page cache (they are on the card, or come back on
 /// demand), and the table is asked for ahead (`MADV_WILLNEED`). A host whose RAM does not hold the whole file then
 /// keeps the table (the decode steps' random reads) instead of the pages the load happened to read last. From a
-/// background thread; returns at once.
+/// background thread; returns at once. `drop`: false keeps the pages (experts outside the arena that nothing pins
+/// are read from them) and only asks for the table.
 #[cfg(feature = "cuda")]
-fn cache_trim(layers: &[Layer], embed: &QTensor) {
+fn cache_trim(layers: &[Layer], embed: &QTensor, drop: bool) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if std::env::var("CMF_QWEN_CACHE_TRIM").is_ok_and(|v| v.trim() == "0") {
@@ -3625,7 +3673,7 @@ fn cache_trim(layers: &[Layer], embed: &QTensor) {
             let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
             let in_keep = |a: usize, n: usize| keep.iter().any(|&(k, kl)| a < k + kl && k < a + n);
             let (mut dropped, mut spans) = (0usize, 0usize);
-            for e in &model.tensors {
+            for e in model.tensors.iter().filter(|_| drop) {
                 if e.shard != 0 {
                     continue;
                 }
@@ -3667,7 +3715,7 @@ fn cache_trim(layers: &[Layer], embed: &QTensor) {
         });
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let _ = (layers, embed);
+    let _ = (layers, embed, drop);
 }
 
 /// The n-gram table in RAM for good (`CMF_QWEN_PLE_LOCK`, on by default on the CUDA path; 0 = off): a decode
@@ -3938,6 +3986,35 @@ fn ple_host_pinned() -> bool {
     #[cfg(not(feature = "cuda"))]
     {
         false
+    }
+}
+
+/// The n-gram rows of tokens `from..` of `ids` (which follow `history`), one after another into `out`, as many as fit it.
+#[cfg(feature = "cuda")]
+fn ple_rows_into(pw: &PleWeights, cfg: &Cfg, history: &[u32], ids: &[u32], from: usize, out: &mut [f32], pool: Option<&Pool>) {
+    let n_heads = cfg.ngram_size.saturating_sub(1) * cfg.heads_per_ngram;
+    let row_len = n_heads * pw.row_dim;
+    let n = out.len() / row_len;
+    // the tokens a row can look back at, then the rows' own
+    let back = cfg.ngram_size.min(from);
+    let mut hist: Vec<u32> = history[history.len() - (cfg.ngram_size - back).min(history.len())..].to_vec();
+    hist.extend_from_slice(&ids[from - back..from + n]);
+    let tail = hist.len() - n;
+    let hist = &hist[..];
+    let base = crate::pool::SendMut::new(out.as_mut_ptr());
+    let work = |s: usize, e: usize| {
+        let (mut shifted, mut rid) = (vec![0i64; cfg.ngram_size], vec![0i64; n_heads]);
+        for t in s..e {
+            ple_row_ids_into(pw, cfg, &hist[..tail + t], hist[tail + t], &mut shifted, &mut rid);
+            for (h, &id) in rid.iter().enumerate() {
+                // SAFETY: each (token, head) writes its own `row_dim` floats of `out`, once
+                ple_row(pw, id, unsafe { std::slice::from_raw_parts_mut(base.at(t * row_len + h * pw.row_dim), pw.row_dim) });
+            }
+        }
+    };
+    match pool {
+        Some(p) if n > 1 => p.run_rows(n, &work),
+        _ => work(0, n),
     }
 }
 
@@ -5467,6 +5544,12 @@ impl DraftDepth {
         k.clamp(1, kmax.max(1))
     }
 
+    /// The chances the next round goes by.
+    #[cfg(feature = "cuda")]
+    fn held(&self) -> [f32; 8] {
+        if self.rounds == 0 { SHALLOW_HELD } else { self.held }
+    }
+
     /// A round of `k` drafts of which the first `a` stood.
     fn note(&mut self, k: usize, a: usize, shallow: bool) {
         if shallow && self.rounds == 0 {
@@ -5479,6 +5562,149 @@ impl DraftDepth {
             }
         }
     }
+}
+
+/// How often a draft of the DFlash block stands given the ones before it, by its share of its row's candidates:
+/// Qwen4-35B-A3B q8_2f, every position of eight answers (code, JSON, prose, Russian; greedy and sampled).
+const FLASH_HELD: [(f32, f32); 8] = [(0.0, 0.0), (0.1, 0.03), (0.3, 0.2), (0.5, 0.4), (0.7, 0.48), (0.85, 0.7), (0.95, 0.93), (1.0, 0.985)];
+
+/// Which of two drafters writes a round, the DFlash block or the MTP head, where both are loaded (`race_on`). The
+/// block writes up to seven drafts and is right for long runs of code and JSON; on prose, and most of all on text that
+/// is not English, it often misses the first word, which the head has right more often and cheaper (Qwen4-35B-A3B
+/// q8_2f on two V100, tok/s with the block / with the head: JSON 290 / 189, Russian 122 / 144). Both are judged by one
+/// measure, the tokens a round is expected to write over what it takes: the block by the shares of the drafts it has
+/// just made, the head by how often its drafts have stood (`DraftDepth`). While the running mean of the difference is
+/// the head's, the block rests, for 2 rounds first and up to 16, and then is asked again.
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy, Debug)]
+struct DraftRace {
+    /// A window of `k` drafts takes `v0 + v1 k` ms: the sums of a fading least-squares line over (k, ms).
+    line: [f64; 5],
+    /// What a block costs, and one draft of the head (with half a draft's worth of its own overhead).
+    block_ms: f64,
+    head_ms: f64,
+    /// The block's gain over the head, tokens a ms.
+    gain: f64,
+    wait: u32,
+    back: u32,
+    /// The position of the last round.
+    at: usize,
+    /// Rounds measured, the first few of them (`note`).
+    seen: u32,
+}
+
+#[cfg(feature = "cuda")]
+impl Default for DraftRace {
+    fn default() -> Self {
+        // two V100 with every expert on the cards: 10.7 ms for one draft, 19.7 for seven
+        let mut r = Self { line: [0.0; 5], block_ms: 1.8, head_ms: 0.55, gain: 0.015, wait: 0, back: 2, at: 0, seen: 0 };
+        (0..3).for_each(|_| [(1, 10.7), (3, 13.7), (7, 19.7)].iter().for_each(|&(k, ms)| r.window(k, ms)));
+        r
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl DraftRace {
+    /// A window of `k` drafts took `ms`.
+    fn window(&mut self, k: usize, ms: f64) {
+        let k = k as f64;
+        for (s, v) in self.line.iter_mut().zip([1.0, k, k * k, ms, k * ms]) {
+            *s = *s * 0.98 + v;
+        }
+    }
+
+    /// The ms of a window of `k` drafts.
+    fn cost(&self, k: usize) -> f64 {
+        let [n, sk, skk, st, skt] = self.line;
+        let det = n * skk - sk * sk;
+        let mean = st / n;
+        // rounds of one depth only say nothing of the slope: a seventh of the whole a draft
+        let v1 = if det > 1e-3 * n * n { ((n * skt - sk * st) / det).clamp(0.02 * mean, 0.5 * mean) } else { mean / 7.0 };
+        (mean + v1 * (k as f64 - sk / n)).max(0.2 * mean)
+    }
+
+    /// The depth at which drafts that stand with the chances `held` (each given the ones before it) write the most
+    /// tokens a ms beside `base(k)` ms of drafting, and that rate.
+    fn best(&self, held: impl Iterator<Item = f32>, base: impl Fn(usize) -> f64) -> (usize, f64) {
+        let (mut p, mut tokens, mut best) = (1.0f64, 1.0f64, (1usize, 0.0f64));
+        for (i, c) in held.enumerate() {
+            p *= f64::from(c);
+            tokens += p;
+            let rate = tokens / (base(i + 1) + self.cost(i + 1));
+            if rate > best.1 {
+                best = (i + 1, rate);
+            }
+        }
+        best
+    }
+
+    /// Whether the block is asked in the round at position `pos`. The first round of an answer (`pos` is not a round
+    /// ahead of the last one) asks it whatever the text before was: code comes after prose. The prices stay.
+    fn asks(&mut self, pos: usize) -> bool {
+        if pos < self.at || pos - self.at > 16 {
+            (self.gain, self.wait, self.back) = (0.015, 0, 2);
+        }
+        self.at = pos;
+        if self.wait > 0 {
+            self.wait -= 1;
+            return false;
+        }
+        true
+    }
+
+    /// The block's drafts came with the shares `conf`: how many of them to verify. `held`: the head's chances.
+    fn block(&mut self, conf: &[f32], held: &[f32]) -> usize {
+        let (k, rate) = self.best(conf.iter().map(|&c| flash_held(c)), |_| self.block_ms);
+        let (_, head) = self.best(held.iter().copied(), |k| self.head_ms * (k as f64 + 0.5));
+        self.gain += 0.3 * (rate - head - self.gain);
+        if self.gain < 0.0 {
+            (self.wait, self.back, self.gain) = (self.back, (self.back * 2).min(16), 0.0);
+        } else if self.gain > 0.05 * head {
+            self.back = 2;
+        }
+        k.min(conf.len()).max(1)
+    }
+
+    /// How many drafts a round of the head writes, `kmax` at most: as many as pay for their rows and their own time by
+    /// the chances `depth` has measured, in every eighth round one more, so that the next one's chance is measured too.
+    fn head(&self, depth: &DraftDepth, kmax: usize) -> usize {
+        let (k, _) = self.best(depth.held().iter().copied().take(kmax), |k| self.head_ms * (k as f64 + 0.5));
+        let explore = depth.rounds > 0 && depth.rounds.is_multiple_of(8);
+        (k + usize::from(explore)).clamp(1, kmax.max(1))
+    }
+
+    /// A round of `k` drafts, by the block or by the head, took `draft` ms to write and `verify` ms to check.
+    /// (A sample counts as four times the usual at most: a stall of the machine is no price of a drafter.)
+    fn note(&mut self, block: bool, k: usize, draft: f64, verify: f64) {
+        // the prices it starts with are two V100's: the first rounds of a run bring all of them to this machine's pace,
+        // the quickest of them counts (the others wait for kernels and caches)
+        const FIRST: u32 = 6;
+        let pace = verify / self.cost(k);
+        if self.seen == 0 || self.seen < FIRST && pace < 1.0 {
+            let pace = pace.clamp(0.1, 4.0);
+            self.line[3..].iter_mut().for_each(|v| *v *= pace);
+            self.block_ms *= pace;
+            self.head_ms *= pace;
+        }
+        self.seen = (self.seen + 1).min(FIRST);
+        let verify = verify.min(4.0 * self.cost(k));
+        let draft = draft.min(4.0 * if block { self.block_ms } else { self.head_ms * (k as f64 + 0.5) });
+        self.window(k, verify);
+        if block {
+            self.block_ms += (draft - self.block_ms) / 16.0;
+        } else {
+            self.head_ms += (draft / (k as f64 + 0.5) - self.head_ms) / 16.0;
+        }
+    }
+}
+
+/// [`FLASH_HELD`] between its points.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn flash_held(share: f32) -> f32 {
+    let c = share.clamp(0.0, 1.0);
+    let i = FLASH_HELD.iter().position(|&(x, _)| c <= x).unwrap_or(FLASH_HELD.len() - 1).max(1);
+    let ((x0, y0), (x1, y1)) = (FLASH_HELD[i - 1], FLASH_HELD[i]);
+    y0 + (y1 - y0) * (c - x0) / (x1 - x0)
 }
 
 /// `CMF_QWEN_DRAFT_KEEP` when it is set (`DraftDepth`).
@@ -5543,6 +5769,13 @@ fn cuda_spec_round(
     if state.cuda_off || next_pos == 0 || all_ids.len() != next_pos + 1 || state.pos != next_pos || state.token_history.len() != next_pos {
         return None;
     }
+    // a drafter behind the MTP head has nothing to start from once the head is off: the copy drafts take over
+    if let Some(d) = state.cuda.as_mut()
+        && d.flash_behind()
+        && !d.has_mtp()
+    {
+        d.flash_off();
+    }
     let sc = if std::env::var_os("CMF_QWEN_SUFFIX").is_none() && state.cuda.as_ref().is_some_and(|d| d.flash_len() > 0) {
         None
     } else {
@@ -5586,10 +5819,19 @@ fn cuda_spec_round(
     let ncu_round = std::env::var("CMF_QWEN_NCU").ok().and_then(|v| v.trim().parse::<usize>().ok());
     let ncu_on = ncu_round == Some(ROUNDS.load(std::sync::atomic::Ordering::Relaxed));
     let t_draft0 = std::time::Instant::now();
-    // the block drafter beside the file, a whole round in one pass
+    // the block drafter beside the file, a whole round in one pass; the MTP head loaded beside it takes the rounds it
+    // writes better (`DraftRace`)
     let mut block = false;
+    // what each of the block's drafts was drawn from, where they were drawn
+    let mut drawn: Vec<crate::sampler::Sparse> = Vec::new();
+    let race = state.cuda.as_ref().is_some_and(|d| d.flash_len() > 0 && d.has_mtp() && !d.flash_behind()) && !draft_trace();
+    let asked = !race || (drafts.is_empty() && budget > 0 && state.cuda_race.asks(next_pos));
+    if race && let Some(dev) = state.cuda.as_mut() {
+        dev.flash_rest(!asked);
+    }
     if drafts.is_empty()
         && budget > 0
+        && asked
         && let Some(dev) = state.cuda.as_mut()
         && dev.flash_len() > 0
     {
@@ -5601,13 +5843,32 @@ fn cuda_spec_round(
         if ncu_on {
             dev.profiler_range(true);
         }
-        let drafted = dev.flash_draft(all_ids[next_pos], &row, next_pos, kmax, &all_ids[all_ids.len().saturating_sub(256)..], &mut drafts, &mut conf);
+        let rng = &mut state.draft_rng;
+        let draw = (pick.is_some() && state.draft_draw > 1e-3 && !draft_trace())
+            .then(|| crate::gpu_cuda::qwen4::DraftDraw { sharp: 1.0 / state.draft_draw, at: std::array::from_fn(|_| rng.next_f32()) });
+        let recent = &all_ids[all_ids.len().saturating_sub(256)..];
+        let anchor = all_ids[next_pos];
+        let drafted = match state.mtp.as_ref() {
+            // the head drafts the first token, the block those after it
+            Some(head) if dev.flash_behind() => dev.draft_behind(&head.layer, anchor, &row, next_pos, kmax, recent, draw.as_ref(), &mut drafts, &mut conf, &mut drawn),
+            _ => dev.flash_draft(anchor, &row, next_pos, kmax, recent, draw.as_ref(), &mut drafts, &mut conf, &mut drawn),
+        };
         if ncu_on {
             dev.profiler_range(false);
         }
         match drafted {
+            Ok(true) if draft_trace() => {
+                eprint!("dtrace {next_pos} flash {drafts:?} {conf:?}");
+                drafts.clear();
+            }
             Ok(true) => {
-                drafts.truncate(flash_keep(&conf));
+                let keep = if race {
+                    let head = state.mtp.as_ref().map_or(1, |h| h.k).min(depth.held.len());
+                    state.cuda_race.block(&conf, &depth.held()[..head])
+                } else {
+                    flash_keep(&conf)
+                };
+                drafts.truncate(keep);
                 block = true;
             }
             Ok(false) => drafts.clear(),
@@ -5627,7 +5888,12 @@ fn cuda_spec_round(
                     }
                 };
                 let kmax = head.k.min(budget).min(tape.saturating_sub(1)).min(7);
-                let kmax = depth.k(kmax, draft_keep(head.shallow), head.shallow);
+                let kmax = match draft_keep_env() {
+                    _ if draft_trace() => kmax,
+                    // the race knows what a row costs here
+                    None if race => state.cuda_race.head(&depth, kmax),
+                    _ => depth.k(kmax, draft_keep(head.shallow), head.shallow),
+                };
                 let mut out: Vec<u32> = Vec::new();
                 match dev.draft(&head.layer, &embed, all_ids[next_pos], next_pos, kmax, &all_ids[all_ids.len().saturating_sub(256)..], &mut out) {
                     Ok(true) => drafts = out,
@@ -5639,6 +5905,10 @@ fn cuda_spec_round(
                 }
             }
         }
+    }
+    if draft_trace() {
+        eprint!(" mtp {drafts:?}");
+        drafts.truncate(1);
     }
     let t_draft = t_draft0.elapsed();
     let k = drafts.len();
@@ -5676,6 +5946,7 @@ fn cuda_spec_round(
         let rows_of = |li: usize| {
             if no_ple { Vec::new() } else { ple_rows_of(layers, cfg, history, &ids, pool, Some(li)).into_iter().nth(li).unwrap_or_default() }
         };
+        dev.rows_ahead(pick.is_some(), state.top_ask);
         dev.spec(layers, &emb, &rows_of, next_pos, &mut row_ids)?;
         let t_spec = t_spec.elapsed();
         let t_settle = std::time::Instant::now();
@@ -5685,17 +5956,45 @@ fn cuda_spec_round(
         let mut a = 0;
         let mut bonus = None;
         let mut logits: Vec<f32> = Vec::new();
+        if draft_trace() {
+            let id = match pick.as_mut() {
+                Some(pick) => pick(crate::sampler::Row::Whole(dev.window_row(0, &mut Vec::new())?), &[], None).unwrap_or(row_ids[0]),
+                None if is_stop(row_ids[0]) => {
+                    // (a barred id: the sampler draws from the row, as after a round without the trace)
+                    dev.settle(1, &mut logits)?;
+                    return Ok((0, logits, None));
+                }
+                None => row_ids[0],
+            };
+            eprintln!(" token {id}");
+            dev.settle_fast(1)?;
+            return Ok((0, logits, Some(id)));
+        }
+        let mut t_draw = std::time::Duration::ZERO;
         if let Some(pick) = pick.as_mut() {
             // sampled: the plain sampler's draw at each row, a draft held while the draw is it
-            while a < k {
-                dev.window_row(a, &mut logits)?;
-                let s = pick(&logits, &drafts[..a]);
-                if s != drafts[a] || is_stop(s) {
+            let (mut buf, mut cand) = (Vec::new(), Vec::new());
+            loop {
+                let from = if block && a < k { drawn.get(a).map(|q| (&q[..], drafts[a])) } else { None };
+                let mut s = None;
+                if let Some((lmax, sum)) = dev.window_top(a, &mut cand) {
+                    s = pick(crate::sampler::Row::Top { cand: &mut cand, lmax, sum }, &drafts[..a], from);
+                    if s.is_none() {
+                        dev.top_short();
+                    }
+                }
+                let s = match s {
+                    Some(s) => s,
+                    None => pick(crate::sampler::Row::Whole(dev.window_row(a, &mut buf)?), &drafts[..a], from).unwrap_or(row_ids[a]),
+                };
+                // behind the last draft it is the next token as it is
+                if a == k || s != drafts[a] || is_stop(s) {
                     bonus = Some(s);
                     break;
                 }
                 a += 1;
             }
+            t_draw = t_settle.elapsed();
         } else {
             while a < k && row_ids[a] == drafts[a] && !is_stop(drafts[a]) {
                 a += 1;
@@ -5704,7 +6003,8 @@ fn cuda_spec_round(
                 bonus = Some(row_ids[a]);
             }
         }
-        let settled = if bonus.is_some() && pick.is_none() {
+        // the next token, or the row it is drawn from, is here already: nothing to wait for
+        let settled = if fast_settle_on() && (bonus.is_some() || !logits.is_empty()) {
             dev.settle_fast(a + 1)?
         } else {
             dev.settle(a + 1, &mut logits)?
@@ -5725,7 +6025,7 @@ fn cuda_spec_round(
         }
         if std::env::var_os("CMF_QWEN_ROUND_LOG").is_some() {
             eprintln!(
-                "qwen4 cuda: round {} k={k} a={a} draft {:.1} ms verify {:.1} ms lean={} spec {:.1} ms (queued in {:.1}) settle {:.1} ms host {:.1} ms",
+                "qwen4 cuda: round {} k={k} a={a} draft {:.1} ms verify {:.1} ms lean={} spec {:.1} ms (queued in {:.1}) settle {:.1} ms (draws {:.1}) host {:.1} ms",
                 if copied {
                     "copy"
                 } else if block {
@@ -5739,6 +6039,7 @@ fn cuda_spec_round(
                 t_spec.as_secs_f64() * 1e3,
                 dev.launch_ms,
                 t_settle.as_secs_f64() * 1e3,
+                t_draw.as_secs_f64() * 1e3,
                 t_host.as_secs_f64() * 1e3
             );
         }
@@ -5756,6 +6057,10 @@ fn cuda_spec_round(
             state.token_history.extend_from_slice(&ids[..a + 1]);
             state.pos = next_pos + a + 1;
             state.cuda = Some(dev);
+            if race && !copied {
+                let ms = |t: std::time::Duration| t.as_secs_f64() * 1e3;
+                state.cuda_race.note(block, k, ms(t_draft), ms(t_round.elapsed()));
+            }
             if !copied && !block {
                 let shallow = state.mtp.as_ref().is_some_and(|h| h.shallow);
                 state.cuda_draft.note(k, a, shallow);
@@ -5904,6 +6209,9 @@ pub fn prefill_chunk() -> usize {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(if crate::gpu_cuda::qwen4::lean_card() {
                 lean
+            } else if crate::gpu_cuda::vram_budget() >= 72 << 30 {
+                // 2 % over 8192 on prompts of 27,000 and 91,000 tokens, for 1.4 GB of scratch
+                crate::gpu_cuda::qwen4::MAX_CHUNK
             } else if crate::gpu_cuda::vram_budget() >= 36 << 30 {
                 // an expert's weights are read once for more rows: 5 % over 4096 on Qwen4-35B-A3B for 0.8 GB of scratch
                 8192
@@ -5963,6 +6271,10 @@ pub fn prefill_call() -> usize {
         }
         if crate::gpu_cuda::qwen4::layer_major_prompt_on() {
             return prefill_chunk().max(32768);
+        }
+        // one card with room for whole chunks: a few a call, the host rows of each made while the card runs the one before
+        if crate::gpu_cuda::qwen4::pipe_on() && !crate::gpu_cuda::qwen4::lean_card() {
+            return prefill_chunk().saturating_mul(ONE_CARD_CHUNKS);
         }
     }
     prefill_chunk()
@@ -6038,6 +6350,10 @@ fn cuda_check_on() -> bool {
 /// The smallest part of a prompt a card takes in the pipeline over several cards (`cuda_run`).
 #[cfg(feature = "cuda")]
 const PIPE_MIN: usize = 256;
+
+/// Chunks of a prompt one call gives a single card (`prefill_call`): the caller looks at its cancel flag between calls.
+#[cfg(feature = "cuda")]
+const ONE_CARD_CHUNKS: usize = 4;
 
 /// `ids` at `pos0..` through the CUDA device, in chunks of its capacity;
 /// `history` are the tokens before them (the n-gram tables hash it).
@@ -6213,7 +6529,29 @@ fn cuda_run_chunks(
     // this thread making a chunk's host rows while the cards run the ones before. Not for a scored walk: the
     // pipeline brings back the last chunk's logits alone, and every chunk of a score brings its rows' results,
     // so its chunks take the cards one after another.
-    if dev.cards() > 1 && !dev.want_trace && crate::gpu_cuda::qwen4::pipe_on() && ids.len() >= 2 * PIPE_MIN && score.is_none() {
+    // One card takes whole chunks the same way: it stood idle while this thread made the rows of the next one.
+    if score.is_none() && ids.len() >= 1024 && dev.sends_ahead() && crate::gpu_cuda::qwen4::pipe_on() {
+        // parts of one size, or the last one reads every expert for a few rows
+        let part = ids.len().div_ceil(ids.len().div_ceil(chunk)).next_multiple_of(8).min(chunk);
+        let fill = |from: usize, layer: Option<usize>, out: &mut [f32]| match layer {
+            None => {
+                out.fill(0.0);
+                fill_embed_rows(&globals.embed, &ids[from..from + out.len() / h], out, h, pool);
+                if let Some(m) = media {
+                    m.apply(pos0 + from, out);
+                }
+            }
+            Some(li) => match layers[li].ple.as_ref().filter(|_| !no_ple) {
+                Some(pw) => ple_rows_into(pw, cfg, history, ids, from, out, pool),
+                None => out.fill(0.0),
+            },
+        };
+        if !no_ple {
+            return dev.forward_ahead(layers, ids.len(), part, &fill, pos0, logits);
+        }
+    }
+    let ahead = dev.cards() > 1 || (chunk >= PIPE_MIN && ids.len() > chunk && !crate::gpu_cuda::qwen4::lean_card());
+    if ahead && !dev.want_trace && crate::gpu_cuda::qwen4::pipe_on() && ids.len() >= 2 * PIPE_MIN && score.is_none() {
         // The part a card takes at a time. A part costs a card about 90 ms whatever its rows (every expert of
         // its layers is read once a part, 17 GB a card) and 0.185 ms a token on a V100, and with four cards a
         // prompt of N tokens in parts of p takes (N / p + 3) parts: the least at p = sqrt(N * 90 / (3 * 0.185)),
@@ -6223,7 +6561,7 @@ fn cuda_run_chunks(
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or_else(|| (((160 * ids.len()) as f64).sqrt() as usize).next_multiple_of(64))
+            .unwrap_or_else(|| if dev.cards() > 1 { (((160 * ids.len()) as f64).sqrt() as usize).next_multiple_of(64) } else { chunk })
             .clamp(PIPE_MIN, chunk.max(PIPE_MIN))
             .min(chunk);
         let n_chunks = ids.len().div_ceil(chunk);
@@ -6253,7 +6591,7 @@ fn cuda_run_chunks(
             Ok(crate::gpu_cuda::qwen4::Part { emb, ple })
         };
         if n_chunks > 1 {
-            return dev.forward_parts(layers, n_chunks, &mut prep, pos0, logits);
+            return dev.forward_parts(layers, n_chunks, &mut prep, pos0, pos0 + ids.len(), logits);
         }
     }
     let mut off = 0usize;
@@ -6373,13 +6711,49 @@ fn host_fallback_or_exit(why: &str) {
 }
 
 /// Whether the rounds' drafts come from the DFlash 2 sidecar beside the file (`<stem>.dflash.cmf`): it is there and
-/// `CMF_DFLASH=0` or `CMF_DFLASH_PICK=mtp` does not leave it out. The MTP head is then not loaded.
+/// `CMF_DFLASH=0` or `CMF_DFLASH_PICK=mtp` does not leave it out. The MTP head is then loaded beside it only where
+/// the two share the rounds (`race_on`).
 #[cfg(feature = "cuda")]
 fn flash_beside(layers: &[Layer]) -> bool {
     std::env::var("CMF_DFLASH").as_deref() != Ok("0")
         && std::env::var("CMF_DFLASH_PICK").as_deref() != Ok("mtp")
         && (crate::gpu_cuda::spread_ords().0.len() <= 1 || crate::gpu_cuda::qwen4::multi_dflash_on())
         && model_of(layers).is_some_and(|m| crate::dflash::sidecar_path(&m.path).exists())
+}
+
+/// Whether the MTP head and the DFlash drafter share the rounds of an answer (`DraftRace`): `CMF_DFLASH_PICK=auto`, and
+/// unset where it was measured, on V100 and on one Blackwell card (a PRO 6000, the NVFP4 file, sampled: 593 tok/s with
+/// both, 554 with the block alone, 551 with the head alone; Russian 428, 368, 463). `dflash` and `mtp` pin one of them,
+/// `CMF_DFLASH=1` (the web panel's "DFlash") the block.
+#[cfg(feature = "cuda")]
+fn race_on() -> bool {
+    match std::env::var("CMF_DFLASH_PICK").as_deref().map(str::trim) {
+        Ok("auto") => true,
+        Ok("dflash" | "mtp") => false,
+        _ => {
+            (crate::gpu_cuda::volta() || (crate::gpu_cuda::cc_major() == 12 && crate::gpu_cuda::spread_ords().0.len() <= 1))
+                && std::env::var("CMF_DFLASH").as_deref().map(str::trim) != Ok("1")
+        }
+    }
+}
+
+/// Whether the cards hold the whole file with 2 GB to spare: only then is there room for a second drafter. Where experts
+/// come and go, the MTP head's half a gigabyte is worth more as their places (two V100 kept to 16 GB: 125 tok/s with
+/// both drafters, 134 with the DFlash block alone; one Blackwell card with 16 GB free: 461 and 465).
+/// `CMF_DFLASH_PICK=auto` loads both all the same.
+#[cfg(feature = "cuda")]
+fn cards_hold(layers: &[Layer]) -> bool {
+    let file = model_of(layers).and_then(|m| std::fs::metadata(&m.path).ok()).map_or(u64::MAX, |m| m.len());
+    let cards = crate::gpu_cuda::spread_ords().0.len() as u64;
+    std::env::var("CMF_DFLASH_PICK").is_ok_and(|v| v.trim() == "auto") || file.saturating_add(2 << 30) <= cards * crate::gpu_cuda::vram_budget()
+}
+
+/// `CMF_QWEN_DRAFT_TRACE=1`: every round drafts with both, the answer moves by one token, and the round's drafts, their
+/// scores and the token go to the log: what each drafter would have given at every position.
+#[cfg(feature = "cuda")]
+fn draft_trace() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_QWEN_DRAFT_TRACE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The model file the layers' experts are mapped from.
@@ -6402,17 +6776,37 @@ fn wgpu_flash_beside(layers: &[Layer]) -> bool {
         && model_of(layers).is_some_and(|m| crate::dflash::sidecar_path(&m.path).exists())
 }
 
-/// The DFlash 2 sidecar's tensors and the target's embedding row of its mask token.
+/// Whether a block drafter that starts from the MTP head's draft (`<stem>.dmtp.cmf`) lies beside the file and may run:
+/// `CMF_DFLASH=0` and a `CMF_DFLASH_PICK` that names another drafter leave it out.
 #[cfg(feature = "cuda")]
-fn flash_parts(globals: &Globals, layers: &[Layer]) -> Option<crate::gpu_cuda::qwen4::FlashParts> {
-    if !flash_beside(layers) {
-        return None;
-    }
-    match crate::dflash::Parts::for_target(&*model_of(layers)?)? {
+fn behind_beside(layers: &[Layer]) -> bool {
+    std::env::var("CMF_DFLASH").as_deref() != Ok("0")
+        && !matches!(std::env::var("CMF_DFLASH_PICK").as_deref().map(str::trim), Ok("mtp" | "dflash" | "auto"))
+        && (crate::gpu_cuda::spread_ords().0.len() <= 1 || crate::gpu_cuda::qwen4::multi_dflash_on())
+        && model_of(layers).is_some_and(|m| crate::dflash::dmtp_path(&m.path).exists())
+}
+
+/// A block drafter's tensors and the target's embedding rows of its mask tokens, one a row after the anchor. With `head`
+/// (the MTP head is there) the drafter that starts from its draft comes first, else the plain DFlash 2 block.
+#[cfg(feature = "cuda")]
+fn flash_parts(globals: &Globals, layers: &[Layer], head: bool) -> Option<crate::gpu_cuda::qwen4::FlashParts> {
+    let model = model_of(layers)?;
+    let found = if head && behind_beside(layers) {
+        crate::dflash::Parts::behind_target(&model)
+    } else if flash_beside(layers) {
+        crate::dflash::Parts::for_target(&model)
+    } else {
+        None
+    };
+    match found? {
         Ok(p) => {
-            let mut mask = vec![0f32; globals.embed.cols()];
-            if (p.g.mask_token as usize) < globals.embed.rows() {
-                globals.embed.row_f32(p.g.mask_token as usize, &mut mask);
+            let (h, run) = (globals.embed.cols(), p.g.behind.as_ref().is_some_and(|b| b.mask_run));
+            let mut mask = vec![0f32; (p.g.block - 1) * h];
+            for (j, row) in mask.chunks_exact_mut(h).enumerate() {
+                let id = p.g.mask_token as usize + if run { j } else { 0 };
+                if id < globals.embed.rows() {
+                    globals.embed.row_f32(id, row);
+                }
             }
             Some((p, mask))
         }
@@ -6458,7 +6852,7 @@ fn cuda_open(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, 
         if state.mtp.is_none() && !state.mtp_tried {
             state.mtp_tried = true;
             if globals.looped.as_ref().is_none_or(loop_drafts)
-                && !flash_beside(layers)
+                && (!flash_beside(layers) || behind_beside(layers) || (race_on() && cards_hold(layers)))
                 && let Some(model) = layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc())
             {
                 state.mtp = MtpHead::load(&model, model.arch());
@@ -6476,11 +6870,12 @@ fn cuda_open(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, 
             fc_h: fh,
         });
         // a card too small for the MTP head's experts beside the model runs without the head
-        let flash = flash_parts(globals, layers);
+        let flash = flash_parts(globals, layers, parts.is_some());
         let made = match crate::gpu_cuda::qwen4::Dev::new(globals, layers, cfg, inv_freq, prefill_chunk(), parts.as_ref(), flash.as_ref()) {
             Err(e) if parts.is_some() && e.contains("room for") => {
                 eprintln!("qwen4 cuda: {e}; the MTP head stays off to make room");
                 state.mtp = None;
+                let flash = flash_parts(globals, layers, false);
                 crate::gpu_cuda::qwen4::Dev::new(globals, layers, cfg, inv_freq, prefill_chunk(), None, flash.as_ref())
             }
             r => r,
@@ -6532,21 +6927,32 @@ fn cuda_open(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, 
                 } else {
                     // before the prefill pins the experts' pages: a pinned page stays on its node
                     d.host_nodes(layers, &ranked, pool);
-                    if let Some(pr) = profile.as_ref() {
-                        let t0 = std::time::Instant::now();
-                        match d.prefill(layers, &ranked) {
-                            Ok(n) => eprintln!(
-                                "qwen4 cuda: arena prefilled with {n} of {} profiled experts ({} tokens of history) in {:.2}s",
-                                ranked.len(),
-                                pr.tokens,
-                                t0.elapsed().as_secs_f64()
-                            ),
-                            Err(e) => eprintln!("qwen4 cuda: prefill: {e}"),
+                    let t0 = std::time::Instant::now();
+                    match d.prefill(layers, &ranked) {
+                        Ok(n) => {
+                            if let Some(pr) = profile.as_ref() {
+                                eprintln!(
+                                    "qwen4 cuda: arena prefilled with {n} of {} profiled experts ({} tokens of history) in {:.2}s",
+                                    ranked.len(),
+                                    pr.tokens,
+                                    t0.elapsed().as_secs_f64()
+                                );
+                            } else if n > 0 {
+                                eprintln!(
+                                    "qwen4 cuda: arena prefilled with {n} experts (no profile; default layer-balanced fill) in {:.2}s",
+                                    t0.elapsed().as_secs_f64()
+                                );
+                            }
                         }
+                        Err(e) => eprintln!("qwen4 cuda: prefill: {e}"),
                     }
                     d.cpu_bench(layers);
                 }
-                cache_trim(layers, &globals.embed);
+                let spill = d.has_unpinned_spill();
+                if spill {
+                    eprintln!("qwen4 cuda: the experts' file pages stay in the page cache (some are neither on a card nor pinned)");
+                }
+                cache_trim(layers, &globals.embed, !spill);
                 state.cuda = Some(d)
             }
             Err(e) => {
@@ -10407,8 +10813,12 @@ pub struct SpecRound {
 /// A sampled round's draw for one verify row: the row's logits and the drafts accepted before it in this round
 /// (the history past the committed tokens), the token the plain sampler picks there. A draft holds while the draw
 /// equals it, as llama.cpp's `common_sampler_sample_and_accept_n`: every emitted token is a draw of the plain
-/// sampler from the main model's row, so the stream is distributed as the plain decode's.
-pub type SpecPick<'a> = &'a mut dyn FnMut(&[f32], &[u32]) -> u32;
+/// sampler from the main model's row, so the stream is distributed as the plain decode's. A draft that was itself drawn
+/// comes with the shares it was drawn from, and the draw takes them into account (`sampler::sample_beside`): the token
+/// is distributed the same and is the draft more often.
+/// A row cut to its largest values (`sampler::Row::Top`) may not reach as deep as the draw has to: `None`, and the whole
+/// row is asked about.
+pub type SpecPick<'a> = &'a mut dyn FnMut(crate::sampler::Row<'_>, &[u32], Option<(&[(u32, f32)], u32)>) -> Option<u32>;
 
 /// The Qwen3.8-Flash-Next multi-token-prediction head from the sidecar
 /// `<stem>.mtp.cmf`: one hyper-connected hybrid layer (QSA attention, its
@@ -11617,7 +12027,7 @@ fn spec_round_card(
         if let Some(pick) = pick.as_mut() {
             // sampled: the plain sampler's draw at each row, a draft held while the draw is it
             while a < k {
-                let s = pick(&win.floats(a), &drafts[..a]);
+                let s = pick(crate::sampler::Row::Whole(&win.floats(a)), &drafts[..a], None)?;
                 if s != drafts[a] || is_stop(s) {
                     bonus = Some(s);
                     break;

@@ -36,10 +36,16 @@ pub struct SamplerScratch {
     sum_parts: Vec<f32>,
     sparse: Sparse,
     /// Set by `sparse_distribution_into`: the top-p nucleus closed inside
-    /// the candidates (false = the candidate cap cut it short).
+    /// the candidates, or min-p did (false = the candidate cap cut it short).
     sparse_cut: bool,
     /// Draw rows alike one after another ([`near_topk`]): how far below its largest value the last row's k-th lay. 0: off.
     pub near: f32,
+    /// Draw on this thread alone ([`row_alone`]).
+    pub alone: bool,
+    /// [`row_alone`]: the row's penalized values, by id.
+    patch: Vec<(u32, f32)>,
+    /// [`sample_beside`]: what the row's distribution has over the draft's.
+    rest: Sparse,
 }
 
 impl SamplerScratch {
@@ -344,6 +350,9 @@ pub fn sample_with_scratch_pool(
     if config.temperature < 1e-6 {
         // greedy over the penalized logits, no working copy
         return argmax_penalized(logits, config, past_tokens, scratch, pool);
+    }
+    if scratch.alone && row_alone(logits, config, past_tokens, scratch) {
+        return draw_sparse(&scratch.sparse, rng);
     }
     if sparse_ok(config) {
         // The sparse chain: same distribution, a tenth of the passes.
@@ -669,49 +678,300 @@ pub fn sparse_distribution_into(
     // at the k-th place, as the dense chain keeps them.
     let ok = if let Some(&(_, lmax)) = cand.first().filter(|c| c.1.is_finite()) {
         let sum_all = par_sum_exp(pool, src, lmax, t, &mut scratch.sum_parts);
-        // e_i = exp((l_i − l_max)/T); min-p against e_i < min_p (max_prob
-        // is e = 1 over the same denominator); probs e_i / sum_all.
-        let min_p = config.min_p;
-        let mut cum = 0.0f32;
-        let mut cut = false;
-        scratch.sparse_cut = false;
-        for &(id, l) in cand.iter() {
-            if cut {
-                break;
-            }
-            let e = ((l - lmax) / t).exp();
-            if min_p > 0.0 && e < min_p {
-                continue;
-            }
-            let pr = e / sum_all;
-            if pr <= 0.0 {
-                continue;
-            }
-            out.push((id, pr));
-            cum += pr;
-            if config.top_p < 1.0 && config.top_p > 0.0 && cum >= config.top_p {
-                cut = true;
-            }
-        }
+        let (ok, cut) = sparse_cut(&cand, lmax, sum_all, t, config, out);
         scratch.sparse_cut = cut;
-        // renormalise over the survivors and order by id
-        let sum: f32 = out.iter().map(|c| c.1).sum();
-        if sum > 0.0 {
-            for c in out.iter_mut() {
-                c.1 /= sum;
-            }
-            out.sort_unstable_by_key(|c| c.0);
-            true
-        } else {
-            out.clear();
-            false
-        }
+        ok
     } else {
         false
     };
     scratch.cand = cand;
     scratch.probs = probs;
     ok
+}
+
+/// The end of [`sparse_distribution_into`]: min-p and top-p over the candidates (by value descending, the first is
+/// `lmax`) against the whole row's `sum_all`, the survivors by id with probabilities that sum to 1. Whether anything is
+/// left, and whether the row is closed inside the candidates: by the nucleus, or because the last of them fails min-p
+/// already, as every token below it does.
+fn sparse_cut(cand: &[(u32, f32)], lmax: f32, sum_all: f32, t: f32, config: &SamplerConfig, out: &mut Sparse) -> (bool, bool) {
+    // e_i = exp((l_i − l_max)/T); min-p against e_i < min_p (max_prob
+    // is e = 1 over the same denominator); probs e_i / sum_all.
+    let min_p = config.min_p;
+    let mut cum = 0.0f32;
+    let mut cut = false;
+    for &(id, l) in cand.iter() {
+        if cut {
+            break;
+        }
+        let e = ((l - lmax) / t).exp();
+        if min_p > 0.0 && e < min_p {
+            continue;
+        }
+        let pr = e / sum_all;
+        if pr <= 0.0 {
+            continue;
+        }
+        out.push((id, pr));
+        cum += pr;
+        if config.top_p < 1.0 && config.top_p > 0.0 && cum >= config.top_p {
+            cut = true;
+        }
+    }
+    let cut = cut || (min_p > 0.0 && cand.last().is_some_and(|c| ((c.1 - lmax) / t).exp() < min_p));
+    // renormalise over the survivors and order by id
+    let sum: f32 = out.iter().map(|c| c.1).sum();
+    if sum > 0.0 {
+        for c in out.iter_mut() {
+            c.1 /= sum;
+        }
+        out.sort_unstable_by_key(|c| c.0);
+        (true, cut)
+    } else {
+        out.clear();
+        (false, cut)
+    }
+}
+
+/// The values `apply_penalties` changes in `row`, by id.
+fn penalty_patch(row: &[f32], config: &SamplerConfig, past_tokens: &[u32], scratch: &mut SamplerScratch, out: &mut Vec<(u32, f32)>) {
+    out.clear();
+    let epoch = scratch.begin_seen(row.len());
+    let mut first = |id: u32| (id as usize) < row.len() && std::mem::replace(&mut scratch.seen_epoch[id as usize], epoch) != epoch;
+    out.extend(config.suppress_tokens.iter().filter(|&&id| first(id)).map(|&id| (id, f32::NEG_INFINITY)));
+    let (rep, pres) = (config.repetition_penalty, config.presence_penalty);
+    if rep != 1.0 || pres != 0.0 {
+        for &id in past_tokens.iter().filter(|&&id| first(id)) {
+            let mut v = row[id as usize];
+            if rep != 1.0 {
+                v = if v > 0.0 { v / rep } else { v * rep };
+            }
+            if pres != 0.0 {
+                v -= pres;
+            }
+            out.push((id, v));
+        }
+    }
+    out.sort_unstable_by_key(|c| c.0);
+}
+
+/// `src` with the values of `patch` (by id) in their places, to `f` in order, `PIECE` values at a time.
+fn patched(src: &[f32], patch: &[(u32, f32)], mut f: impl FnMut(usize, &[f32])) {
+    const PIECE: usize = 1024;
+    let mut buf = [0.0f32; PIECE];
+    let mut at = 0;
+    for (i, piece) in src.chunks(PIECE).enumerate() {
+        let b = i * PIECE;
+        let n = patch[at..].iter().take_while(|p| (p.0 as usize) < b + piece.len()).count();
+        if n == 0 {
+            f(b, piece);
+            continue;
+        }
+        let v = &mut buf[..piece.len()];
+        v.copy_from_slice(piece);
+        for p in &patch[at..at + n] {
+            v[p.0 as usize - b] = p.1;
+        }
+        at += n;
+        f(b, v);
+    }
+}
+
+/// `a * b + c`, in one rounding where the caller's processor has it (`F`).
+#[inline(always)]
+fn mad<const F: bool>(a: f32, b: f32, c: f32) -> f32 {
+    if F { a.mul_add(b, c) } else { a * b + c }
+}
+
+/// e^x for x in -87..=1 to about an ulp, in a form the compiler makes vectors of.
+#[inline(always)]
+fn exp_lane<const F: bool>(x: f32) -> f32 {
+    const ROUND: f32 = 12_582_912.0; // 1.5 * 2^23: the sum's low bits are the nearest whole number
+    let m = mad::<F>(x, std::f32::consts::LOG2_E, ROUND);
+    let n = m - ROUND;
+    let r = mad::<F>(n, 2.121_944_4e-4, mad::<F>(n, -0.693_359_4, x));
+    let p = mad::<F>(1.987_569_1e-4, r, 1.398_199_9e-3);
+    let p = mad::<F>(p, r, 8.333_452e-3);
+    let p = mad::<F>(p, r, 4.166_579_6e-2);
+    let p = mad::<F>(p, r, 1.666_666_5e-1);
+    let p = mad::<F>(p, r, 0.5);
+    let e = mad::<F>(p, r * r, r) + 1.0;
+    e * f32::from_bits(m.to_bits().wrapping_sub(ROUND.to_bits()).wrapping_add(127) << 23)
+}
+
+/// The values of a row that count, for [`piece_sum`].
+#[derive(Clone, Copy)]
+struct Near {
+    lmax: f32,
+    /// One over the temperature.
+    inv: f32,
+    /// Values below it do not count in the sum, those from `floor` up are candidates.
+    far: f32,
+    floor: f32,
+}
+
+#[inline(always)]
+fn piece_max(v: &[f32], mut max: f32) -> f32 {
+    let mut lanes = [max; 16];
+    let mut chunks = v.chunks_exact(16);
+    for c in &mut chunks {
+        let c: &[f32; 16] = c.try_into().unwrap();
+        for j in 0..16 {
+            lanes[j] = if c[j] > lanes[j] { c[j] } else { lanes[j] };
+        }
+    }
+    for &x in lanes.iter().chain(chunks.remainder()) {
+        max = if x > max { x } else { max };
+    }
+    max
+}
+
+/// Sixteen values of [`piece_sum`]: added to `lanes`; whether one of them is a candidate.
+// (a function and not a closure: a closure would be compiled without the vector instructions of its caller)
+#[inline(always)]
+fn group_sum<const F: bool>(c: &[f32; 16], n: Near, lanes: &mut [f32; 16]) -> bool {
+    let (mut near, mut any) = (false, false);
+    for &l in c {
+        near |= l >= n.far;
+    }
+    if !near {
+        return false;
+    }
+    for j in 0..16 {
+        let l = c[j];
+        any |= l >= n.floor;
+        let e = exp_lane::<F>(if l >= n.far { ((l - n.lmax) * n.inv).max(-87.0) } else { -87.0 });
+        lanes[j] += if l >= n.far { e } else { 0.0 };
+    }
+    any
+}
+
+/// The sum of exp((l - lmax) / t) over a piece of a row that begins at `at`, and its candidates.
+#[inline(always)]
+fn piece_sum<const F: bool>(v: &[f32], at: usize, n: Near, cand: &mut Vec<(u32, f32)>) -> f32 {
+    let mut lanes = [0.0f32; 16];
+    let mut last = [f32::NEG_INFINITY; 16];
+    let chunks = v.chunks_exact(16);
+    let rest = chunks.remainder();
+    last[..rest.len()].copy_from_slice(rest);
+    let mut b = at as u32;
+    for c in chunks {
+        let c: &[f32; 16] = c.try_into().unwrap();
+        if group_sum::<F>(c, n, &mut lanes) {
+            keep(c, b, n.floor, cand);
+        }
+        b += 16;
+    }
+    if !rest.is_empty() && group_sum::<F>(&last, n, &mut lanes) {
+        keep(&last, b, n.floor, cand);
+    }
+    let mut sum = 0.0;
+    for l in lanes {
+        sum += l;
+    }
+    sum
+}
+
+/// The values of `c` from `floor` up, with their ids from `b` on.
+#[inline(never)]
+fn keep(c: &[f32; 16], b: u32, floor: f32, cand: &mut Vec<(u32, f32)>) {
+    cand.extend(c.iter().zip(b..).filter(|&(&l, _)| l >= floor).map(|(&l, id)| (id, l)));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn piece_max_avx2(v: &[f32], max: f32) -> f32 {
+    piece_max(v, max)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn piece_sum_avx2(v: &[f32], at: usize, n: Near, cand: &mut Vec<(u32, f32)>) -> f32 {
+    piece_sum::<true>(v, at, n, cand)
+}
+
+/// The distribution of [`sparse_distribution_into`] into `scratch.sparse`, on this thread alone: the largest value, then in
+/// one pass the sum and the candidates. A round of a fast card wants a few rows of 250k values every ten milliseconds,
+/// and waking a pool for each of that chain's passes took 0.6 ms a row against 0.3 for two passes of vectors here.
+/// The candidates are the same; the whole row's sum differs in its last bits, as that chain's own does with the number
+/// of its threads. `false`: the row or the configuration is for the usual chain.
+fn row_alone(row: &[f32], config: &SamplerConfig, past: &[u32], scratch: &mut SamplerScratch) -> bool {
+    let nucleus = !sparse_ok(config);
+    if nucleus && !nucleus_sparse_ok(config, row.len()) {
+        return false;
+    }
+    let (k, t) = (if nucleus { SPARSE_TOPK_MAX } else { config.top_k as usize }.min(row.len()), config.temperature);
+    let (mut patch, mut cand, mut sparse) = (std::mem::take(&mut scratch.patch), std::mem::take(&mut scratch.cand), std::mem::take(&mut scratch.sparse));
+    penalty_patch(row, config, past, scratch, &mut patch);
+    let ready = row_cut(row, &patch, config, k, t, nucleus, &mut scratch.near, &mut cand, &mut sparse);
+    (scratch.patch, scratch.cand, scratch.sparse) = (patch, cand, sparse);
+    ready
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row_cut(
+    row: &[f32],
+    patch: &[(u32, f32)],
+    cfg: &SamplerConfig,
+    k: usize,
+    t: f32,
+    nucleus: bool,
+    near: &mut f32,
+    cand: &mut Vec<(u32, f32)>,
+    sparse: &mut Sparse,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    let wide = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
+    let mut lmax = f32::NEG_INFINITY;
+    patched(row, patch, |_, v| {
+        #[cfg(target_arch = "x86_64")]
+        if wide {
+            // SAFETY: the processor has both.
+            lmax = unsafe { piece_max_avx2(v, lmax) };
+            return;
+        }
+        lmax = piece_max(v, lmax);
+    });
+    let by_value_desc = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    let mut below = near.max(4.0);
+    while lmax.is_finite() && below < 200.0 {
+        // (250k values 30 t below the largest are 2e-8 of a sum that holds a 1)
+        let floor = lmax - below;
+        let n = Near { lmax, inv: 1.0 / t, far: floor.min(lmax - 30.0 * t), floor };
+        cand.clear();
+        let mut sum = 0.0f64;
+        patched(row, patch, |at, v| {
+            #[cfg(target_arch = "x86_64")]
+            if wide {
+                // SAFETY: as above.
+                sum += unsafe { piece_sum_avx2(v, at, n, cand) } as f64;
+                return;
+            }
+            sum += piece_sum::<{ cfg!(target_arch = "aarch64") }>(v, at, n, cand) as f64;
+        });
+        let whole = cand.len() >= k;
+        if cand.len() > k {
+            let kth = cand.select_nth_unstable_by(k - 1, by_value_desc).1.1;
+            cand.retain(|c| c.1 >= kth);
+            // (a row of ties: the usual chain, as `near_topk` leaves it to `par_topk`)
+            if cand.len() >= k * 4 + 64 {
+                return false;
+            }
+        }
+        cand.sort_unstable_by(by_value_desc);
+        sparse.clear();
+        // fewer than k: all there is above the floor, so a nucleus that closes among them is the one of the top k
+        let (ok, closed) = sparse_cut(cand, lmax, sum as f32, t, cfg, sparse);
+        if closed || whole {
+            // where the next row begins: as deep as this one had to go and a little more
+            let low = sparse.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
+            let top = sparse.iter().map(|c| c.1).fold(0.0, f32::max);
+            let need = if closed && low > 0.0 { t * (top / low).ln() } else { lmax - cand[cand.len() - 1].1 };
+            *near = (1.1 * need + 0.25).max(0.9 * below);
+            return ok && (closed || !nucleus);
+        }
+        below *= 1.6;
+    }
+    false
 }
 
 /// The k largest of `src` as `(id, value)` sorted by value descending,
@@ -989,6 +1249,86 @@ pub fn spec_accept_or_correct_sparse(
         c.1 /= total;
     }
     Some(draw_sparse(res, rng))
+}
+
+/// The plain sampler's draw at a row beside a draft `d` that was itself drawn from the shares `q` (sorted by id): `d`
+/// with the chance min(1, p / q), otherwise a draw from what the sampler's own distribution `p` has over `q`. Whatever
+/// `q` is, the token is distributed as `p` (Leviathan et al. 2023), and it is `d` more often than a draw made without
+/// looking at it. A configuration without a sparse distribution takes that plain draw, which is right as well.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_beside(
+    logits: &[f32],
+    config: &SamplerConfig,
+    past_tokens: &[u32],
+    q: &[(u32, f32)],
+    d: u32,
+    rng: &mut SplitMix64,
+    scratch: &mut SamplerScratch,
+    pool: Option<&crate::pool::Pool>,
+) -> u32 {
+    let ready = config.temperature >= 1e-6
+        && (scratch.alone && row_alone(logits, config, past_tokens, scratch)
+            || sparse_ok(config) && {
+                let mut sp = std::mem::take(&mut scratch.sparse);
+                let ok = sparse_distribution_into(logits, config, past_tokens, scratch, pool, &mut sp);
+                scratch.sparse = sp;
+                ok
+            });
+    if !ready {
+        return sample_with_scratch_pool(logits, config, past_tokens, rng, scratch, pool);
+    }
+    let mut rest = std::mem::take(&mut scratch.rest);
+    let t = spec_accept_or_correct_sparse(&scratch.sparse, q, d, rng, &mut rest).unwrap_or(d);
+    scratch.rest = rest;
+    t
+}
+
+/// A row of logits as a draw gets it.
+pub enum Row<'a> {
+    Whole(&'a [f32]),
+    /// Its values from some depth up with their ids, without those the request bars; the largest; and the sum of
+    /// exp((x - largest) / t) over all but the barred ones ([`sample_top`]).
+    Top { cand: &'a mut Vec<(u32, f32)>, lmax: f32, sum: f32 },
+}
+
+/// Whether the draws of `config` need of a row only what [`Row::Top`] holds: a real temperature with a top-k or a
+/// nucleus, and no penalty that changes the values with the text.
+pub fn cuts_rows(config: &SamplerConfig) -> bool {
+    config.repetition_penalty == 1.0
+        && config.presence_penalty == 0.0
+        && config.temperature >= 1e-2
+        && (sparse_ok(config) || nucleus_sparse_ok(config, usize::MAX))
+}
+
+/// The draw of [`sample_with_scratch_pool`], or beside a draft that of [`sample_beside`], from a row's largest values
+/// ([`Row::Top`]). `None`, and nothing drawn: the cut of `config` lies deeper than they reach.
+pub fn sample_top(
+    cand: &mut Vec<(u32, f32)>,
+    lmax: f32,
+    sum: f32,
+    config: &SamplerConfig,
+    beside: Option<(&[(u32, f32)], u32)>,
+    rng: &mut SplitMix64,
+    scratch: &mut SamplerScratch,
+) -> Option<u32> {
+    let nucleus = !sparse_ok(config);
+    let k = if nucleus { SPARSE_TOPK_MAX } else { config.top_k as usize };
+    let whole = cand.len() >= k;
+    cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    if cand.len() > k {
+        let kth = cand[k - 1].1;
+        cand.truncate(k + cand[k..].iter().take_while(|c| c.1 >= kth).count());
+    }
+    scratch.sparse.clear();
+    let (ok, closed) = sparse_cut(cand, lmax, sum, config.temperature, config, &mut scratch.sparse);
+    if !ok || !(closed || whole && !nucleus) {
+        return None;
+    }
+    let Some((q, d)) = beside else { return Some(draw_sparse(&scratch.sparse, rng)) };
+    let mut rest = std::mem::take(&mut scratch.rest);
+    let t = spec_accept_or_correct_sparse(&scratch.sparse, q, d, rng, &mut rest).unwrap_or(d);
+    scratch.rest = rest;
+    Some(t)
 }
 
 /// The distribution the sampler would draw from — the whole chain minus
@@ -1472,6 +1812,63 @@ fn categorical_sample(probs: &[f32], r: f32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    /// Draws from a row's largest values and its sum are those from the row, whatever the cut, and a row whose cut lies
+    /// deeper than the values reach is given back undrawn.
+    #[test]
+    fn a_draw_from_the_largest_values_is_the_draw_from_the_row() {
+        use super::*;
+        let mut rng = SplitMix64::new(11);
+        let (mut near, mut far) = (0, 0);
+        for round in 0..60u64 {
+            let wide = [3.0, 8.0, 20.0][round as usize % 3];
+            let row: Vec<f32> = (0..20_000).map(|_| (rng.next_f32().max(1e-9).ln() * -wide).sqrt() * 2.0).collect();
+            let barred = [argmax(&row) + 1, 77];
+            for (top_k, top_p, min_p) in [(20, 0.95, 0.0), (0, 0.9, 0.0), (50, 1.0, 0.05), (0, 0.8, 0.1)] {
+                let cfg = SamplerConfig {
+                    temperature: 0.6,
+                    top_k,
+                    top_p,
+                    min_p,
+                    repetition_penalty: 1.0,
+                    presence_penalty: 0.0,
+                    suppress_tokens: barred.to_vec(),
+                    ..Default::default()
+                };
+                assert!(cuts_rows(&cfg));
+                let ok = |id: usize| !barred.contains(&(id as u32));
+                let lmax = row.iter().enumerate().filter(|c| ok(c.0)).fold(f32::NEG_INFINITY, |m, c| m.max(*c.1));
+                let sum = row.iter().enumerate().filter(|c| ok(c.0)).map(|c| ((*c.1 - lmax) as f64 / 0.6).exp()).sum::<f64>() as f32;
+                let mut cand: Vec<(u32, f32)> =
+                    row.iter().enumerate().filter(|c| ok(c.0) && *c.1 >= lmax - 8.0 * 0.6).map(|(i, &v)| (i as u32, v)).collect();
+                let q: Sparse = vec![(3, 0.25), (argmax(&row), 0.75)];
+                for beside in [None, Some((&q[..], 3))] {
+                    let (mut a, mut b) = (SplitMix64::new(round), SplitMix64::new(round));
+                    let (mut sa, mut sb) = (SamplerScratch::default(), SamplerScratch::default());
+                    let was = a.clone().next_u64();
+                    match sample_top(&mut cand.clone(), lmax, sum, &cfg, beside, &mut a, &mut sa) {
+                        None => {
+                            assert_eq!(a.next_u64(), was, "a row given back has drawn nothing");
+                            far += 1;
+                        }
+                        Some(t) => {
+                            let want = match beside {
+                                None => sample_with_scratch_pool(&row, &cfg, &[], &mut b, &mut sb, None),
+                                Some((q, d)) => {
+                                    sb.alone = true;
+                                    sample_beside(&row, &cfg, &[], q, d, &mut b, &mut sb, None)
+                                }
+                            };
+                            assert_eq!(t, want, "round {round} {cfg:?}");
+                            near += 1;
+                        }
+                    }
+                }
+                cand.clear();
+            }
+        }
+        assert!(near > 100 && far > 0, "{near} drawn, {far} given back");
+    }
+
     #[test]
     fn the_quick_choice_of_the_largest_is_the_slow_one() {
         let pool = crate::pool::Pool::new(3);
@@ -1545,6 +1942,81 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn exp_lane_is_the_exponential() {
+        for i in 0..=88_000 {
+            let x = 1.0 - i as f32 * 1e-3;
+            let (a, b) = (exp_lane::<{ cfg!(target_arch = "aarch64") }>(x), x.exp());
+            assert!((a - b).abs() <= 3e-7 * b, "{x}: {a} against {b}");
+        }
+    }
+
+    /// A candidate far below the largest value at a low temperature: its share is nothing, not a wrapped exponent.
+    #[test]
+    fn a_row_alone_at_a_low_temperature() {
+        let mut row = vec![0.0f32; 1000];
+        (row[0], row[1], row[2]) = (10.0, 9.98, 7.0);
+        for (temperature, near) in [(0.01, 0.0), (0.03, 20.0), (0.2, 60.0)] {
+            let cfg = SamplerConfig { temperature, top_k: 2, top_p: 0.7, repetition_penalty: 1.0, ..Default::default() };
+            for seed in 0..200 {
+                let (mut a, mut b) = (SplitMix64::new(seed), SplitMix64::new(seed));
+                let want = sample_with_scratch_pool(&row, &cfg, &[], &mut a, &mut SamplerScratch::default(), None);
+                let got = sample_with_scratch_pool(&row, &cfg, &[], &mut b, &mut SamplerScratch { alone: true, near, ..Default::default() }, None);
+                assert_eq!(want, got, "temperature {temperature}, seed {seed}");
+            }
+        }
+    }
+
+    /// One thread's two passes over a row draw what the usual chain draws, whatever the configuration: the same tokens of
+    /// a seed, and the generator left in the same place.
+    #[test]
+    fn a_row_alone_draws_the_same_tokens() {
+        let n = 100_003;
+        let pool = crate::pool::Pool::new(5);
+        let mut g = SplitMix64::new(11);
+        let rows: Vec<Vec<f32>> = (0..7)
+            .map(|r| {
+                let mut v: Vec<f32> = (0..n).map(|_| (0..4).map(|_| g.next_f32()).sum::<f32>() * 5.0 - 10.0).collect();
+                // sharp rows, soft rows, a tie, a flat row, a row of -inf
+                (0..40).for_each(|i| v[(i * 2477 + r) % n] = 14.0 - i as f32 * [0.1, 0.4, 2.0][r % 3]);
+                match r {
+                    4 => (0..9).for_each(|i| v[i * 11_000] = 14.5),
+                    5 => v.fill(1.0),
+                    6 => v.fill(f32::NEG_INFINITY),
+                    _ => {}
+                }
+                v
+            })
+            .collect();
+        let base = SamplerConfig { temperature: 0.7, top_p: 0.95, top_k: 0, repetition_penalty: 1.0, ..Default::default() };
+        let configs = [
+            base.clone(),
+            SamplerConfig { suppress_tokens: vec![2477, 99_999_999], ..base.clone() },
+            SamplerConfig { top_k: 20, top_p: 0.8, presence_penalty: 1.5, ..base.clone() },
+            SamplerConfig { top_k: 40, min_p: 0.05, repetition_penalty: 1.1, presence_penalty: 0.3, suppress_tokens: vec![0, 4954], ..base.clone() },
+            SamplerConfig { temperature: 0.0, presence_penalty: 1.0, ..base.clone() },
+            SamplerConfig { temperature: 0.01, top_k: 2, top_p: 0.7, ..base.clone() },
+            SamplerConfig { temperature: 0.1, ..base.clone() },
+            SamplerConfig { temperature: 3.0, top_k: 200, top_p: 1.0, ..base.clone() },
+        ];
+        let past: Vec<u32> = (0..60).map(|i| (i * 2477 % n) as u32).chain([0, 0, 11_000, 5_000_000]).collect();
+        for (c, cfg) in configs.iter().enumerate() {
+            for seed in 0..30 {
+                let (mut a, mut b) = (SplitMix64::new(seed), SplitMix64::new(seed));
+                let (mut sa, mut sb) = (SamplerScratch::default(), SamplerScratch { alone: true, ..Default::default() });
+                for (r, row) in rows.iter().enumerate() {
+                    let past = &past[..past.len() - r];
+                    let want = sample_with_scratch_pool(row, cfg, past, &mut a, &mut sa, Some(&pool));
+                    let got = sample_with_scratch_pool(row, cfg, past, &mut b, &mut sb, Some(&pool));
+                    assert_eq!(want, got, "config {c}, seed {seed}, row {r}");
+                    let sharp = r == 1 || r == 2;
+                    assert!(!sharp || row_alone(row, cfg, past, &mut sb) == (c != 4), "config {c}, row {r}: left to the chain");
+                }
+                assert_eq!(a.next_u64(), b.next_u64());
+            }
+        }
+    }
 
     #[test]
     fn test_argmax() {
@@ -2133,6 +2605,36 @@ mod tests {
         for (i, &h) in hits.iter().enumerate() {
             assert!(h > 700, "index {i} sampled only {h}/4000 — biased RNG");
         }
+    }
+
+    /// A draw beside a drawn draft has the plain sampler's distribution, whatever the draft came from.
+    #[test]
+    fn a_draw_beside_a_drawn_draft_keeps_the_distribution() {
+        let logits: Vec<f32> = (0..24).map(|i| 3.0 * (i as f32 * 0.61).sin()).collect();
+        let config = SamplerConfig { temperature: 0.8, top_p: 0.95, top_k: 12, repetition_penalty: 1.0, ..Default::default() };
+        // the draft's shares: some of the row's likely ids, one id the sampler never takes
+        let never = (0..24u32).min_by(|&a, &b| logits[a as usize].total_cmp(&logits[b as usize])).unwrap();
+        let mut q: Vec<(u32, f32)> = (0..24u32).filter(|i| i % 3 == 0 && *i != never).map(|i| (i, 1.0 + i as f32)).chain([(never, 9.0)]).collect();
+        q.sort_by_key(|e| e.0);
+        let all: f32 = q.iter().map(|e| e.1).sum();
+        q.iter_mut().for_each(|e| e.1 /= all);
+        const N: usize = 60_000;
+        let (mut plain, mut beside, mut kept) = ([0f64; 24], [0f64; 24], 0usize);
+        let (mut rng, mut scratch) = (SplitMix64::new(11), SamplerScratch::default());
+        for _ in 0..N {
+            plain[sample_with_scratch_pool(&logits, &config, &[], &mut rng, &mut scratch, None) as usize] += 1.0;
+            let d = draw_sparse(&q, &mut rng);
+            let t = sample_beside(&logits, &config, &[], &q, d, &mut rng, &mut scratch, None);
+            beside[t as usize] += 1.0;
+            kept += usize::from(t == d);
+        }
+        for i in 0..24 {
+            // five standard deviations of the difference of two counts
+            let far = 5.0 * (plain[i] + beside[i] + 1.0).sqrt();
+            assert!((plain[i] - beside[i]).abs() <= far, "id {i}: {} plain draws, {} beside a draft", plain[i], beside[i]);
+        }
+        assert_eq!(beside[never as usize], 0.0);
+        assert!(kept > N / 20, "a draft held {kept} times of {N}");
     }
 
     #[test]
