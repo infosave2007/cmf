@@ -3194,6 +3194,10 @@ struct Arena {
     mate: Option<Mate>,
     /// Experts of the layers from this index on (the MTP head's) are never evicted.
     sticky_from: u32,
+    /// How often each (layer, expert) was picked by the chunk of a prompt that runs as pass `.1`, and the experts a layer.
+    asked: (Vec<u32>, u64, usize),
+    /// A pass comes to a layer once (a looped stack comes again).
+    once: bool,
     /// Slots whose expert a refill chose for the request: evicted only when nothing else can be.
     prot: Vec<bool>,
     /// How often each (layer, expert) was picked since the sequence began, while `hist_on`
@@ -3896,6 +3900,27 @@ impl Arena {
         self.admit_layer_on(li, order, experts, d, c, c.stream, slot_of)
     }
 
+    /// The picks of layer `li` in a chunk of a prompt, by expert: those of the layers it is through with leave first, the least
+    /// picked before the others (`CMF_QWEN_PROMPT_LEAVE=0`: by their last use, as in an answer).
+    fn asked_by(&mut self, li: usize, lists: &[Vec<u32>]) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !self.once || !*ON.get_or_init(|| env_default_on("CMF_QWEN_PROMPT_LEAVE")) {
+            return;
+        }
+        let (each, pass) = (lists.len(), self.pass);
+        let (counts, at, ne) = &mut self.asked;
+        if *at != pass || *ne != each {
+            counts.clear();
+            (*at, *ne) = (pass, each);
+        }
+        if counts.len() < (li + 1) * each {
+            counts.resize((li + 1) * each, 0);
+        }
+        for (c, l) in counts[li * each..].iter_mut().zip(lists) {
+            *c = l.len() as u32;
+        }
+    }
+
     /// The slots of the layer's experts `order` into `slot_of`, uploading the
     /// absent ones. Pinned transfers go on `stream` so callers can overlap DMA with compute.
     fn admit_layer_on(&mut self, li: usize, order: &[usize], experts: &[DenseFfn], d: &Dims, c: &Ctx, stream: cs::CUstream, slot_of: &mut [u64]) -> Res<()> {
@@ -3927,7 +3952,9 @@ impl Arena {
         let mut need = miss.len() - slots.len();
         while need > 0 {
             let Some((s, key, last)) = self.spare.pop() else { break };
-            if self.key[s as usize] != key || self.last[s as usize] != last || !self.evictable(key) {
+            // (a looped stack comes to a layer again within a pass: what it has just found there stays)
+            let here = (key >> 16) as usize == li && last == pass;
+            if here || self.key[s as usize] != key || self.last[s as usize] != last || !self.evictable(key) {
                 continue;
             }
             self.map.remove(&key);
@@ -3938,6 +3965,8 @@ impl Arena {
         }
         if need > 0 {
             let (nl, lu) = (self.nl, li as u64);
+            // a prompt comes to its layers once a chunk
+            let through = self.asked.1 == pass;
             let mut cand: Vec<(u64, u32)> = Vec::with_capacity(self.n);
             // the experts a refill chose for the request (`prot`) go last
             for allow_prot in [false, true] {
@@ -3955,7 +3984,14 @@ impl Arena {
                     let age = if j <= lu { pass - lp } else { (pass - lp).saturating_sub(1) };
                     let dist = if j > lu { j - lu } else { nl - lu + j };
                     let raw_sc = age * nl + dist;
-                    let sc = if self.lfu_on { (raw_sc << 4) / (self.lfu.est(key) as u64 + 1) } else { raw_sc };
+                    let sc = if through && j < lu {
+                        let picked = self.asked.0.get(j as usize * self.asked.2 + (key & 0xffff) as usize).copied().unwrap_or(0);
+                        u64::MAX - u64::from(picked)
+                    } else if self.lfu_on {
+                        (raw_sc << 4) / (self.lfu.est(key) as u64 + 1)
+                    } else {
+                        raw_sc
+                    };
                     cand.push((sc, s as u32));
                 }
                 if cand.len() >= need {
@@ -6270,6 +6306,8 @@ impl Seg {
             pins: None,
             mate: None,
             sticky_from: u32::MAX,
+            asked: (Vec::new(), u64::MAX, 0),
+            once: lp.is_none(),
             prot: vec![false; slots],
             hist: vec![0; layers.len() * ne],
             hist_ne: ne,
@@ -7843,6 +7881,11 @@ impl Dev {
     /// The block drafter's drafts a round, 0 without one.
     pub(crate) fn flash_len(&self) -> usize {
         self.last().flash.as_ref().map_or(0, |f| f.block - 1)
+    }
+
+    /// Whether experts come and go: the cards do not hold all of them.
+    pub(crate) fn partly(&mut self) -> bool {
+        self.segs.iter_mut().any(|s| !s.layers.iter().all(|l| l.moe.all_tubes) && !s.arena.whole())
     }
 
     /// Up to `kmax` drafts of the block drafter after `anchor` (the token at `pos`, its embedding row `emb`) and each
@@ -10886,6 +10929,7 @@ impl Core {
                 lists[e as usize].push(i as u32);
             }
         }
+        arena.asked_by(li, &lists);
         let mut order: Vec<usize> = (0..lw.ne).filter(|&e| !lists[e].is_empty()).collect();
         order.sort_by(|&x, &y| lists[y].len().cmp(&lists[x].len()).then(x.cmp(&y)));
         let mut slot_of = vec![0u64; lw.ne];
@@ -10895,7 +10939,6 @@ impl Core {
         let overlap = prompt_overlap_on()
             && per > 0
             && !xg_check()
-            && self.xf_terms(n) > 0
             && !arena.zc_full
             && !arena.whole()
             && li < arena.main_layers();
@@ -13031,6 +13074,7 @@ impl Seg {
                     }
                 }
                 order.sort_unstable_by(|&a, &b| lists[b].len().cmp(&lists[a].len()));
+                arena.asked_by(li, &lists);
                 let mut slot_of = vec![0u64; lw.moe.ne];
                 let per = k.xg_per(&lw.moe, arena.slot, n.min(k.n_cap)).min(k.n_cap);
                 let io = GroupedIo {
@@ -13040,7 +13084,7 @@ impl Seg {
                     wts: p_wts,
                     inject_hyper_iw: Some((p_hyper, p_iw)),
                 };
-                let overlap = !xg_check() && tm > 0;
+                let overlap = !xg_check() && prompt_overlap_on();
                 let mut ran_ov = false;
                 if overlap {
                     let mut hit_order: Vec<usize> = Vec::with_capacity(order.len());

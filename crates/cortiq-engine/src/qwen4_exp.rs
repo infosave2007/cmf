@@ -5826,6 +5826,8 @@ fn cuda_spec_round(
     let mut drawn: Vec<crate::sampler::Sparse> = Vec::new();
     let race = state.cuda.as_ref().is_some_and(|d| d.flash_len() > 0 && d.has_mtp() && !d.flash_behind()) && !draft_trace();
     let asked = !race || (drafts.is_empty() && budget > 0 && state.cuda_race.asks(next_pos));
+    // the block alone where experts come and go: a further draft brings experts of its own, and its price is the machine's
+    let priced = !race && dflash_keep_env().is_none() && state.cuda.as_mut().is_some_and(|d| d.flash_len() > 0 && !d.flash_behind() && d.partly()) && !draft_trace();
     if race && let Some(dev) = state.cuda.as_mut() {
         dev.flash_rest(!asked);
     }
@@ -5865,6 +5867,8 @@ fn cuda_spec_round(
                 let keep = if race {
                     let head = state.mtp.as_ref().map_or(1, |h| h.k).min(depth.held.len());
                     state.cuda_race.block(&conf, &depth.held()[..head])
+                } else if priced {
+                    state.cuda_race.block(&conf, &[])
                 } else {
                     flash_keep(&conf)
                 };
@@ -6057,7 +6061,7 @@ fn cuda_spec_round(
             state.token_history.extend_from_slice(&ids[..a + 1]);
             state.pos = next_pos + a + 1;
             state.cuda = Some(dev);
-            if race && !copied {
+            if (race || priced && block) && !copied {
                 let ms = |t: std::time::Duration| t.as_secs_f64() * 1e3;
                 state.cuda_race.note(block, k, ms(t_draft), ms(t_round.elapsed()));
             }
@@ -6817,12 +6821,18 @@ fn flash_parts(globals: &Globals, layers: &[Layer], head: bool) -> Option<crate:
     }
 }
 
+/// `CMF_QWEN_DFLASH_KEEP`, where it is set.
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+fn dflash_keep_env() -> Option<f32> {
+    static V: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_QWEN_DFLASH_KEEP").ok().and_then(|v| v.trim().parse().ok()))
+}
+
 /// How many of a block's drafts a round verifies: those whose chance to stand with all before them (the product of the
 /// selector's shares) is at least `CMF_QWEN_DFLASH_KEEP`, one at the least.
 #[cfg(any(feature = "cuda", feature = "gpu"))]
 fn flash_keep(conf: &[f32]) -> usize {
-    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    let keep = *V.get_or_init(|| std::env::var("CMF_QWEN_DFLASH_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.4));
+    let keep = dflash_keep_env().unwrap_or(0.4);
     let mut p = 1f32;
     conf.iter().take_while(|&&c| { p *= c; p >= keep }).count().max(1).min(conf.len())
 }
