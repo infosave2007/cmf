@@ -6,7 +6,7 @@
 //! [`extract_lfm`]):
 //!
 //! * **Hermes / Qwen**: `<tool_call>{"name": …, "arguments": {…}}</tool_call>`,
-//!   Nanbeige's XML body inside the same wrapper
+//!   the XML body of Qwen and Nanbeige inside the same wrapper, its values typed by the tool's schema
 //!   (`<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>`),
 //!   and the key/value body of Spark-X2.5 (GLM lineage):
 //!   `<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`.
@@ -871,10 +871,10 @@ fn extract_hermes(text: &str, tools: &[Value], open: &str, close: &str) -> (Stri
         let body = rest[i + open.len()..i + open.len() + j].trim();
         let block_end = i + open.len() + j + close.len();
         // Two trained grammars share the wrapper: the JSON object, and
-        // Nanbeige's XML `<function=name><parameter=k>v...`.
+        // the XML of Qwen and Nanbeige, `<function=name><parameter=k>v...`.
         let parsed = serde_json::from_str::<Value>(body)
             .ok()
-            .or_else(|| parse_nanbeige_function(body))
+            .or_else(|| parse_function_xml(body, tools))
             .or_else(|| parse_atem_call(body, tools))
             .or_else(|| parse_arg_key_call(body, tools));
         match parsed {
@@ -984,11 +984,22 @@ fn parse_atem_call(body: &str, tools: &[Value]) -> Option<Value> {
     (!name.is_empty()).then(|| serde_json::json!({"name": name, "arguments": args}))
 }
 
-/// Nanbeige's XML tool grammar, normalised to the JSON shape:
+/// The type a tool declares for a parameter: `type`, or the types of its `anyOf` / `oneOf` branches as a list.
+fn declared_type(prop: &Value) -> Option<Value> {
+    prop.get("type").cloned().or_else(|| {
+        let branches = ["anyOf", "oneOf"].iter().find_map(|k| prop.get(k)?.as_array())?;
+        let types: Option<Vec<Value>> = branches.iter().map(|b| b.get("type").cloned()).collect();
+        types.map(Value::Array)
+    })
+}
+
+/// The XML tool grammar of Qwen and Nanbeige, normalised to the JSON shape:
 /// `<function=NAME>\n<parameter=K>\nV\n</parameter>...</function>`.
 /// Parameter values keep inner newlines; the single newline the grammar
-/// puts around a value is trimmed.
-fn parse_nanbeige_function(body: &str) -> Option<Value> {
+/// puts around a value is trimmed. The template writes a string as it is and
+/// anything else through `tojson`, so a value takes the type the tool
+/// declares; without a declared type it stays a string.
+fn parse_function_xml(body: &str, tools: &[Value]) -> Option<Value> {
     let t = body.trim();
     let name_start = t.find("<function=")? + "<function=".len();
     let name_end = t[name_start..].find(['>', '\n'])? + name_start;
@@ -996,6 +1007,13 @@ fn parse_nanbeige_function(body: &str) -> Option<Value> {
     if name.is_empty() {
         return None;
     }
+    let props = tools
+        .iter()
+        .filter_map(|tool| tool.get("function").or(Some(tool)))
+        .find(|f| f.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+        .and_then(|f| f.get("parameters"))
+        .map(schema_properties)
+        .unwrap_or_default();
     let mut args = Map::new();
     let mut rest = &t[name_end..];
     while let Some(ps) = rest.find("<parameter=") {
@@ -1007,7 +1025,11 @@ fn parse_nanbeige_function(body: &str) -> Option<Value> {
         let raw = &rest[val_start..val_end];
         let val = raw.strip_prefix('\n').unwrap_or(raw);
         let val = val.strip_suffix('\n').unwrap_or(val);
-        args.insert(key, Value::String(val.to_string()));
+        let val = match props.get(&key).and_then(declared_type) {
+            Some(ty) => typed_value(val.to_string(), Some(&ty)),
+            None => Value::String(val.to_string()),
+        };
+        args.insert(key, val);
         rest = &rest[val_end + "</parameter>".len()..];
     }
     Some(serde_json::json!({"name": name, "arguments": args}))
@@ -2094,6 +2116,19 @@ mod tests {
         );
         assert_eq!(calls.len(), 1);
         assert_eq!(args(&calls[0])["city"], "New\nYork");
+    }
+
+    /// Qwen's XML call: an array, a number or an object leaves as such when the tool declares it, a string stays as written.
+    #[test]
+    fn function_xml_values_take_the_declared_types() {
+        let tools = vec![serde_json::json!({"type": "function", "function": {"name": "Click", "parameters": {"type": "object", "properties": {
+            "point": {"type": "array", "items": {"type": "number"}}, "repeat": {"type": "integer"}, "hold": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+            "note": {"type": "string"}, "label": {"anyOf": [{"type": "string"}, {"type": "null"}]}, "free": {"description": "no type"}}}}})];
+        let p = |k: &str, v: &str| format!("<parameter={k}>\n{v}\n</parameter>\n");
+        let body = [p("point", "[798, 710]"), p("repeat", "2"), p("hold", "true"), p("note", "42"), p("label", "[1]"), p("free", "7"), p("other", "8")].concat();
+        let (plain, calls) = extract_tool_calls(&format!("<tool_call>\n<function=Click>\n{body}</function>\n</tool_call>"), Some(&tools));
+        assert_eq!((plain.as_str(), calls.len()), ("", 1));
+        assert_eq!(args(&calls[0]), serde_json::json!({"point": [798, 710], "repeat": 2, "hold": true, "note": "42", "label": "[1]", "free": "7", "other": "8"}));
     }
 
     /// Muse Glimmer: each call its own block, values typed by the schema,
