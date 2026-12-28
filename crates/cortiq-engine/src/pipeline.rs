@@ -286,8 +286,8 @@ pub struct Pipeline {
     clover_pen: clover::Penalties,
     pub qwen4_exp: Option<
         Box<(
-            crate::qwen4_exp::Globals,
-            Vec<crate::qwen4_exp::Layer>,
+            std::sync::Arc<crate::qwen4_exp::Globals>,
+            std::sync::Arc<Vec<crate::qwen4_exp::Layer>>,
             crate::qwen4_exp::Cfg,
             crate::qwen4_exp::State,
         )>,
@@ -1062,6 +1062,25 @@ pub struct DenseMoeFfn {
     pub post_norm_2: Vec<f32>,
 }
 
+/// A layer's counters, borrowed as a `RefCell`'s: the slots of a server may share the layer (`qwen4_exp::load_shared`), so
+/// the borrow is a lock.
+#[derive(Debug, Default)]
+pub struct Tally<T>(std::sync::RwLock<T>);
+
+impl<T> Tally<T> {
+    pub fn new(v: T) -> Self {
+        Self(std::sync::RwLock::new(v))
+    }
+
+    pub fn borrow(&self) -> std::sync::RwLockReadGuard<'_, T> {
+        self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn borrow_mut(&self) -> std::sync::RwLockWriteGuard<'_, T> {
+        self.0.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 pub struct MoeFfn {
     /// Router `mlp.gate.weight` [num_experts, hidden].
     pub router: QTensor,
@@ -1095,21 +1114,21 @@ pub struct MoeFfn {
     pub shared: Option<(DenseFfn, Option<QTensor>)>,
     /// Expert-selection counters (truncated Fisher B-field of claim 12:
     /// routing frequency during calibration). Filled by every forward,
-    /// read by the CLI via CMF_MOE_STATS. RefCell: decode is single-threaded.
-    pub stats: std::cell::RefCell<Vec<u64>>,
+    /// read by the CLI via CMF_MOE_STATS.
+    pub stats: Tally<Vec<u64>>,
     /// Per-CHANNEL sum of squares of this FFN's input, accumulated over a
     /// calibration run (`CMF_RMS_TRACE`). These are the RMS activation
     /// traces AWNP needs: raw weight magnitude says every channel matters
     /// equally, and the question AWNP asks is whether the ACTIVATIONS
     /// disagree. Off unless the env var is set — an f64 add per channel
     /// per token is cheap, but not free.
-    pub act_sq: std::cell::RefCell<Vec<f64>>,
+    pub act_sq: Tally<Vec<f64>>,
     /// Raw FFN-input rows captured for the layers named by `CMF_ACT_DUMP`
     /// (`"9,19"`). AWNP is nullspace PROJECTION: after dropping channels the
     /// survivors are refitted to absorb what was removed, and how much they
     /// can absorb depends on the activation COVARIANCE, not on per-channel
     /// RMS. Per-channel numbers can only bound the cost from above.
-    pub act_rows: std::cell::RefCell<Vec<f32>>,
+    pub act_rows: Tally<Vec<f32>>,
     /// Task mask over routed experts (DTG-MA over MoE, claim-12 B-field
     /// applied): `false` experts are excluded from selection, the
     /// softmax renormalizes over the allowed set. Built by the loader
@@ -9925,6 +9944,10 @@ impl Pipeline {
                     || c.presence_penalty != 0.0
                     || (!c.suppress_tokens.is_empty() && !crate::gpu::cuda_active())
             };
+            // without drafts a round still serves a conversation beside others on a CUDA card: its row comes back as the few
+            // values a draw needs, not as a whole row for the host's threads
+            #[cfg(feature = "gpu")]
+            let q4_drafts = std::env::var("CMF_QWEN_MTP").as_deref() != Ok("0");
             #[cfg(feature = "gpu")]
             if self.speculative
                 && self.qwen4_exp.is_some()
@@ -9935,7 +9958,7 @@ impl Pipeline {
                         && self.dash.as_ref().is_none_or(|d| d.guard.is_none())))
                 && generated + 1 < max_tokens
                 && next_pos > 0
-                && std::env::var("CMF_QWEN_MTP").as_deref() != Ok("0")
+                && (q4_drafts || self.qwen4_exp.as_ref().is_some_and(|b| b.3.beside_others()))
             {
                 let ignore_eos = self.ignore_eos;
                 let tok = &self.tokenizer;
@@ -9972,7 +9995,7 @@ impl Pipeline {
                 let r = match &mut self.qwen4_exp {
                     Some(b) => {
                         // a copy frame drafts no further than the request goes
-                        b.3.set_draft_budget(max_tokens - generated - 1);
+                        b.3.set_draft_budget(if q4_drafts { max_tokens - generated - 1 } else { 0 });
                         b.3.set_draft_draw(q4_pick.then_some(scfg.temperature), scfg.seed.is_some());
                         #[cfg(feature = "cuda")]
                         b.3.set_top_ask((q4_pick && sampler::cuts_rows(scfg)).then_some(scfg.temperature), &scfg.suppress_tokens);
@@ -31535,9 +31558,9 @@ mod tests {
             routed_scaling: 1.0,
             route_tau: None,
             shared: Some((shared, None)),
-            stats: std::cell::RefCell::new(Vec::new()),
-            act_sq: std::cell::RefCell::new(Vec::new()),
-            act_rows: std::cell::RefCell::new(Vec::new()),
+            stats: crate::pipeline::Tally::new(Vec::new()),
+            act_sq: crate::pipeline::Tally::new(Vec::new()),
+            act_rows: crate::pipeline::Tally::new(Vec::new()),
             mask: None,
             per_expert_scale: None,
             router_input_norm: false,
@@ -31598,9 +31621,9 @@ mod tests {
                         routed_scaling: 1.0,
                         route_tau: None,
                         shared: None,
-                        stats: std::cell::RefCell::new(Vec::new()),
-                        act_sq: std::cell::RefCell::new(Vec::new()),
-                        act_rows: std::cell::RefCell::new(Vec::new()),
+                        stats: crate::pipeline::Tally::new(Vec::new()),
+                        act_sq: crate::pipeline::Tally::new(Vec::new()),
+                        act_rows: crate::pipeline::Tally::new(Vec::new()),
                         mask: None,
                         per_expert_scale: None,
                         router_input_norm: false,
@@ -32892,9 +32915,9 @@ mod tests {
             routed_scaling: 2.5,
             route_tau: None,
             shared: None,
-            stats: std::cell::RefCell::new(Vec::new()),
-            act_sq: std::cell::RefCell::new(Vec::new()),
-            act_rows: std::cell::RefCell::new(Vec::new()),
+            stats: crate::pipeline::Tally::new(Vec::new()),
+            act_sq: crate::pipeline::Tally::new(Vec::new()),
+            act_rows: crate::pipeline::Tally::new(Vec::new()),
             mask: None,
             per_expert_scale: None,
             router_input_norm: false,
@@ -33035,9 +33058,9 @@ mod tests {
             routed_scaling: 1.0,
             route_tau: None,
             shared: None,
-            stats: std::cell::RefCell::new(Vec::new()),
-            act_sq: std::cell::RefCell::new(Vec::new()),
-            act_rows: std::cell::RefCell::new(Vec::new()),
+            stats: crate::pipeline::Tally::new(Vec::new()),
+            act_sq: crate::pipeline::Tally::new(Vec::new()),
+            act_rows: crate::pipeline::Tally::new(Vec::new()),
             mask: None,
             per_expert_scale: None,
             router_input_norm: false,
@@ -33135,9 +33158,9 @@ mod tests {
             routed_scaling: 2.0,
             route_tau: None,
             shared: None,
-            stats: std::cell::RefCell::new(Vec::new()),
-            act_sq: std::cell::RefCell::new(Vec::new()),
-            act_rows: std::cell::RefCell::new(Vec::new()),
+            stats: crate::pipeline::Tally::new(Vec::new()),
+            act_sq: crate::pipeline::Tally::new(Vec::new()),
+            act_rows: crate::pipeline::Tally::new(Vec::new()),
             mask: None,
             per_expert_scale: None,
             router_input_norm: false,
@@ -33227,9 +33250,9 @@ mod tests {
             routed_scaling: 2.0,
             route_tau: None,
             shared: None,
-            stats: std::cell::RefCell::new(Vec::new()),
-            act_sq: std::cell::RefCell::new(Vec::new()),
-            act_rows: std::cell::RefCell::new(Vec::new()),
+            stats: crate::pipeline::Tally::new(Vec::new()),
+            act_sq: crate::pipeline::Tally::new(Vec::new()),
+            act_rows: crate::pipeline::Tally::new(Vec::new()),
             mask: None,
             per_expert_scale: None,
             router_input_norm: false,
@@ -33354,9 +33377,9 @@ mod tests {
             routed_scaling: 1.0,
             route_tau: None,
             shared: None,
-            stats: std::cell::RefCell::new(Vec::new()),
-            act_sq: std::cell::RefCell::new(Vec::new()),
-            act_rows: std::cell::RefCell::new(Vec::new()),
+            stats: crate::pipeline::Tally::new(Vec::new()),
+            act_sq: crate::pipeline::Tally::new(Vec::new()),
+            act_rows: crate::pipeline::Tally::new(Vec::new()),
             mask: None,
             per_expert_scale: None,
             router_input_norm: false,

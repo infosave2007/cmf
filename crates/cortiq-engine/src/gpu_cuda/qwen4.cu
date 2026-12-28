@@ -4723,7 +4723,7 @@ Q4_HCH(1) Q4_HCH(2) Q4_HCH(3) Q4_HCH(4) Q4_HCH(5) Q4_HCH(6) Q4_HCH(7) Q4_HCH(8)
 // is read before the wait; the block just computed and the parts are all that is read after it.
 // part: [stream][row][R] sums, then [stream][row] 1 / rms, then [stream][row] the inject weight the block came in with.
 // The order of rounding differs from the three-launch form (the scale after the sum), nothing else.
-#if __CUDA_ARCH__ >= 900
+#if __CUDA_ARCH__ >= 800
 template <int NB>
 __device__ __forceinline__ void hc_nd_t(const u8* __restrict__ Wq, const float* __restrict__ rs,
                                         const float* __restrict__ col, const u16* __restrict__ Wi,
@@ -5009,7 +5009,7 @@ Q4_HC2(1) Q4_HC2(2) Q4_HC2(3) Q4_HC2(4)
 // matvecs at 4 rows 8.8 -> 5.3 us, at 8 rows 10.7 (three launches) -> 8.8; at 1 and 2 rows no better than the above.
 // part: [stream * HV + half][row][R] sums, then [stream * HV + half][row] sums of squares, then [stream][row] the inject
 // weight the block came in with. Low rank 256 (`hc_mix_two`).
-#if __CUDA_ARCH__ >= 900
+#if __CUDA_ARCH__ >= 800
 template <int NB, int HV>
 __device__ __forceinline__ void hc_ndh_t(const u8* __restrict__ Wq, const float* __restrict__ rs,
                                         const float* __restrict__ col, const u16* __restrict__ Wi,
@@ -7239,6 +7239,92 @@ extern "C" __global__ void q4_zc_note(const int* __restrict__ picks, const unsig
     }
 }
 
+// A layer's missed experts come up into the arena inside the pass (`HostTier`): the units that name an expert in
+// place in host memory (bit 63) each take a slot of the landing list, a unit of the same expert the same one; the
+// expert is copied there by `q4_tier_copy` before the expert kernels, which then read it on the card, and it stays:
+// the address table names the slot from here on, and the slot's old expert at its host copy. A slot whose old expert
+// this pass has used is passed over (a unit of this layer may read it). What finds no slot is read in place.
+// `land`: u32 {next, cap, 0, 0}, u64 slot[cap], u64 old_addr[cap], u32 old_cell[cap] (-1: an empty slot),
+// u32 got[cap] (the cell that took it, -1). `jobs`: u32 {count}, then from byte 16 {u64 from, u64 to} an expert.
+extern "C" __global__ void q4_tier_plan(u32* __restrict__ units, const int* __restrict__ picks, u64* __restrict__ tbl_all,
+                                        const u32* __restrict__ used, u32* __restrict__ land, u32* __restrict__ jobs,
+                                        int cell0, int ne, int np, int nu)
+{ PDL_PRO();
+    __shared__ u64 at[128];
+    __shared__ u64 to[128];
+    __shared__ u64 pa[64];
+    __shared__ int pe[64];
+    const int tid = threadIdx.x, W = 2 + Q4_UR;
+    if (tid == 0) jobs[0] = 0u;
+    u64 a = 0ull;
+    if (tid < nu) a = (u64)units[(u64)tid * W] | ((u64)units[(u64)tid * W + 1] << 32);
+    at[tid] = a;
+    to[tid] = 0ull;
+    if (tid < 64) {
+        const int e = tid < np ? picks[tid] : -1;
+        pe[tid] = e;
+        pa[tid] = e >= 0 && e < ne ? tbl_all[cell0 + e] : 0ull;
+    }
+    __syncthreads();
+    const u32 cap = land[1];
+    const u64* lslot = (const u64*)(land + 4);
+    const u64* laddr = lslot + cap;
+    const u32* lcell = (const u32*)(laddr + cap);
+    u32* got = (u32*)lcell + cap;
+    if ((a >> 63) && (tid == 0 || at[tid - 1] != a)) {
+        int e = -1;
+        for (int q = 0; q < np && q < 64; q++) if (pa[q] == a) { e = pe[q]; break; }
+        while (e >= 0) {
+            const u32 i = atomicAdd(land, 1u);
+            if (i >= cap) break;
+            const u32 old = lcell[i];
+            if (old != 0xffffffffu) {
+                if (used[old]) continue;
+                tbl_all[old] = laddr[i];
+            }
+            const u64 dst = lslot[i];
+            got[i] = (u32)(cell0 + e);
+            tbl_all[cell0 + e] = dst;
+            const u32 j = atomicAdd(jobs, 1u);
+            u64* job = (u64*)(jobs + 4) + 2 * (u64)j;
+            job[0] = ((const u64*)(a & 0x7fffffffffffffffull))[0];
+            job[1] = dst;
+            to[tid] = dst;
+            break;
+        }
+    }
+    __syncthreads();
+    if (a >> 63) {
+        int l = tid;
+        while (l > 0 && at[l - 1] == a) l--;
+        const u64 dst = to[l];
+        if (dst) {
+            units[(u64)tid * W] = (u32)dst;
+            units[(u64)tid * W + 1] = (u32)(dst >> 32);
+        }
+    }
+}
+
+// The jobs of `q4_tier_plan`: `bytes` (a multiple of 16) of an expert's slot, in `pieces` blocks an expert.
+extern "C" __global__ void q4_tier_copy(const u32* __restrict__ jobs, u64 bytes, int pieces)
+{ PDL_PRO();
+    const int j = blockIdx.x / pieces, p = blockIdx.x - j * pieces;
+    if ((u32)j >= jobs[0]) return;
+    const u64* job = (const u64*)(jobs + 4) + 2 * (u64)j;
+    const uint4* from = (const uint4*)job[0];
+    uint4* to = (uint4*)job[1];
+    const u64 n = bytes >> 4, per = (n + pieces - 1) / pieces;
+    const u64 lo = per * p, hi = lo + per < n ? lo + per : n;
+    const int T = blockDim.x;
+    for (u64 i = lo + threadIdx.x; i < hi; i += 4 * T) {
+        uint4 v[4];
+#pragma unroll
+        for (int k = 0; k < 4; k++) if (i + k * T < hi) v[k] = from[i + k * T];
+#pragma unroll
+        for (int k = 0; k < 4; k++) if (i + k * T < hi) to[i + k * T] = v[k];
+    }
+}
+
 __device__ __forceinline__ void build_units(const int* __restrict__ sp, const unsigned long long* __restrict__ tbl,
                                             unsigned long long shared, u32* __restrict__ units, int* __restrict__ refs,
                                             int n, int topk, int K, int ne, int umax, int nsh, u32* __restrict__ meta)
@@ -7515,7 +7601,7 @@ Q4_ROUTER_4R(5) Q4_ROUTER_4R(6) Q4_ROUTER_4R(7) Q4_ROUTER_4R(8)
 // plain `q4_router_f16_4r_*`: the two 3.5 us at 2 rows, the fused `q4_router_units_f16_*` 6.1 (RTX PRO 6000).
 #if __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void key_cx(u64& a, u64& b) { const u64 x = a, y = b; const bool s = y > x; a = s ? y : x; b = s ? x : y; }
-extern "C" __global__ void __launch_bounds__(256) q4_route_units2(const float* __restrict__ logits, int* __restrict__ picks,
+__device__ __forceinline__ void route_units2_b(const float* __restrict__ logits, int* __restrict__ picks,
         float* __restrict__ wts, const unsigned long long* __restrict__ mask_tbl, const unsigned long long* __restrict__ tbl,
         unsigned long long shared, u32* __restrict__ units, int* __restrict__ refs, int n, int ne, int R, float tail,
         int K, int umax, int nsh, u32* __restrict__ meta)
@@ -7626,6 +7712,13 @@ extern "C" __global__ void __launch_bounds__(256) q4_route_units2(const float* _
         }
         if (tid == 0 && meta) meta[0] = (u32)(total + nsh);
     }
+}
+extern "C" __global__ void __launch_bounds__(256) q4_route_units2(const float* __restrict__ logits, int* __restrict__ picks,
+        float* __restrict__ wts, const unsigned long long* __restrict__ mask_tbl, const unsigned long long* __restrict__ tbl,
+        unsigned long long shared, u32* __restrict__ units, int* __restrict__ refs, int n, int ne, int R, float tail,
+        int K, int umax, int nsh, u32* __restrict__ meta)
+{
+    route_units2_b(logits, picks, wts, mask_tbl, tbl, shared, units, refs, n, ne, R, tail, K, umax, nsh, meta);
 }
 #else
 extern "C" __global__ void q4_route_units2() { PDL_PRO(); }
@@ -9537,8 +9630,193 @@ extern "C" __global__ void __launch_bounds__(128) q4_xg_dn(const int4* __restric
         }
     }
 }
+// Raw q8_2f: a row's signed bytes, a scale a row and one a column (f16). The bytes enter the mma as code * column scale, rounded
+// once to f16 (the encoder keeps every scale among f16's normal numbers, so nothing is lost to underflow), and the row's scale
+// multiplies the finished f32 sum: one rounding, as in the dense copy of `q4_expand_exp_q8`, without its copy.
+// The codes of two neighbouring columns (`two`, low byte first) times their scales (`col`): 1024 + n is 0x6400 | n.
+__device__ __forceinline__ u32 xg_q8(u32 two, u32 col) {
+    const u32 b = two ^ 0x8080u;
+    const u32 h = xg_hadd((b & 0xFFu) | ((b & 0xFF00u) << 8) | 0x64006400u, 0xE480E480u);
+    u32 r;
+    asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(h), "r"(col), "r"(0x80008000u));
+    return r;
+}
+// `xg_run` for q8_2f matrices of [rows][K] bytes, then `rows` and K scales; 32 columns a group, no ladders.
+__device__ __forceinline__ void xg_run8(float (&acc)[2][8][4], const u8* m0, const u8* m1, int r0, int WR, int TB, int rows,
+                                        int K, const u16* __restrict__ x, const int* __restrict__ ridx, int off, int cnt,
+                                        u16 (*xs)[64][XG_ROW])
+{
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, gid = lane >> 2, tig = lane & 3;
+    const int gpr = K >> 5;
+    const u16* src[2];
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        const int c = tid + 128 * i, row = c >> 2, ch = c & 3, j = row < cnt ? row : 0;
+        src[i] = x + (u64)(ridx ? ridx[off + j] : off + j) * K + ch * 8;
+    }
+    auto stage = [&](int g, int buf) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const int c = tid + 128 * i, row = c >> 2, ch = c & 3;
+            xg_cp16(&xs[buf][row][ch * 8], src[i] + g * 32, row < cnt);
+        }
+    };
+#pragma unroll
+    for (int s = 0; s < XG_ST - 1; s++) {
+        if (s < gpr) stage(s, s);
+        xg_commit();
+    }
+    // this warp's rows (tile b: gid, gid + 8) and the lane's column scales, a group ahead in registers
+    const u8* wr[2][2];
+    const u16* cs[2];
+    uint4 wn[2][2][2];
+    u32 cn[2][4];
+    float rs[2][2];
+    auto fetch = [&](int g) {
+#pragma unroll
+        for (int b = 0; b < 2; b++) {
+#pragma unroll
+            for (int e = 0; e < 2; e++) {
+                const uint4* w = (const uint4*)(wr[b][e] + (u64)g * 32);
+                wn[b][e][0] = w[0];
+                wn[b][e][1] = w[1];
+            }
+#pragma unroll
+            for (int j = 0; j < 4; j++) cn[b][j] = *(const u32*)(cs[b] + g * 32 + 8 * j + 2 * tig);
+        }
+    };
+#pragma unroll
+    for (int b = 0; b < 2; b++) {
+        const u8* m = b ? m1 : m0;
+        const u16* sr = (const u16*)(m + (u64)rows * K);
+        cs[b] = sr + rows;
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+            const int r = r0 + warp * WR + b * TB + gid + 8 * e;
+            wr[b][e] = m + (u64)r * K;
+            rs[b][e] = h2f(sr[r]);
+        }
+    }
+    fetch(0);
+    const int ntl = min(8, (cnt + 7) >> 3);
+    for (int g = 0; g < gpr; g++) {
+        if (g + XG_ST - 1 < gpr) stage(g + XG_ST - 1, (g + XG_ST - 1) % XG_ST);
+        xg_commit();
+        xg_wait<XG_ST - 1>();
+        __syncthreads();
+        // A[b][4 h + ..]: k16 half h, rows gid and gid + 8 at columns 2 tig, then both at 8 + 2 tig
+        u32 A[2][8];
+        const int sh = 16 * (tig & 1);
+#pragma unroll
+        for (int b = 0; b < 2; b++)
+#pragma unroll
+            for (int h = 0; h < 2; h++)
+#pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    const uint4 w = wn[b][e][h];
+                    A[b][4 * h + e] = xg_q8((tig & 2 ? w.y : w.x) >> sh, cn[b][2 * h]);
+                    A[b][4 * h + 2 + e] = xg_q8((tig & 2 ? w.w : w.z) >> sh, cn[b][2 * h + 1]);
+                }
+        fetch(min(g + 1, gpr - 1));
+        const int buf = g % XG_ST;
+#pragma unroll
+        for (int t = 0; t < 8; t++) {
+            if (t >= ntl) break;
+            u32 b0, b1, b2, b3;
+            const unsigned ad = (unsigned)__cvta_generic_to_shared(&xs[buf][t * 8 + (lane & 7)][(lane >> 3) * 8]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+                         : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(ad));
+#pragma unroll
+            for (int b = 0; b < 2; b++) {
+                lat_mma(acc[b][t], A[b][0], A[b][1], A[b][2], A[b][3], b0, b1);
+                lat_mma(acc[b][t], A[b][4], A[b][5], A[b][6], A[b][7], b2, b3);
+            }
+        }
+        __syncthreads();
+    }
+    xg_wait<0>();
+#pragma unroll
+    for (int b = 0; b < 2; b++)
+#pragma unroll
+        for (int t = 0; t < 8; t++)
+#pragma unroll
+            for (int i = 0; i < 4; i++) acc[b][t][i] *= rs[b][i >> 1];
+}
+__device__ __forceinline__ u64 xg_sgu8(int inter, int hid) { return ((u64)inter * hid + 2 * inter + 2 * hid + 15) & ~15ull; }
+extern "C" __global__ void __launch_bounds__(128) q4_xg_gu8(const int4* __restrict__ units, const int* __restrict__ rowtok,
+                                                            const u16* __restrict__ x, u16* __restrict__ act, int inter, int hid,
+                                                            float inv)
+{ PDL_PRO();
+    __shared__ __align__(16) u16 xs[XG_ST][64][XG_ROW];
+    const int4 un = units[blockIdx.x];
+    const u64 slot = ((u64)(u32)un.y << 32) | (u64)(u32)un.x;
+    const int off = un.z, cnt = un.w;
+    if (!slot || cnt <= 0) return;
+    u64 pg, pu, pd;
+    unit_parts(slot, xg_sgu8(inter, hid), pg, pu, pd);
+    (void)pd;
+    float acc[2][8][4];
+#pragma unroll
+    for (int b = 0; b < 2; b++)
+#pragma unroll
+        for (int t = 0; t < 8; t++) acc[b][t][0] = acc[b][t][1] = acc[b][t][2] = acc[b][t][3] = 0.0f;
+    const int r0 = blockIdx.y * 64;
+    xg_run8(acc, (const u8*)pg, (const u8*)pu, r0, 16, 0, inter, hid, x, rowtok, off, cnt, xs);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, gid = lane >> 2, tig = lane & 3;
+    const int ntl = min(8, (cnt + 7) >> 3);
+#pragma unroll
+    for (int t = 0; t < 8; t++) {
+        if (t >= ntl) break;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const int j = t * 8 + 2 * tig + (i & 1), row = r0 + warp * 16 + gid + (i >> 1) * 8;
+            if (j < cnt) act[(u64)(off + j) * inter + row] = f2h_sat(silu_f(acc[0][t][i]) * acc[1][t][i] * inv);
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(128) q4_xg_dn8(const int4* __restrict__ units, const int* __restrict__ rowpick,
+                                                            const u16* __restrict__ act, float* __restrict__ y, int inter, int hid,
+                                                            int gbits, float alpha)
+{ PDL_PRO();
+    __shared__ __align__(16) u16 xs[XG_ST][64][XG_ROW];
+    (void)gbits;
+    const int4 un = units[blockIdx.x];
+    const u64 slot = ((u64)(u32)un.y << 32) | (u64)(u32)un.x;
+    const int off = un.z, cnt = un.w;
+    if (!slot || cnt <= 0) return;
+    u64 pg, pu, pd;
+    unit_parts(slot, xg_sgu8(inter, hid), pg, pu, pd);
+    (void)pg;
+    (void)pu;
+    float acc[2][8][4];
+#pragma unroll
+    for (int b = 0; b < 2; b++)
+#pragma unroll
+        for (int t = 0; t < 8; t++) acc[b][t][0] = acc[b][t][1] = acc[b][t][2] = acc[b][t][3] = 0.0f;
+    const int r0 = blockIdx.y * 128;
+    xg_run8(acc, (const u8*)pd, (const u8*)pd, r0, 32, 16, hid, inter, act, nullptr, off, cnt, xs);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, gid = lane >> 2, tig = lane & 3;
+    const int ntl = min(8, (cnt + 7) >> 3);
+#pragma unroll
+    for (int t = 0; t < 8; t++) {
+        if (t >= ntl) break;
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+            const int j = t * 8 + 2 * tig + e;
+            if (j >= cnt) continue;
+            float* yr = y + (u64)rowpick[off + j] * hid + r0 + warp * 32 + gid;
+#pragma unroll
+            for (int b = 0; b < 2; b++) {
+                yr[b * 16] = alpha * acc[b][t][e];
+                yr[b * 16 + 8] = alpha * acc[b][t][2 + e];
+            }
+        }
+    }
+}
 #else
 // the grouped prompt experts need the m16n8k16 shape: empty before sm_80 (the host keeps the batched GEMMs there)
+extern "C" __global__ void q4_xg_gu8() {}
+extern "C" __global__ void q4_xg_dn8() {}
 extern "C" __global__ void q4_xg_gu2() {}
 extern "C" __global__ void q4_xg_gu4() {}
 extern "C" __global__ void q4_xg_dn() {}

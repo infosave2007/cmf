@@ -178,7 +178,58 @@ impl Drop for TapRecv {
     }
 }
 
+/// What the drafter keeps of a conversation (`talks`): its rings and where they stand, and the launches recorded over them.
+pub(super) struct Rings {
+    kv: Vec<(Buf, Buf)>,
+    from: usize,
+    to: usize,
+    rest: bool,
+    late: Buf,
+    late_n: usize,
+    graphs: HashMap<(usize, usize, head::Ids), Graph>,
+    keep_graphs: HashMap<usize, Graph>,
+}
+
+impl Flash {
+    /// The place of the rings the drafter has in hand.
+    pub(super) fn hollow(&self) -> Rings {
+        let none = || Buf { ptr: 0, bytes: 0, owned: false, slab: None };
+        Rings { kv: self.layers.iter().map(|_| (none(), none())).collect(), from: 0, to: 0, rest: false, late: none(), late_n: 0, graphs: HashMap::new(), keep_graphs: HashMap::new() }
+    }
+
+    pub(super) fn trade(&mut self, r: &mut Rings) {
+        use std::mem::swap;
+        for (l, (k, v)) in self.layers.iter_mut().zip(&mut r.kv) {
+            swap(&mut l.ck, k);
+            swap(&mut l.cv, v);
+        }
+        swap(&mut self.from, &mut r.from);
+        swap(&mut self.to, &mut r.to);
+        swap(&mut self.rest, &mut r.rest);
+        swap(&mut self.late, &mut r.late);
+        swap(&mut self.late_n, &mut r.late_n);
+        swap(&mut self.graphs, &mut r.graphs);
+        swap(&mut self.keep_graphs, &mut r.keep_graphs);
+    }
+
+    /// The joined taps, f16, and the bytes of a row.
+    pub(super) fn taps(&self) -> (u64, usize) {
+        (self.taps.ptr, self.tw * 2)
+    }
+}
+
 impl Build {
+    /// Empty rings for another conversation.
+    pub(super) fn rings(&mut self, f: &Flash) -> Res<Rings> {
+        let mut r = f.hollow();
+        for (l, (k, v)) in f.layers.iter().zip(&mut r.kv) {
+            *k = self.zeroed(l.ck.bytes / 4)?;
+            *v = self.zeroed(l.cv.bytes / 4)?;
+        }
+        r.late = self.buf(f.late.bytes)?;
+        Ok(r)
+    }
+
     /// The drafter's weights, rings and scratch on the card; `mask`: the target's embedding rows of the mask tokens, one
     /// a row after the anchor.
     pub(super) fn flash(&mut self, p: &Parts, d: &Dims, n_layers: usize, mask: &[f32]) -> Res<Flash> {
@@ -442,7 +493,7 @@ impl Flash {
     }
 
     /// The rows of a pass of `n` that are kept, from its end.
-    fn kept(n: usize) -> usize {
+    pub(super) fn kept(n: usize) -> usize {
         n.min(TAP_ROWS)
     }
 }
@@ -472,10 +523,15 @@ impl Core {
 
     /// Write `m` tapped rows starting at `src` into `f.taps[dst_off..dst_off + m]`.
     pub(super) fn flash_tap_slice(&self, f: &Flash, li: usize, src: u64, m: usize, dst_off: usize) -> Res<()> {
+        self.flash_tap_to(f, li, src, m, f.taps.ptr, dst_off)
+    }
+
+    /// The same into rows `dst_off..dst_off + m` of taps kept at `to`.
+    pub(super) fn flash_tap_to(&self, f: &Flash, li: usize, src: u64, m: usize, to: u64, dst_off: usize) -> Res<()> {
         let Some(slot) = f.slot_of.get(li).copied().flatten() else { return Ok(()) };
         let d = &self.d;
         go!(self.c, self.q.df_tap, (blocks(m * d.h), 1), 256;
-            src, f.taps.ptr + (dst_off * f.tw * 2) as u64, m as i32, d.h as i32, f.tw as i32, slot as i32);
+            src, to + (dst_off * f.tw * 2) as u64, m as i32, d.h as i32, f.tw as i32, slot as i32);
         Ok(())
     }
 

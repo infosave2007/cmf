@@ -765,6 +765,74 @@ i9-11900K (AVX-512 VNNI); its 0.9.74 needed `CMF_QWEN_MV_F16_TC=0` to answer at 
 temperature 0.7 the RTX 3060 gives 144, 146, 81 and 77 tok/s on the first four. `CMF_QWEN_CUDA_CHUNK=4096` reads the 7 349 tokens in 5.2 s instead of 7.3 on the V100; its larger buffers take
 326 of the card's 4 819 experts, and the answer after them comes at 86 tok/s instead of 98–104.
 
+### Qwen4-35B-A3B `q8_2f` on a 24 GB card
+
+The 8-bit file has 30.1 GiB of experts. A 24 GB card takes about 6 200 of the 10 240, the others wait in page-locked memory of the
+engine's own (14 GB), each in one of the two places and never in both. The experts a layer misses are copied up inside the pass by the card itself,
+once each, and the pass goes on with them in their slots; between passes the experts used least go back down. No pass waits for the processor.
+
+- It is on by itself for 8-bit experts where the RAM holds them with 4 GB to spare; `CMF_QWEN_TIER=1` takes the other codecs too, `=0` turns it off (missed experts
+  are then computed on the processor or read from the file's pages).
+- `CMF_QWEN_TIER_CHECK=<file>`: when the file appears, the next pass compares every expert on the card and in the RAM with the model file.
+
+`cortiq serve` on an RTX PRO 4000 Blackwell (24 GB, PCIe 3.0 x16) in a virtual machine with 10 processor threads (AVX2) and 31 GB of RAM;
+Agent-Venus-35BA3B `q8_2f` (56.5 GB), the draft head and the DFlash 2 drafter beside the file, the model's own sampling, 256 new tokens, room for four conversations (`CMF_SERVE_SLOTS=4`), one asked at a time:
+
+| tok/s | 0.9.76 | now |
+|---|---:|---:|
+| code | 12.7 | **127.7** |
+| JSON | 17.2 | **147.2** |
+| prose | 13.7 | **98.4** |
+| Russian | 11.6 | **110.1** |
+| reading 1 778 tokens | 114 | **1 620** |
+| reading 7 349 tokens | 129 | **3 249** |
+| first word of a short question | 3.3–6.2 s | **0.4 s** |
+| first request after the start | 240 s | **30 s** |
+
+### Several requests at once with Qwen4-35B-A3B
+
+`cortiq serve` answers up to eight conversations at once from one copy of the model: the next tokens of all of them come out of one common
+pass, and long prompts that arrive together are read together. It works the same way when the model is cut over several cards.
+
+- `CMF_SERVE_SLOTS=N` sets the number of conversations (one for every four processor threads by default, four at most without it). One request
+  alone runs as before.
+- `--gpus N` keeps a whole copy of the model on each of N cards; every copy answers several conversations (`CMF_SLOTS_PER_GPU`), and a request
+  goes to the card with the fewest.
+
+The RTX PRO 4000 above, Agent-Venus-35BA3B `q4tp` (every expert on the card), 3 036–3 440 tokens in, 256 out, no draft head; all answer
+tokens over the time of the whole group, reading included, median of three:
+
+| tok/s together | 0.9.76 | now | now, cut in two |
+|---|---:|---:|---:|
+| 1 request | 87.3 | **102.0** | 95.6 |
+| 2 requests | 89.9 | **141.1** | 140.9 |
+| 4 requests | 92.5 | **182.8** | 176.6 |
+
+"Cut in two" is one card standing for two of 11.4 GB (`CMF_CUDA_TWICE=1 CMF_CUDA_DEVICES=0,0`), not two real cards. With the draft head and
+short questions (154–185 tokens in) four requests get 292.3 tok/s together where 0.9.76 gave 171.0.
+
+### Qwen4-35B-A3B on an A100
+
+One A100-SXM4-40GB (12 processor threads, 83 GB of RAM) under `cortiq serve`, Agent-Venus-35BA3B (`q2tp`: Qwen4-35B-A3B), room for four conversations,
+the model's own sampling. "One request" has the draft head and the DFlash 2 drafter (`CMF_DFLASH_ANY_TRUNK=1`), 83–1 778 tokens in, the harmonic mean of code,
+JSON, prose, Russian and a retelling; the last three columns have no drafts (`CMF_QWEN_MTP=0`), about 3 100 tokens in, 256 out, all answer tokens over the
+time of the whole group, reading included. 0.9.77 → now, tok/s:
+
+| file | one request, 0.9.77 | now | 1 request, no drafts | 2 at once | 4 at once |
+|---|---:|---:|---:|---:|---:|
+| `q4tp` | 189.3 | **280.3** | 104.9 → **146.9** | 106.5 → **226.9** | 106.8 → **316.5** |
+| `q2tp` | 184.0 | **235.8** | 103.3 → **143.4** | 102.5 → **224.7** | 103.5 → **310.8** |
+| `nvfp4` | 185.1 | **267.2** | 99.4 → **142.5** | 102.4 → **218.3** | 103.0 → **288.5** |
+| `q8_2f` | 191.7 | **254.4** | 90.9 → **127.4** | 98.8 → **198.7** | 101.1 → **284.9** |
+
+- The kernels of a decode step ask for a block's weights before they prepare its inputs (`CMF_QWEN_ASK`), and a prompt's experts are unpacked in fewer instructions.
+- A step's recorded graph starts in three pieces: a card waits for the whole of a graph before its first launch.
+- The card draws the likeliest few out of the 248 320 tokens and groups a prompt's rows by expert; the processor did both.
+- The 8-bit experts lie in the arena, not as separate matrices (`CMF_QWEN_TUBE_ARENA=0`: as before).
+- With the drafters on, `q4tp`, exactly 3 393 tokens in and 256 out: 167.5 / 220.6 / 298.9 tok/s for 1 / 2 / 4 requests at once; without them 144.7 / 226.6 / 310.4, and 0.9.77
+  without them 106.9 / 106.8 / 106.7. Common passes draft only where it pays (`CMF_QWEN_TALKS_PACE`): four JSON tables at once give 488 tok/s together, four Python modules 460.
+- Perplexity through windows of eight rows, 10 230 tokens: `q4tp` 13.311 → 13.294, `nvfp4` 13.265 → 13.318 (rounding; weights and formats are the same).
+
 ### Qwen4-35B-A3B with images
 
 Qwen4-35B-A3B reads pictures through its vision encoder, a 27-block ViT of 0.45 B parameters kept in a file of its own
@@ -968,8 +1036,8 @@ by events and runs the draft chain on the card; other cards keep the general ker
 for Qwen4-35B-A3B, whose draft chain runs on the card on Ampere and later when the experts leave room for the table.
 
 An 8-bit (`q8_2f`) Qwen4-35B-A3B file keeps its experts on the card whole, in their own 8-bit form: 30.1 GiB,
-taken when the card has that room and 8 GiB more for the rest of the stack (a card without it keeps the CPU
-path, as cortiq 0.9.32 did on every card). On an RTX PRO 6000 (96 GB) `cortiq run` decodes at 127–131 tok/s where
+taken when the card has that room and 8 GiB more for the rest of the stack (on a smaller card
+a part of them waits in RAM, see "Qwen4-35B-A3B `q8_2f` on a 24 GB card"). On an RTX PRO 6000 (96 GB) `cortiq run` decodes at 127–131 tok/s where
 the CPU path gave 8.5, and at 208 tok/s with the draft head beside the file; the first request reads the experts
 from the disk.
 
@@ -1351,7 +1419,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=92 CMF_
 | `CMF_LOGLIK_KEEP=0` | the device scorer of `cortiq loglik` (CUDA and wgpu, full-attention models) frees the K/V rows after every request; by default the next answer choice of one context runs only its own tokens over the rows the previous one left on the card (scores bit for bit those of a fresh run, 2.1–2.3× faster on ARC/MMLU) |
 | `CMF_QWEN_LAT_MV2_I8=1`, `CMF_QWEN_MV_INT8=1` | int8 forms of the small matvecs (the first on a V100, the second on any card), off by default: up to 3 % more decode speed each on a V100, logits further from the f32 reference |
 | `CMF_QWEN_HC_Q8`, `CMF_QWEN_Q2_DP4A`, `CMF_QWEN_CUDA_GRAPH` (`=0\|1`) | hyper-connections held as q8_2f; the q2tp gate/up kernel on int8 inputs with `__dp4a`; a step's launches replayed as CUDA graphs. On by default for Qwen4-35B-A3B (measured on an L4), off for the rest of the family |
-| `CMF_QWEN_MV_TC`, `CMF_QWEN_EXP_TC`, `CMF_QWEN_HC_TC` (`=0\|1`), `CMF_QWEN_EXP_TC_TILES` | a decode window's q8_2f matvecs (TF32/FP16), NVFP4 experts (BF16/FP16) and hyper-connection mix (TF32) on the tensor cores; on by default for Qwen4-35B-A3B on Blackwell, the first and the third on RTX 30 (compute capability 8.6) too, the first on V100 cards. [Qwen4-35B-A3B on a 16 GB card](#qwen4-35b-a3b-on-a-16-gb-card) |
+| `CMF_QWEN_MV_TC`, `CMF_QWEN_EXP_TC`, `CMF_QWEN_HC_TC` (`=0\|1`), `CMF_QWEN_EXP_TC_TILES` | a decode window's q8_2f matvecs (TF32/FP16), NVFP4 experts (BF16/FP16) and hyper-connection mix (TF32) on the tensor cores; on by default for Qwen4-35B-A3B on Blackwell, the first and the third on an A100 and on RTX 30 (compute capability 8.0 and 8.6) too, the first on V100 cards. [Qwen4-35B-A3B on a 16 GB card](#qwen4-35b-a3b-on-a-16-gb-card) |
 | `CMF_QWEN_VISION=PATH`, `CMF_QWEN_IMAGE_MAX_PIXELS=N`, `CMF_QWEN_VISION_KEEP=0\|1` | Qwen4-35B-A3B pictures: another vision file (empty: none), the largest picture after resizing (default 1 048 576), whether the tower stays on the card after a picture (default: when the arena did not give way and 4 GiB more are free). [Qwen4-35B-A3B with images](#qwen4-35b-a3b-with-images) |
 | `CMF_QWEN_ELASTIC=0`, `CMF_CUDA_CARD_MB=<n>`, `CMF_QWEN_ZC_SWAPS=1` | the expert arena keeps its size; plan for a card of n MiB; zero copy with swaps between windows |
 | `CMF_QWEN_HOLD_ALL=0` | the expert arena capped at the backbone's experts and filled by use, the route on the host at every layer, as before; by default it holds every expert of the backbone and the draft head when the card has the room |
@@ -1371,7 +1439,9 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=92 CMF_
 | `CMF_QWEN_HEAD_SCAN=0\|1` | Qwen4-35B-A3B: a draft's word is looked for by a 2-bit scan of the vocabulary head, and the 64 best rows are counted again in full. The check of the drafts reads the whole head as before. Default 1 on Blackwell |
 | `CMF_QWEN_DRAFT_DRAW=P` | a sampled Qwen4 round without a seed draws the DFlash block's drafts at P of the request's temperature and corrects for it in the check, so the answer keeps its distribution. Default 0.4; 0: always the likeliest draft |
 | `CMF_QWEN_ROWS_TOP=0` | a sampled round brings whole rows of the vocabulary down, not the part above the cut and the row's sum. The distribution is the same |
-| `CMF_QWEN_QSA_WIN=0`, `CMF_QWEN_QSA_LONG=0`, `CMF_QWEN_HC2=0`, `CMF_QWEN_EXP_ALL=0`, `CMF_QWEN_ROUTE2=0` | a decode window's attention a row at a time; past 2,051 positions outside the recorded graph; its hyper-connections, experts and routing in the launches of 0.9.73. The last three are on by default on Blackwell, `CMF_QWEN_HC2` and `CMF_QWEN_ROUTE2` on RTX 30 (compute capability 8.6) too |
+| `CMF_QWEN_QSA_WIN=0`, `CMF_QWEN_QSA_LONG=0`, `CMF_QWEN_HC2=0`, `CMF_QWEN_EXP_ALL=0`, `CMF_QWEN_ROUTE2=0` | a decode window's attention a row at a time; past 2,051 positions outside the recorded graph; its hyper-connections, experts and routing in the launches of 0.9.73. The last three are on by default on Blackwell, `CMF_QWEN_HC2` and `CMF_QWEN_ROUTE2` on an A100 and on RTX 30 (compute capability 8.0 and 8.6) too |
+| `CMF_QWEN_ASK` (`=0\|1`) | kernels that ask for a block's weights before they prepare its inputs (the q8_2f matvecs, the experts of a decode window) and unpack the experts of a prompt chunk in fewer instructions; the answers are the same. Needs compute capability 8.0 or later; on by default for Qwen4-35B-A3B on an A100, `=1` turns it on elsewhere |
+| `CMF_QWEN_GROUP_DEV=0` | a prompt chunk's rows grouped by expert on the host again. By default the card groups them when it holds every expert, for every quantization |
 | `CMF_QWEN_DFLASH_KEEP=P` | a DFlash round keeps the drafts likely to stand with at least this chance, where the DFlash file drafts alone (see `CMF_DFLASH_PICK`). Default 0.4; on cards that do not hold every expert, unset, a round keeps as many as pay for their rows by the times measured so far |
 | `CMF_DFLASH_PICK=auto\|dflash\|mtp` | Qwen4-35B-A3B, who drafts a round: `auto` takes, before each one, the DFlash block or the MTP head, whichever promises more tokens for its time. A block's round keeps as many drafts as are worth a row of the check on this machine, a head's round goes by `CMF_QWEN_DRAFT_KEEP`. The prices of both and how often the head's drafts have held are measured as it answers, so the same seed need not repeat an answer to the letter. Default `auto` on V100 cards or one Blackwell card that hold the whole file and on one RTX 30 card, else the DFlash file alone; `CMF_DFLASH=1` also means the DFlash file alone |
 | `CMF_QWEN_MISS_SPLIT=0\|1` | Qwen4-35B-A3B over several cards that do not hold every expert: half of an absent expert crosses the bus of the neighbouring card and comes over between the cards. Only for experts pinned in RAM (`CMF_QWEN_CUDA_REG`) and cards that can copy to each other directly. Default 1 on V100 cards joined by NVLink |
@@ -1418,6 +1488,9 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=92 CMF_
 | `CMF_GLM_PROFILE=<path>` | how often GLM-5.4's router picks each expert: lines of layer, expert and count, the layers with experts numbered from 0, the draft layer last. By default `<model>.profile` beside the file; the most used experts go to the card first |
 | `CMF_GLM_SLOTS=N` | places for GLM-5.4's experts on the card: at most N, by default as many as fit |
 | `CMF_GLM_MOVES=N` | GLM-5.4's experts on their way to the card at once: after a step those it missed take the places of colder ones. 12 by default on CUDA, 0 keeps the first placement |
+| `CMF_QWEN_TALKS=N`, `CMF_QWEN_TALKS_GRAPH=0`, `CMF_QWEN_TALKS_FORK=0`, `CMF_QWEN_TALKS_PACE=0`, `CMF_QWEN_TALKS_LOG=1` | how many conversations Qwen4-35B-A3B answers at once (8 at most), each with its own state on the card; the next tokens of all of them come out of one common pass of up to 8 rows. 1 by default, `cortiq serve` sets it to its slots. `GRAPH=0`: the common passes are not recorded as CUDA graphs; `FORK=0`: a graph has no parallel branches; `LOG=1`: a line with the times of every 64 passes. `PACE=0`: common passes take drafts whenever they can; by default both ways are timed for each number of conversations, the faster one is kept, and the other is tried again now and then |
+| `CMF_QWEN_TUBE_ARENA=0` | 8-bit experts of Qwen4-35B-A3B lie on the card as separate matrices. By default an A100 keeps them in the arena the other quantizations use, and so does any card that would have no room left for the states of the conversations; `=1`: every card |
+| `CMF_QWEN_PROMPT_AHEAD=0` | Qwen4-35B-A3B on a card that does not hold every expert: a layer's experts come up only after its routes are known, not the likely ones before |
 | `CMF_GLM_TALKS=N` | how many conversations GLM-5.4 answers at once (8 at most), each with its own caches on the card; the next token of every one of them comes out of one common pass. 1 by default, `cortiq serve` sets it to its slots |
 | `CMF_GLM_POOL=N` | positions of all those conversations together: one window by default, so a prompt that does not fit beside those being answered waits for them. On Vulkan the caches are one buffer of 4 GB, 16,640 positions with the draft layer, which is also the longest window there. A larger pool takes room from the experts |
 | `CMF_GLM_ROWS=N` | rows of a GLM-5.4 or Ling-3.3-flash prompt that go through a layer at once: on CUDA 16384 (the most there) where the card has 40 GB and more, else 8192; 256 on Vulkan (the most there). The experts without a place are brought in anew for every pass, so fewer rows read a prompt slower; 2048 give the experts some 100 places more |

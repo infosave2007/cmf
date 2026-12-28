@@ -657,7 +657,7 @@ extern "C" __global__ void __launch_bounds__(256) q4_exp_d6(const u32* __restric
 // kernels above make a chain of them. Bit for bit the kernels above (the same tensor-core steps in the same order).
 // For 2048 x 512 experts with a block of 16 rows of gate and up, 64 of down (`exp_all` in qwen4.rs). A layer's gate and
 // up over 4 rows 26.4 -> 24.3 us, over 8 rows 40.0 -> 35.9; at 2 rows the bus is full either way (RTX PRO 6000).
-#if __CUDA_ARCH__ >= 900 && NV_TC_F16 && EXP_ACT16 && EXP_X16 && NV_FAST_DEQ
+#if __CUDA_ARCH__ >= 800 && NV_TC_F16 && EXP_ACT16 && EXP_X16 && NV_FAST_DEQ
 struct NvUnit { u64 slot; int row[4]; int cnt; };
 __device__ __forceinline__ NvUnit nv_unit(const u32* un) {
     const uint2* p = (const uint2*)un;

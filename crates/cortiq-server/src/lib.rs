@@ -44,6 +44,8 @@ pub struct PipelinePool {
     /// Empty = single-device, every slot on the process default.
     devices: Vec<usize>,
     sem: Arc<Semaphore>,
+    /// Held while a request looks for its slot.
+    pick: std::sync::Mutex<()>,
 }
 
 /// A checked-out slot: holds both the concurrency permit and the
@@ -68,6 +70,14 @@ pub struct SlotGuard {
 /// in `acquire`.
 impl Drop for SlotGuard {
     fn drop(&mut self) {}
+}
+
+/// With a copy of the model on several cards the slots of the least busy card come first, so that no card answers two while
+/// another one stands idle.
+fn least_busy_first(devices: &[usize], taken: &[bool]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..devices.len()).collect();
+    order.sort_by_key(|&i| devices.iter().zip(taken).filter(|(d, t)| **t && **d == devices[i]).count());
+    order
 }
 
 impl PipelinePool {
@@ -97,6 +107,7 @@ impl PipelinePool {
                 .collect(),
             devices,
             sem,
+            pick: std::sync::Mutex::new(()),
         }
     }
 
@@ -129,6 +140,15 @@ impl PipelinePool {
         out
     }
 
+    /// The slots in the order a request tries them (`least_busy_first`).
+    fn order(&self) -> Vec<usize> {
+        if self.devices.iter().all(|d| *d == self.devices[0]) {
+            return (0..self.slots.len()).collect();
+        }
+        let taken: Vec<bool> = self.slots.iter().map(|s| s.try_lock().is_err()).collect();
+        least_busy_first(&self.devices, &taken)
+    }
+
     /// Wait for a free slot and check it out. With `permits == slots`,
     /// holding a permit guarantees the try_lock scan finds a free slot.
     pub async fn acquire(&self) -> SlotGuard {
@@ -138,8 +158,10 @@ impl PipelinePool {
             .acquire_owned()
             .await
             .expect("slot semaphore closed");
-        for (i, s) in self.slots.iter().enumerate() {
-            if let Ok(pipe) = s.clone().try_lock_owned() {
+        // one at a time: the scan below holds the free slots for a moment
+        let _one = self.pick.lock().unwrap_or_else(|e| e.into_inner());
+        for i in self.order() {
+            if let Ok(pipe) = self.slots[i].clone().try_lock_owned() {
                 let device = self.devices[i];
                 // Pin the caller's thread: everything this request does
                 // downstream — including the worker pool, which carries
@@ -433,5 +455,18 @@ mod info_tests {
     fn the_recommended_answer_leaves_room() {
         let out = |context_window| ServerInfo { context_window, ..ServerInfo::default() }.max_output();
         assert_eq!((out(200_000), out(32_768), out(8_192), out(0)), (32_768, 8_192, 2_048, 1));
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::least_busy_first;
+
+    #[test]
+    fn a_request_goes_to_the_least_busy_card() {
+        let cards = [0, 1, 0, 1];
+        assert_eq!(least_busy_first(&cards, &[false; 4]), [0, 1, 2, 3]);
+        assert_eq!(least_busy_first(&cards, &[false, false, true, false]), [1, 3, 0, 2]);
+        assert_eq!(least_busy_first(&cards, &[true, true, false, false]), [0, 1, 2, 3]);
     }
 }
