@@ -1347,28 +1347,41 @@ extern "C" __global__ void nc_dsa_indexer_select(const float* __restrict__ score
     const float* sc = scores + (size_t)t * cap;
     int* out = sel_pos + (size_t)t * topk;
 
-    __shared__ u32 cnt[2];
+    __shared__ u32 hist[256];
+    __shared__ u32 pick[2];
     __shared__ int pre[256];
 
-    u32 lo = 0u, hi = 0xFFFFFFFFu;
-    while (lo < hi) {
-        const u32 mid = lo + ((hi - lo) >> 1) + 1u;
-        if (tid == 0) cnt[0] = 0;
+    // The topk-th largest key, a byte at a time from the top: count the keys that still match the bytes
+    // chosen so far by their next byte, then take the byte at which the count from the top reaches what
+    // is still needed. Four passes over the scores where the bisection took 32, plus the one that counted
+    // the keys above the threshold; the threshold and `need_eq` come out the same.
+    u32 prefix = 0u, mask = 0u;
+    int need = topk;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 256; i += NT) hist[i] = 0u;
         __syncthreads();
-        u32 c = 0;
-        for (int p = tid; p < npos; p += NT) c += dsa_order_key(sc[p]) >= mid;
-        atomicAdd(&cnt[0], c);
+        for (int p = tid; p < npos; p += NT) {
+            const u32 k = dsa_order_key(sc[p]);
+            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+        }
         __syncthreads();
-        if (cnt[0] >= (u32)topk) lo = mid; else hi = mid - 1u;
+        if (tid == 0) {
+            u32 above = 0u;
+            int d = 255;
+            for (; d > 0; d--) {
+                if (above + hist[d] >= (u32)need) break;
+                above += hist[d];
+            }
+            pick[0] = (u32)d;
+            pick[1] = above;
+        }
+        __syncthreads();
+        prefix |= pick[0] << shift;
+        mask |= 255u << shift;
+        need -= (int)pick[1];
     }
-    const u32 thresh = lo;
-    if (tid == 0) cnt[1] = 0;
-    __syncthreads();
-    u32 g = 0;
-    for (int p = tid; p < npos; p += NT) g += dsa_order_key(sc[p]) > thresh;
-    atomicAdd(&cnt[1], g);
-    __syncthreads();
-    const int need_eq = topk - (int)cnt[1];
+    const u32 thresh = prefix;
+    const int need_eq = need;
 
     const int per = (npos + NT - 1) / NT;
     const int a = tid * per, b = min(npos, a + per);
@@ -1409,6 +1422,217 @@ extern "C" __global__ void nc_dsa_indexer_select(const float* __restrict__ score
         if (take && at < topk) out[at++] = p;
     }
     if (tid == 0) sel_cnt[t] = topk;
+}
+
+// The same selection with a row's positions split over `nb` blocks, for long contexts: one block a row
+// uses one of the card's processor groups, and its time grows with the context. Grid: (nb, n), Block: 256,
+// nb <= 128. Launched in this order, each on the finished work of the one before:
+//   nc_dsa_sel_hist, level 0..3  the histogram of the keys' next byte, as in nc_dsa_indexer_select
+//   nc_dsa_sel_count             the threshold, and each block's keys above and equal to it
+//   nc_dsa_sel_write             the chosen positions in rising order, and sel_cnt
+// `ws` is a row's work space of DSA_WS ints, all zero before level 0: the four histograms, then the
+// bytes chosen after each level (prefix, mask, need), then each block's two counts.
+#define DSA_WS 1312
+#define DSA_WS_STATE 1024
+#define DSA_WS_PART 1040
+
+// The byte chosen at one level from its finished histogram `hl`, by the 256 threads of a block: the
+// highest byte with `need` or more keys at it or above (0 if there is none). `need` drops by the keys above it.
+__device__ __forceinline__ void dsa_sel_pick(const u32* hl, int shift, u32* sfx, u32* pk, u32& prefix, u32& mask, int& need) {
+    const int tid = threadIdx.x;
+    sfx[tid] = hl[tid];
+    __syncthreads();
+    for (int o = 1; o < 256; o <<= 1) {
+        const u32 v = (tid + o < 256) ? sfx[tid + o] : 0u;
+        __syncthreads();
+        sfx[tid] += v;
+        __syncthreads();
+    }
+    const u32 mine = sfx[tid];
+    const u32 next = (tid < 255) ? sfx[tid + 1] : 0u;
+    if ((mine >= (u32)need || tid == 0) && next < (u32)need) {
+        pk[0] = (u32)tid;
+        pk[1] = next;
+    }
+    __syncthreads();
+    prefix |= pk[0] << shift;
+    mask |= 255u << shift;
+    need -= (int)pk[1];
+}
+
+// The bytes chosen by the levels below `level` (0..4): those below `level - 1` as block 0 of the launch
+// before left them in `ws`, and `level - 1` from its histogram. Block 0 leaves the result for the next launch.
+__device__ __forceinline__ void dsa_sel_state(int* ws, int level, int topk, u32* sfx, u32* pk, u32& prefix, u32& mask, int& need) {
+    prefix = 0u;
+    mask = 0u;
+    need = topk;
+    if (level == 0) return;
+    int* st = ws + DSA_WS_STATE;
+    if (level > 1) {
+        prefix = (u32)st[3 * (level - 1)];
+        mask = (u32)st[3 * (level - 1) + 1];
+        need = st[3 * (level - 1) + 2];
+    }
+    dsa_sel_pick((const u32*)ws + (level - 1) * 256, 24 - 8 * (level - 1), sfx, pk, prefix, mask, need);
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        st[3 * level] = (int)prefix;
+        st[3 * level + 1] = (int)mask;
+        st[3 * level + 2] = need;
+    }
+}
+
+// How many of `v` the threads before this one hold (256 threads, `pre` shared).
+__device__ __forceinline__ int dsa_sel_before(int* pre, int v) {
+    const int tid = threadIdx.x;
+    pre[tid] = v;
+    __syncthreads();
+    for (int o = 1; o < 256; o <<= 1) {
+        const int w = (tid >= o) ? pre[tid - o] : 0;
+        __syncthreads();
+        pre[tid] += w;
+        __syncthreads();
+    }
+    const int r = pre[tid] - v;
+    __syncthreads();
+    return r;
+}
+
+extern "C" __global__ void nc_dsa_sel_hist(const float* __restrict__ scores, int* __restrict__ ws_all,
+                                           const int* __restrict__ cr, int n, int cap, int topk, int level, int nb)
+{
+    PDL_PRO();
+    const int pos0 = cr[0];
+    const int t = blockIdx.y;
+    if (t >= n) return;
+    const int npos = pos0 + t + 1;
+    if (npos <= topk) return;
+    const int tid = threadIdx.x;
+    const float* sc = scores + (size_t)t * cap;
+    int* ws = ws_all + (size_t)t * DSA_WS;
+
+    __shared__ u32 sh[256];
+    __shared__ u32 pk[2];
+    u32 prefix, mask;
+    int need;
+    dsa_sel_state(ws, level, topk, sh, pk, prefix, mask, need);
+    sh[tid] = 0u;
+    __syncthreads();
+    const int per = (npos + nb - 1) / nb;
+    const int a = blockIdx.x * per, b = min(npos, a + per);
+    const int shift = 24 - 8 * level;
+    for (int p = a + tid; p < b; p += 256) {
+        const u32 k = dsa_order_key(sc[p]);
+        if ((k & mask) == prefix) atomicAdd(&sh[(k >> shift) & 255u], 1u);
+    }
+    __syncthreads();
+    const u32 c = sh[tid];
+    if (c) atomicAdd((u32*)ws + level * 256 + tid, c);
+}
+
+extern "C" __global__ void nc_dsa_sel_count(const float* __restrict__ scores, int* __restrict__ ws_all,
+                                            const int* __restrict__ cr, int n, int cap, int topk, int nb)
+{
+    PDL_PRO();
+    const int pos0 = cr[0];
+    const int t = blockIdx.y;
+    if (t >= n) return;
+    const int npos = pos0 + t + 1;
+    if (npos <= topk) return;
+    const int tid = threadIdx.x;
+    const float* sc = scores + (size_t)t * cap;
+    int* ws = ws_all + (size_t)t * DSA_WS;
+
+    __shared__ u32 sh[256];
+    __shared__ u32 pk[2];
+    __shared__ u32 cnt[2];
+    u32 thresh, mask;
+    int need_eq;
+    dsa_sel_state(ws, 4, topk, sh, pk, thresh, mask, need_eq);
+    if (tid == 0) {
+        cnt[0] = 0u;
+        cnt[1] = 0u;
+    }
+    __syncthreads();
+    const int per = (npos + nb - 1) / nb;
+    const int a = blockIdx.x * per, b = min(npos, a + per);
+    u32 gt = 0u, eq = 0u;
+    for (int p = a + tid; p < b; p += 256) {
+        const u32 k = dsa_order_key(sc[p]);
+        gt += k > thresh;
+        eq += k == thresh;
+    }
+    atomicAdd(&cnt[0], gt);
+    atomicAdd(&cnt[1], eq);
+    __syncthreads();
+    if (tid == 0) {
+        int* part = ws + DSA_WS_PART + 2 * blockIdx.x;
+        part[0] = (int)cnt[0];
+        part[1] = (int)cnt[1];
+    }
+}
+
+extern "C" __global__ void nc_dsa_sel_write(const float* __restrict__ scores, int* __restrict__ sel_pos,
+                                            int* __restrict__ sel_cnt, const int* __restrict__ ws_all,
+                                            const int* __restrict__ cr, int n, int cap, int topk, int nb)
+{
+    PDL_PRO();
+    const int pos0 = cr[0];
+    const int t = blockIdx.y;
+    if (t >= n) return;
+    const int tid = threadIdx.x, bx = blockIdx.x;
+    const int npos = pos0 + t + 1;
+    if (npos <= topk) {
+        if (bx == 0 && tid == 0) sel_cnt[t] = 0;
+        return;
+    }
+    const float* sc = scores + (size_t)t * cap;
+    int* out = sel_pos + (size_t)t * topk;
+    const int* ws = ws_all + (size_t)t * DSA_WS;
+    const u32 thresh = (u32)ws[DSA_WS_STATE + 12];
+    const int need_eq = ws[DSA_WS_STATE + 14];
+
+    __shared__ int pre[256];
+    __shared__ int base[2];
+
+    // What the blocks before this one take: thread b works it out for block b.
+    const int* part = ws + DSA_WS_PART;
+    const int b_gt = (tid < nb) ? part[2 * tid] : 0;
+    const int b_eq = (tid < nb) ? part[2 * tid + 1] : 0;
+    const int b_eq_before = dsa_sel_before(pre, b_eq);
+    const int b_take = b_gt + max(0, min(b_eq, need_eq - b_eq_before));
+    const int b_at = dsa_sel_before(pre, b_take);
+    if (tid == bx) {
+        base[0] = b_eq_before;
+        base[1] = b_at;
+    }
+    __syncthreads();
+    const int eq0 = base[0], at0 = base[1];
+
+    // This block's own positions, as in nc_dsa_indexer_select.
+    const int per = (npos + nb - 1) / nb;
+    const int a0 = bx * per, b0 = min(npos, a0 + per);
+    const int sub = (max(0, b0 - a0) + 255) / 256;
+    const int a = a0 + tid * sub, b = min(b0, a + sub);
+    int gt = 0, eq = 0;
+    for (int p = a; p < b; p++) {
+        const u32 k = dsa_order_key(sc[p]);
+        gt += k > thresh;
+        eq += k == thresh;
+    }
+    const int eq_before = eq0 + dsa_sel_before(pre, eq);
+    const int mine = gt + max(0, min(eq, need_eq - eq_before));
+    int at = at0 + dsa_sel_before(pre, mine);
+    int eq_seen = eq_before;
+    for (int p = a; p < b; p++) {
+        const u32 k = dsa_order_key(sc[p]);
+        bool take = (k > thresh);
+        if (!take && k == thresh) {
+            take = eq_seen < need_eq;
+            eq_seen++;
+        }
+        if (take && at < topk) out[at++] = p;
+    }
+    if (bx == 0 && tid == 0) sel_cnt[t] = topk;
 }
 
 // Warp-parallel Flash-Decoding MQA attention (NoPE, FP16 KV cache, FP32 accumulation).

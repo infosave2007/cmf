@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.76] — 2026-12-28
+
 ### Fixed
 - Tool calls of Qwen's XML grammar (`<function=NAME><parameter=K>`, Qwen4 and its fine-tunes, Nanbeige): an argument takes the type its tool
   declares. Arrays, numbers, booleans and objects left as strings before, `"point": "[798, 710]"` instead of `"point": [798, 710]`, and
@@ -14,6 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - `cortiq convert --quant nvfp4` encodes on all processor threads; the file is the same byte for byte.
+- NemoChonk (`mistral_large5`, CUDA) selects its sparse attention's top-k positions at long context far faster, returning the exact same
+  positions in the same order (`#339`, `#340`, contributed by @EricEngineering):
+  - `nc_dsa_indexer_select` replaces the 32-pass bisection and count pass with a 4-pass byte-wise histogram in shared memory.
+  - From 32,768 positions on (`CMF_NC_SEL_WIDE`, `0` keeps one block a row), new kernels (`nc_dsa_sel_hist`, `nc_dsa_sel_count`,
+    `nc_dsa_sel_write`) split each row across up to 128 blocks. The `run_step` path passes the graph bucket grid (`dsa_key_grid`) and
+    `scratch_est` accounts for `rows * SEL_WS * 4`.
+  - Verified bitwise identical on Tesla V100 across 440 cases (10 score distributions, 2,049–262,144 positions, 1–8 rows, all variants).
+    3-row V100 timing (`nc_dsa_indexer_select`, including per-launch Python/driver overhead): 20K 256.0 → 122.9 µs (one-block histogram),
+    50K 1,374.7 → 119.8 µs, 100K 2,513.9 → 119.3 µs, 200K 4,996.1 → 119.8 µs, 262K 6,683.6 → 121.9 µs; in `#339` on four V100S, decode
+    went from 16.9 to 40.9 tok/s at 200K tokens (one conversation) and from 30.9 to 57.4 tok/s in total (four at 76K each).
 
 ## [0.9.75] — 2026-12-27
 
