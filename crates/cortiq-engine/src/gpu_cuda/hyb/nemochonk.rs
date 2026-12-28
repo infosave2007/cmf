@@ -1985,6 +1985,7 @@ fn plan_placement(
         + rows * cfg.exp_hidden_dim * 16
         + dec_grp_bytes
         + (if big_on { pool::score_bytes(span::score_rows(rows), cap, pool::first_positions(all)) } else { cap * 4 })
+        + rows * SEL_WS * 4
         + wd_cap_bytes
         + span::room(cfg, layers, rows, 0, super::super::device_list().len())
         + (576 << 20);
@@ -8102,7 +8103,7 @@ unsafe fn go(
                                     at(&d.sel_ws, SEL_WS),
                                     cr,
                                     n,
-                                    sg.pos + n,
+                                    dsa_key_grid,
                                     cap_i,
                                     topk_i,
                                 )?;
