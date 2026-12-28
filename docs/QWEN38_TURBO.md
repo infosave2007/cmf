@@ -152,7 +152,19 @@ cortiq far-turbo qwen38-27b-q4tp.cmf qwen38-27b-turbo.cmf --exact-weights keep27
 
 `scripts/dory/router/keep27.bin` holds the fit for Qwen3.8-27B. `--o1 m,w,sink`, `--seal` and `--exact-rows` set
 the field; the window, sinks and exact rows have to fit 2052 keys. Other models with full-attention layers take the
-same command with a fit of their own; only Qwen3.8-27B has been measured.
+same command with a fit of their own.
+
+Muse Glimmer 1.5 30B needs no weights: the engine holds a fit for it, and `far-turbo` takes that one when
+`--exact-weights` is absent.
+
+```bash
+cortiq far-turbo muse-glimmer-1.5-30b-q4tp.cmf muse-glimmer-1.5-30b-q4tp-turbo.cmf
+```
+
+The file then gets the header alone and no tensor, so the DFlash drafter of the plain file serves it too (a copy or a link
+named after the turbo file). The header is for CUDA alone, where 4096 exact rows fit (`--exact-rows-cuda`): with the 248 the
+other backends hold, this fit found two planted facts of eight. On Vulkan, DX12, Metal and the processor, and in cortiq
+before 0.9.79, the file runs as the plain one it holds.
 
 `scripts/dory/q27_final.sh` and `q27_quality.sh` run the tables above, `q27_figures.py` draws the figures, and
 `JOURNAL_Q27_TURBO_2026-11-05.md` keeps the log of what was tried.

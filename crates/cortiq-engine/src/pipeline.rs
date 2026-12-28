@@ -2449,6 +2449,11 @@ pub(crate) struct O1Turbo {
     pub(crate) exact: crate::dory::ExactRows,
 }
 
+/// Said before a token of the prompt is read.
+fn over_context(tokens: usize, context: usize) -> String {
+    format!("the prompt has {tokens} tokens and the context holds {context}: raise CMF_MAX_SEQ or shorten the prompt")
+}
+
 /// Rows of a prompt read exactly on the card before the first seal, at most. Past them
 /// the rows leave the card as they are read.
 const O1_PREFIX_MAX: usize = 8192;
@@ -7228,9 +7233,9 @@ impl Pipeline {
         if prompt_rows.iter().any(|x| !x.is_finite()) {
             return Err("embedded prompt contains non-finite values".into());
         }
-        // A turbo file picks its far field by the prompt's length: an image prompt
-        // under the seal reads exact, whatever the previous request held.
-        self.o1_turbo_gate(input_ids.len());
+        // A turbo file reads an image prompt exact at any length, whatever the
+        // previous request held: the far field takes token rows only.
+        self.o1_turbo_gate(0);
         self.o1_host_gate(false);
         if !self.can_prefill_batched()
             || self.dyn_router.is_some()
@@ -7348,6 +7353,10 @@ impl Pipeline {
         task_mask: Option<&TaskMask>,
         on_token: Option<TokenCallback>,
     ) -> Result<GenerateResult, String> {
+        // Muse Glimmer on CUDA: the card's rows end at the context, and what lies past it would be read on the host.
+        if self.sandwich_batch && crate::gpu::cuda_active() && input_ids.len() >= self.kv_cache.max_seq_len {
+            return Err(over_context(input_ids.len(), self.kv_cache.max_seq_len));
+        }
         let out = self.generate_rows(input_ids, prompt_rows, max_tokens, task_mask, on_token);
         if let Some(b) = &self.hy4 {
             // (a turn goes on from the ids recorded, unless reuse is off or it was one look at the logits)

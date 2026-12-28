@@ -374,7 +374,8 @@ struct Cli {
 struct FarTurboCard {
     /// Weights that choose the rows a card keeps exact: `f32` count, then the weights
     /// (scripts/dory/router/q27_feat.py). Without them the engine's own for this model
-    /// (Muse Glimmer 1.5 30B), and no row is kept exact where it has none
+    /// (Muse Glimmer 1.5 30B; the header is for CUDA alone then), and no row is kept exact
+    /// where it has none
     #[arg(long)]
     exact_weights: Option<String>,
     /// How many rows those are
@@ -10231,19 +10232,28 @@ fn cmd_far_turbo(input: &str, output: &str, card: FarTurboCard, cpu: FarTurboCpu
         anyhow::ensure!(o.len() == 3, "--o1 wants landmarks,window,sinks, or none");
         // Without weights no row is kept exact: the far field holds the whole sealed prompt. The engine's own stay out of
         // the file: its tensors, and with them a drafter's binding, are those of the input.
+        // That fit finds two planted facts of eight with the 248 rows the other backends hold: its header is for CUDA only.
         let fit = card.exact_weights.is_none() && !cortiq_engine::dory::exact_fit(&model).is_empty();
-        let exact_rows = if card.exact_weights.is_some() || fit { card.exact_rows } else { 0 };
-        let on_cuda = card.exact_rows_cuda.or(fit.then_some(cortiq_engine::dory::EXACT_FIT_ROWS_CUDA)).filter(|_| exact_rows > 0);
+        let exact_rows = if card.exact_weights.is_some() { card.exact_rows } else { 0 };
+        let on_cuda = card.exact_rows_cuda.or(fit.then_some(cortiq_engine::dory::EXACT_FIT_ROWS_CUDA)).filter(|_| exact_rows > 0 || fit);
         anyhow::ensure!(o[1] + o[2] + exact_rows <= 2052 && o[2] + exact_rows <= 255, "window, sinks and exact rows go over what the batch kernels hold");
-        let mut turbo = serde_json::json!({ "layers": "all", "m": o[0], "w": o[1], "sink": o[2], "seal": card.seal, "exact_rows": exact_rows });
+        let mut turbo = serde_json::json!({ "layers": "all", "m": o[0], "w": o[1], "sink": o[2] });
+        if fit {
+            turbo["seal_cuda"] = card.seal.into();
+        } else {
+            turbo["seal"] = card.seal.into();
+            turbo["exact_rows"] = exact_rows.into();
+        }
         if let Some(n) = on_cuda {
             anyhow::ensure!(o[1] + o[2] + n <= cortiq_engine::dory::MAX_NEAR, "window, sinks and CUDA's exact rows go over {}", cortiq_engine::dory::MAX_NEAR);
             turbo["exact_rows_cuda"] = n.into();
         }
         keys.insert("o1_turbo".into(), turbo);
         added.push(("o1.exact.weights", weights(&card.exact_weights)?));
-        let more = on_cuda.map_or(String::new(), |n| format!(" ({n} on CUDA)"));
-        said.push(format!("on a card far field {} from {} rows, {exact_rows} exact rows{more}", card.o1, card.seal));
+        said.push(match on_cuda {
+            Some(n) if fit => format!("on CUDA far field {} from {} rows, {n} exact rows; the plain file elsewhere", card.o1, card.seal),
+            _ => format!("on a card far field {} from {} rows, {exact_rows} exact rows{}", card.o1, card.seal, on_cuda.map_or(String::new(), |n| format!(" ({n} on CUDA)"))),
+        });
     }
     if let Some(rows) = &cpu.cpu_rows {
         let o = numbers(rows);
@@ -15805,12 +15815,13 @@ mod tests {
         let card = |cuda| FarTurboCard { exact_weights: None, exact_rows: 248, exact_rows_cuda: cuda, o1: "32,1800,4".into(), seal: 8192 };
         let (same, turbo) = run("muse_glimmer", card(None));
         assert!(same);
-        assert_eq!((turbo["exact_rows"].as_u64(), turbo["exact_rows_cuda"].as_u64()), (Some(248), Some(4096)));
+        // no "seal" and no "exact_rows": every backend but CUDA, and an engine from before the fit, runs the plain file
+        assert_eq!(turbo, serde_json::json!({ "layers": "all", "m": 32, "w": 1800, "sink": 4, "seal_cuda": 8192, "exact_rows_cuda": 4096 }));
         assert_eq!(run("muse_glimmer", card(Some(1000))).1["exact_rows_cuda"], 1000);
         // no weights of its own and none in the engine: no row is kept exact, whatever is asked
         let (same, turbo) = run("qwen3", card(Some(1000)));
         assert!(same);
-        assert_eq!((turbo["exact_rows"].as_u64(), turbo.get("exact_rows_cuda")), (Some(0), None));
+        assert_eq!(turbo, serde_json::json!({ "layers": "all", "m": 32, "w": 1800, "sink": 4, "seal": 8192, "exact_rows": 0 }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

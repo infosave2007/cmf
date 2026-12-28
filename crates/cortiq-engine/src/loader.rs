@@ -2052,8 +2052,8 @@ impl Pipeline {
         let cap = std::env::var("CMF_MAX_SEQ")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            // A turbo file's rows past the seal take no device memory.
-            .unwrap_or(if model.header.provenance.as_ref().is_some_and(|p| p.get("o1_turbo").is_some()) || matches!(crate::nystrom::o1_from_env(), crate::nystrom::O1Env::Turbo(_)) {
+            // A turbo file's rows past the seal take no device memory (a header with `seal_cuda` alone: on CUDA).
+            .unwrap_or(if model.header.provenance.as_ref().and_then(|p| p.get("o1_turbo")).is_some_and(|h| h.get("seal").is_some() || h.get("seal_cuda").is_some() && crate::gpu::cuda_active()) || matches!(crate::nystrom::o1_from_env(), crate::nystrom::O1Env::Turbo(_)) {
                 usize::MAX
             } else {
                 32_768
@@ -3008,13 +3008,15 @@ impl Pipeline {
             let hint = model.header.provenance.as_ref().and_then(|p| p.get("o1_turbo"));
             if let Some(h) = hint {
                 let field = |k: &str| h.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
+                // `NAME_cuda` goes before NAME on CUDA. A header with the first alone is for CUDA only: any other backend
+                // runs the file as the plain one it holds.
+                let here = |k: &str| field(&format!("{k}_cuda")).filter(|_| crate::gpu::cuda_active()).or_else(|| field(k));
                 let mut weights = load_f32(model, "o1.exact.weights", &Overlay::None).unwrap_or_default();
-                if let (Some(cfg), Some(seal), Some(rows)) = (crate::nystrom::O1Cfg::from_json(h), field("seal"), field("exact_rows")) {
+                if let (Some(cfg), Some(seal), Some(rows)) = (crate::nystrom::O1Cfg::from_json(h), here("seal"), here("exact_rows")) {
                     // (a file that wants exact rows and carries no weights for them: the engine's own)
                     if weights.is_empty() && rows > 0 {
                         weights = crate::dory::exact_fit(model);
                     }
-                    let rows = field("exact_rows_cuda").filter(|_| crate::gpu::cuda_active()).unwrap_or(rows);
                     pipeline.o1_turbo = Some(crate::pipeline::O1Turbo {
                         cfg,
                         seal: crate::pipeline::o1_seal_for_card(seal, model.tensors.iter().map(|e| e.nbytes).sum()),
