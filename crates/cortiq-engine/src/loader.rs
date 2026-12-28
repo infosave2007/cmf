@@ -3008,8 +3008,13 @@ impl Pipeline {
             let hint = model.header.provenance.as_ref().and_then(|p| p.get("o1_turbo"));
             if let Some(h) = hint {
                 let field = |k: &str| h.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
-                let weights = load_f32(model, "o1.exact.weights", &Overlay::None).unwrap_or_default();
+                let mut weights = load_f32(model, "o1.exact.weights", &Overlay::None).unwrap_or_default();
                 if let (Some(cfg), Some(seal), Some(rows)) = (crate::nystrom::O1Cfg::from_json(h), field("seal"), field("exact_rows")) {
+                    // (a file that wants exact rows and carries no weights for them: the engine's own)
+                    if weights.is_empty() && rows > 0 {
+                        weights = crate::dory::exact_fit(model);
+                    }
+                    let rows = field("exact_rows_cuda").filter(|_| crate::gpu::cuda_active()).unwrap_or(rows);
                     pipeline.o1_turbo = Some(crate::pipeline::O1Turbo {
                         cfg,
                         seal: crate::pipeline::o1_seal_for_card(seal, model.tensors.iter().map(|e| e.nbytes).sum()),
