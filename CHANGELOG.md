@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.79] — 2026-12-29
+
+### Added
+- **Muse Glimmer 1.5 30B Turbo** ([infosave/Muse-Glimmer-1.5-30B-Turbo-cmf](https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-Turbo-cmf)): the file's header
+  turns on the O(1) far field from 8 192 tokens on CUDA, without a flag and past 32 768 tokens. @@FIG@@
+- `cortiq far-turbo` takes the engine's own weights for the exact rows where it has them (Muse Glimmer 1.5 30B) when `--exact-weights` is absent, and leaves
+  them out of the file: the plain file's DFlash drafter fits the turbo file too. That header is for CUDA alone; every other backend, and cortiq before 0.9.79,
+  runs the file as the plain one. `--exact-rows-cuda` names the exact rows on CUDA.
+
+### Fixed
+- Muse Glimmer on CUDA: a prompt longer than the context is refused before a token is read (`cortiq run` says so, `cortiq serve` answers 400
+  `context_length_exceeded`). It was read up to the context on the card and from there on the processor.
+- A turbo file reads a prompt with pictures exactly at any length; from its seal on such a request was refused.
+
 ## [0.9.78] — 2026-12-29
 
 ### Added
