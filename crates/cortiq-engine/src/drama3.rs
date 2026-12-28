@@ -32,6 +32,8 @@ pub type Frame = [u32; CODEBOOKS];
 /// Main tokens a repeated draw is looked up in, and the redraw's sampling.
 const REPEAT_WINDOW: usize = 16;
 const REDRAW: (f32, usize, f32) = (1.0, 30, 0.95);
+/// Candidates of a residual code at most (more cost likeness to the voice).
+const BOOK_TOP_K: usize = 30;
 /// Prompt rows a request may have.
 const MAX_PROMPT_ROWS: usize = 8192;
 /// Frames of one text chunk, ~27.9 s.
@@ -76,11 +78,15 @@ impl Config {
     }
 }
 
-/// How frames are drawn (the model card's settings).
+/// How frames are drawn: the authors' server settings (SGLang-Omni). The main
+/// token has no `top_k` of its own: with a cap of 30 one line in four fell
+/// silent after its first phrase and ran on to the limit.
 #[derive(Clone, Debug)]
 pub struct Options {
     pub temperature: f32,
     pub top_p: f32,
+    /// Candidates of the main token, 0: all; the other codes take 30 of them
+    /// at most.
     pub top_k: usize,
     pub seed: u64,
     /// Frames of one text chunk at most.
@@ -89,7 +95,13 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { temperature: 1.0, top_p: 0.9, top_k: 30, seed: 0, max_frames: CHUNK_FRAMES }
+        Self { temperature: 1.0, top_p: 0.9, top_k: 0, seed: 0, max_frames: CHUNK_FRAMES }
+    }
+}
+
+impl Options {
+    fn book_top_k(&self) -> usize {
+        if self.top_k == 0 { BOOK_TOP_K } else { self.top_k.min(BOOK_TOP_K) }
     }
 }
 
@@ -128,10 +140,11 @@ pub mod card {
     use cortiq_core::CmfModel;
     use std::sync::Arc;
 
-    /// Words of the call's numbers: 16 recent tokens, two draws' settings, 11
-    /// uniform numbers.
-    pub const PARAMS: usize = 16 + 3 + 3 + 11;
-    /// The candidates a draw may keep at most.
+    /// Words of the call's numbers: 16 recent tokens, the settings of a
+    /// residual draw and of the main token's redraw, 11 uniform numbers, the
+    /// main token's top_k (0: none).
+    pub const PARAMS: usize = 16 + 3 + 3 + 11 + 1;
+    /// The candidates a draw with a top_k may keep at most.
     pub const TOP_K: usize = 64;
 
     /// What a tower layer has besides its block, f16 rows as in the file; a
@@ -499,9 +512,10 @@ impl Drama3 {
             // the main head's index: 0 is the end of speech
             *p = if self.semantic(t) { (t - self.cfg.semantic + 1) as f32 } else { -1.0 };
         }
-        p[16..19].copy_from_slice(&[o.temperature, o.top_p, o.top_k.max(1) as f32]);
+        p[16..19].copy_from_slice(&[o.temperature, o.top_p, o.book_top_k() as f32]);
         p[19..22].copy_from_slice(&[REDRAW.0, REDRAW.2, REDRAW.1 as f32]);
-        p[22..].copy_from_slice(u);
+        p[22..22 + DRAWS].copy_from_slice(u);
+        p[22 + DRAWS] = o.top_k as f32;
         let sum = match own {
             Row::Speech(f) => self.code_sum(f, 2..CODEBOOKS),
             Row::Text(_) => vec![0f32; d],
@@ -545,7 +559,7 @@ impl Drama3 {
             if let Some(head) = &self.layers[l].head {
                 let logits = matmul(&h, head, 1, d, self.pool.as_deref());
                 let b = l - self.cfg.shared + 1;
-                f[b] = sample(&logits, o.temperature, o.top_k, o.top_p, u[b + 1]) as u32;
+                f[b] = sample(&logits, o.temperature, o.book_top_k(), o.top_p, u[b + 1]) as u32;
             }
         }
         Ok(Some(f))
@@ -704,7 +718,7 @@ fn log_softmax(x: &mut [f32]) {
     x.iter_mut().for_each(|v| *v -= top + sum);
 }
 
-/// An index of `logits`: the `top_k` most probable at `temperature`, those
+/// An index of `logits`: the `top_k` (0: all) most probable at `temperature`, those
 /// whose cumulated probability passes `top_p` left out, but for the first;
 /// `u` in [0, 1) picks among them.
 fn sample(logits: &[f32], temperature: f32, top_k: usize, top_p: f32, u: f32) -> usize {
@@ -714,7 +728,7 @@ fn sample(logits: &[f32], temperature: f32, top_k: usize, top_p: f32, u: f32) ->
     let total: f64 = (0..logits.len()).map(p).sum();
     let mut order: Vec<usize> = (0..logits.len()).collect();
     let down = |a: &usize, b: &usize| logits[*b].total_cmp(&logits[*a]).then(a.cmp(b));
-    let k = top_k.clamp(1, logits.len());
+    let k = if top_k == 0 { logits.len() } else { top_k.min(logits.len()) };
     if k < order.len() {
         order.select_nth_unstable_by(k - 1, down);
         order.truncate(k);
@@ -1069,6 +1083,40 @@ mod tests {
         assert!(distinct > 100 && mean(0) < 0.02 && mean(460) < 0.02);
     }
 
+    /// The card draws what the host draws from the same uniform numbers, with
+    /// a top_k and, at a temperature that lets most codes in, without one.
+    #[test]
+    #[cfg(any(feature = "cuda", feature = "gpu"))]
+    fn the_card_draws_as_the_host() {
+        if !card::Tower::here() {
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("cmf-drama3-draw-{}.cmf", std::process::id()));
+        let model = small(&path, false);
+        let mut trunk = Pipeline::from_model(&model, crate::SamplerConfig::default()).unwrap();
+        let mut d3 = Drama3::from_model(&model, None).unwrap();
+        let prompt: Vec<Row> = (2..12).map(Row::Text).collect();
+        for (top_k, temperature) in [(0, 1.0), (0, 4.0), (30, 1.0)] {
+            let o = Options { temperature, top_k, max_frames: 1, ..Options::default() };
+            let mut first = |seed: u64, host: bool| {
+                if host {
+                    d3.card = Some(None);
+                } else if matches!(d3.card, Some(None)) {
+                    d3.card = None;
+                }
+                let f = d3.generate(&mut trunk, &prompt, &o, &mut SplitMix64::new(seed), &mut Speech::default(), &mut |_| true).unwrap();
+                f.first().map(|f| (f[0], f[1]))
+            };
+            let card: Vec<_> = (0..40).map(|s| first(s, false)).collect();
+            let host: Vec<_> = (0..40).map(|s| first(s, true)).collect();
+            let same = card.iter().zip(&host).filter(|(a, b)| a == b).count();
+            let kinds = card.iter().flatten().map(|f| f.0).collect::<std::collections::HashSet<_>>().len();
+            eprintln!("top_k {top_k} temperature {temperature}: {same} of 40 the same, {kinds} main codes");
+            assert!(same >= 37 && kinds > 3, "{card:?} {host:?}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn a_tower_layer_has_an_empty_vocabulary() {
         assert!(crate::tokenizer::Tokenizer::from_bytes(NO_VOCAB).is_ok());
@@ -1083,6 +1131,9 @@ mod tests {
         assert!((0..200).all(|_| sample(&l, 1.0, 30, 0.9, rng.next_f32()) == 1));
         let n = (0..2000).filter(|_| sample(&l, 1.0, 2, 1.0, rng.next_f32()) == 2).count();
         assert!((400..700).contains(&n), "{n}");
+        // no top_k: the third is taken too
+        let n = (0..2000).filter(|_| sample(&l, 1.0, 0, 1.0, rng.next_f32()) == 0).count();
+        assert!((30..110).contains(&n), "{n}");
         // a first token past top_p is still kept
         assert_eq!(sample(&l, 1.0, 30, 0.1, rng.next_f32()), 1);
     }

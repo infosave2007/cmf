@@ -325,6 +325,9 @@ fn d3_join(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_index)
 @group(0) @binding(2) var<uniform> p: P;
 @group(0) @binding(3) var<uniform> f: F;
 var<workgroup> cnt: array<atomic<u32>, 33>;
+var<workgroup> mass: array<atomic<u32>, 64>;
+var<workgroup> kept_mass: atomic<u32>;
+var<workgroup> found: atomic<u32>;
 var<workgroup> v: array<f32, 64>;
 var<workgroup> id: array<u32, 64>;
 var<workgroup> vs: array<f32, 64>;
@@ -338,9 +341,9 @@ fn order(x: f32) -> u32 {
 }
 // from the sorted candidates, those whose cumulated probability passes top_p
 // left out, but for the first
-fn draw(m: u32, total: f32, at: u32, u: f32) -> u32 {
+fn draw(m: u32, total: f32, at: u32, u: f32, k: u32) -> u32 {
   let t = max(num(at), 1e-5);
-  let n = min(u32(num(at + 2u)), m);
+  let n = min(k, m);
   var cum = 0.0;
   var mass = 0.0;
   var kept = 0u;
@@ -358,11 +361,42 @@ fn draw(m: u32, total: f32, at: u32, u: f32) -> u32 {
   return ids[kept - 1u];
 }
 
+// The draw without a top_k: the candidates may be all of them, so nothing is
+// sorted. Probabilities as 30-bit fractions; the greatest key above which (it
+// taken in) more than `over` of them lies, a bit at a time, those of keys up
+// to `low` left out.
+fn weight(x: f32, top: f32, t: f32, total: f32) -> u32 { return u32(exp((x - top) / t) / total * 1073741824.0); }
+fn reach(l: u32, n: u32, base: u32, top: f32, t: f32, total: f32, low: u32, over: u32) -> u32 {
+  var key = 0u;
+  for (var bit = 0u; bit < 32u; bit = bit + 1u) {
+    let mid = key | (0x80000000u >> bit);
+    var s = 0u;
+    for (var i = l; i < n; i = i + 256u) {
+      let k = order(logits[i]);
+      if (k >= mid && k > low) { s = s + weight(logits[i], top, t, total); }
+    }
+    atomicAdd(&mass[base + bit], s);
+    workgroupBarrier();
+    if (atomicLoad(&mass[base + bit]) > over) { key = mid; }
+    workgroupBarrier();
+  }
+  return key;
+}
+
 @compute @workgroup_size(256)
 fn d3_pick(@builtin(local_invocation_index) l: u32) {
   let n = p.rows;
   let main = p.slot == 0u;
-  let want = min(min(max(u32(num(18u)), select(1u, u32(num(21u)), main)), 64u), n);
+  // (the main token's own top_k, 0 for none; the others share one)
+  let cap = select(u32(num(18u)), u32(num(33u)), main);
+  let want = min(min(max(cap, select(1u, u32(num(21u)), main)), 64u), n);
+  if (l < 64u) { atomicStore(&mass[l], 0u); }
+  if (l < 33u) { atomicStore(&cnt[l], 0u); }
+  if (l == 0u) {
+    atomicStore(&kept_mass, 0u);
+    atomicStore(&found, 0xffffffffu);
+  }
+  workgroupBarrier();
   var t = 0u;
   for (var bit = 0u; bit < 32u; bit = bit + 1u) {
     let mid = t | (0x80000000u >> bit);
@@ -394,15 +428,41 @@ fn d3_pick(@builtin(local_invocation_index) l: u32) {
   for (var i = l; i < n; i = i + 256u) { s = s + exp(vec2<f32>(logits[i] - top) / ts); }
   red[l] = s;
   workgroupBarrier();
-  if (l != 0u) { return; }
-  for (var i = 1u; i < 256u; i = i + 1u) { s = s + red[i]; }
+  if (l < 16u) {
+    for (var i = 1u; i < 16u; i = i + 1u) { s = s + red[l + i * 16u]; }
+    red[l] = s;
+  }
+  workgroupBarrier();
+  s = red[0];
+  for (var i = 1u; i < 16u; i = i + 1u) { s = s + red[i]; }
+  workgroupBarrier();
   if (!main) {
-    codes[p.slot] = i32(draw(m, s.x, 16u, num(23u + p.slot)));
+    if (l == 0u) { codes[p.slot] = i32(draw(m, s.x, 16u, num(23u + p.slot), cap)); }
     return;
   }
-  var c = draw(m, s.x, 16u, num(22u));
+  var c = 0u;
+  if (cap == 0u) {
+    // the keys whose cumulated probability stays within top_p, or the first
+    let lim = u32(min(num(17u), 1.0) * 1073741824.0);
+    let low = min(reach(l, n, 0u, top, ts.x, s.x, 0u, lim), order(top) - 1u);
+    var own = 0u;
+    for (var i = l; i < n; i = i + 256u) {
+      if (order(logits[i]) > low) { own = own + weight(logits[i], top, ts.x, s.x); }
+    }
+    atomicAdd(&kept_mass, own);
+    workgroupBarrier();
+    let r = u32(num(22u) * f32(atomicLoad(&kept_mass)));
+    let key = max(reach(l, n, 32u, top, ts.x, s.x, low, r), low + 1u);
+    for (var i = l; i < n; i = i + 256u) {
+      if (order(logits[i]) == key) { atomicMin(&found, i); }
+    }
+    workgroupBarrier();
+    c = atomicLoad(&found);
+  }
+  if (l != 0u) { return; }
+  if (cap != 0u) { c = draw(m, s.x, 16u, num(22u), cap); }
   var again = false;
   for (var i = 0u; i < 16u; i = i + 1u) { again = again || (c != 0u && num(i) == f32(c)); }
-  if (again) { c = draw(m, s.y, 19u, num(23u)); }
+  if (again) { c = draw(m, s.y, 19u, num(23u), u32(num(21u))); }
   codes[0] = i32(c) - 1;
 }

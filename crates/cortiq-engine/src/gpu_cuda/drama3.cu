@@ -108,18 +108,20 @@ extern "C" __global__ void d3_mv(const u16* __restrict__ W, const float* __restr
 #define KMAX 64
 // The call's numbers (`hyb/drama3.rs`): the main tokens of the last frames
 // (-1: none), the draw's temperature, top_p and top_k, the redraw's, and the
-// uniform numbers: the main token's, its redraw's, the nine codes'.
+// uniform numbers: the main token's, its redraw's, the nine codes'; the main
+// token's own top_k (0: none; the first draw's three are then the codes').
 #define P_RECENT 0
 #define P_DRAW 16
 #define P_REDRAW 19
 #define P_U 22
+#define P_MAIN_K 33
 
 // One draw from the sorted candidates: those whose cumulated probability
 // passes top_p left out, but for the first (`drama3::sample`).
-__device__ __forceinline__ int draw(const float* __restrict__ v, const int* __restrict__ id, int m, double total, const float* __restrict__ p, float u)
+__device__ __forceinline__ int draw(const float* __restrict__ v, const int* __restrict__ id, int m, double total, const float* __restrict__ p, float u, int top_k)
 {
     const float T = fmaxf(p[0], 1e-5f);
-    const int k = min((int)p[2], m);
+    const int k = min(top_k, m);
     double cum = 0.0, mass = 0.0;
     int kept = 0;
     for (; kept < k; kept++) {
@@ -153,7 +155,8 @@ extern "C" __global__ void d3_pick(const float* __restrict__ logits, int n, cons
     for (int i = 0; i < 8; i++) own[i] = i < per && tid + i * B < n ? logits[tid + i * B] : -3.4e38f;
     // the largest key that `want` values reach, a bit at a time (floats as
     // integers of the same order)
-    const int want = min(min(max((int)P[P_DRAW + 2], slot == 0 ? (int)P[P_REDRAW + 2] : 1), KMAX), n);
+    const int cap = (int)(slot == 0 ? P[P_MAIN_K] : P[P_DRAW + 2]);
+    const int want = min(min(max(cap, slot == 0 ? (int)P[P_REDRAW + 2] : 1), KMAX), n);
     u32 key[8];
     for (int i = 0; i < 8; i++) {
         const u32 b = __float_as_uint(own[i]);
@@ -196,14 +199,50 @@ extern "C" __global__ void d3_pick(const float* __restrict__ logits, int n, cons
         }
         total[d] = block_sum(s, red);
     }
-    if (tid != 0) return;
     if (slot > 0) {
-        codes[slot] = draw(vs, ids, m, total[0], P + P_DRAW, P[P_U + 1 + slot]);
+        if (tid == 0) codes[slot] = draw(vs, ids, m, total[0], P + P_DRAW, P[P_U + 1 + slot], cap);
         return;
     }
-    int c = draw(vs, ids, m, total[0], P + P_DRAW, P[P_U]);
+    int c = 0;
+    if (cap == 0) {
+        // the candidates may be all of them, so nothing is sorted: the greatest
+        // key above which (it taken in) more than a given mass lies, a bit at
+        // a time; first top_p's, then the drawn one among those above it
+        const float T = fmaxf(P[P_DRAW], 1e-5f);
+        double e[8];
+        u32 floor_key = 0, found = 0;
+        for (int i = 0; i < per; i++) e[i] = tid + i * B < n ? exp((double)((own[i] - top) / T)) / total[0] : 0.0;
+        double over = (double)P[P_DRAW + 1];
+        for (int turn = 0; turn < 2; turn++) {
+            u32 at = 0;
+            for (int bit = 31; bit >= 0; bit--) {
+                const u32 mid = at | (1u << bit);
+                double s = 0.0;
+                for (int i = 0; i < per; i++) s += key[i] >= mid && key[i] > floor_key ? e[i] : 0.0;
+                if (block_sum(s, red) > over) at = mid;
+            }
+            if (turn == 1) {
+                found = max(at, floor_key + 1);
+                break;
+            }
+            const u32 b = __float_as_uint(top);
+            floor_key = min(at, (b >> 31 ? ~b : b | 0x80000000u) - 1);
+            double s = 0.0;
+            for (int i = 0; i < per; i++) s += key[i] > floor_key ? e[i] : 0.0;
+            over = (double)P[P_U] * block_sum(s, red);
+        }
+        if (tid == 0) cnt = n - 1;
+        __syncthreads();
+        for (int i = 0; i < per; i++) {
+            if (tid + i * B < n && key[i] == found) atomicMin(&cnt, tid + i * B);
+        }
+        __syncthreads();
+        c = cnt;
+    }
+    if (tid != 0) return;
+    if (cap > 0) c = draw(vs, ids, m, total[0], P + P_DRAW, P[P_U], cap);
     bool again = false;
     for (int i = 0; i < 16; i++) again |= c != 0 && P[P_RECENT + i] == (float)c;
-    if (again) c = draw(vs, ids, m, total[1], P + P_REDRAW, P[P_U + 1]);
+    if (again) c = draw(vs, ids, m, total[1], P + P_REDRAW, P[P_U + 1], (int)P[P_REDRAW + 2]);
     codes[0] = c - 1;
 }
