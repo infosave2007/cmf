@@ -182,6 +182,7 @@ pub(super) struct H3State {
     moss: Option<moss::MoFuncs>,
     /// The kernels of the FLUX-class VAE decoder chain (`flux_vae.rs`), once compiled.
     flux_vae: Option<flux_vae::FvFuncs>,
+    pub(super) dac_funcs: Option<super::dac::DacFuncs>,
     /// Its convolutions' weights on the card.
     fv_weights: flux_vae::FvWeights,
     /// The kernels of the Qwen-Image-2.1 denoiser (`qi21.rs`), once compiled.

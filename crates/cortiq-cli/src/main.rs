@@ -14,6 +14,8 @@ mod egemma2pack;
 mod nemotron_pack;
 mod nemotron_hpack;
 mod dory2pack;
+mod drama3_cli;
+mod drama3pack;
 mod hy4pack;
 mod glmloop_pack;
 mod nemochonk_pack;
@@ -968,7 +970,8 @@ enum Commands {
         transcript: Option<String>,
     },
     Tts {
-        /// Path to a Gradium Phonon, Qwen3-TTS or OmniVoice `.cmf` model.
+        /// Path to a Gradium Phonon, Qwen3-TTS, OmniVoice, VoXtream3 or
+        /// Drama 3 `.cmf` model.
         model: String,
         /// Text to synthesize. Long input is split on sentence boundaries (Phonon).
         text: String,
@@ -978,7 +981,7 @@ enum Commands {
         /// ISO 639 code or an English name; without it the model guesses.
         #[arg(long, visible_alias = "language")]
         lang: Option<String>,
-        /// Output mono 24 kHz WAV path.
+        /// Output mono WAV path (24 kHz; Drama 3: 44.1 kHz).
         #[arg(long, default_value = "speech.wav")]
         out: String,
         /// Optional precomputed Phonon voice-latent `.safetensors` file.
@@ -1018,7 +1021,9 @@ enum Commands {
         /// "female, low pitch, british accent" or "男，四川话".
         #[arg(long)]
         instruct: Option<String>,
-        /// OmniVoice voice cloning: a 3–10 s WAV of the voice to speak with.
+        /// OmniVoice and Drama 3 voice cloning: a WAV of the voice to speak
+        /// with (3–10 s for OmniVoice, 10–30 s for Drama 3), used only with
+        /// that person's consent.
         #[arg(long)]
         ref_audio: Option<String>,
         /// The transcript of --ref-audio.
@@ -5644,6 +5649,10 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 }
                 if cortiq_engine::voxtream::is_voxtream(&m) {
                     return voxtream_cli::say(Arc::new(m), &text, lang.as_deref(), ref_audio.as_deref(), voice_file.as_deref(), &out, seed, speed);
+                }
+                if cortiq_engine::drama3::is_drama3(&m) {
+                    let ask = drama3_cli::Say { text: &text, ref_audio: ref_audio.as_deref(), ref_text: ref_text.as_deref(), temperature, seed, out: &out };
+                    return drama3_cli::say(Arc::new(m), &ask);
                 }
                 if cortiq_engine::qwen3_tts::is_qwen3_tts(&m) {
                     return qwen3_tts_say(Arc::new(m), &text, lang.as_deref().unwrap_or("en"), &voice, temperature, seed, &out);

@@ -204,6 +204,12 @@ pub(crate) struct Lin {
 }
 
 impl Lin {
+    /// A matrix given by its values, `[rows][cols]`.
+    pub(crate) fn of(w: Vec<f32>, rows: usize, cols: usize) -> Self {
+        assert_eq!(w.len(), rows * cols);
+        Self { w, b: None, rows, cols }
+    }
+
     pub(crate) fn load(model: &CmfModel, name: &str, rows: usize, cols: usize, bias: bool) -> Result<Self, String> {
         let w = crate::dit::cmf_f32(model, &format!("{name}.weight"))?;
         if w.len() != rows * cols {
@@ -666,7 +672,7 @@ pub fn generate(
 
 /// `[Cout][K][Cin]` taps (from the source `[Cout][Cin][K]`) of a causal
 /// convolution: left padding `(K-1)·dil`, stride 1.
-struct Conv {
+pub struct Conv {
     w: Vec<f32>,
     b: Vec<f32>,
     cin: usize,
@@ -676,7 +682,7 @@ struct Conv {
 }
 
 impl Conv {
-    fn load(model: &CmfModel, name: &str, cin: usize, cout: usize, k: usize, dil: usize, bias: bool) -> Result<Self, String> {
+    pub(crate) fn load(model: &CmfModel, name: &str, cin: usize, cout: usize, k: usize, dil: usize, bias: bool) -> Result<Self, String> {
         let src = crate::dit::cmf_f32(model, &format!("{name}.weight"))?;
         if src.len() != cout * cin * k {
             return Err(format!("{name}.weight: {} values, expected [{cout}, {cin}, {k}]", src.len()));
@@ -693,10 +699,29 @@ impl Conv {
         Ok(Self { w, b, cin, cout, k, dil })
     }
 
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn of(w: Vec<f32>, b: Vec<f32>, cin: usize, cout: usize, k: usize, dil: usize) -> Self {
+        Self { w, b, cin, cout, k, dil }
+    }
+
+    /// Weights `[cout][k][cin]`, bias, cin, cout, k, dilation.
+    #[cfg(any(feature = "cuda", feature = "gpu"))]
+    pub(crate) fn parts(&self) -> (&[f32], &[f32], usize, usize, usize, usize) {
+        (&self.w, &self.b, self.cin, self.cout, self.k, self.dil)
+    }
+
     /// `x` `[T][cin]` → `[T][cout]`.
-    fn apply(&self, x: &[f32], t: usize, pool: Option<&Pool>) -> Vec<f32> {
+    pub(crate) fn apply(&self, x: &[f32], t: usize, pool: Option<&Pool>) -> Vec<f32> {
+        self.apply_strided(x, t, 1, pool)
+    }
+
+    /// The same taps every `stride` rows, `[T][cin]` → `[⌈T/stride⌉][cout]`:
+    /// left padding `(K-1)·dil + 1 - stride`, zeros past the end (Fish DAC's
+    /// `CausalConvNet`).
+    pub(crate) fn apply_strided(&self, x: &[f32], t_in: usize, stride: usize, pool: Option<&Pool>) -> Vec<f32> {
         let (cin, k, dil) = (self.cin, self.k, self.dil);
-        let pad = (k - 1) * dil;
+        let pad = ((k - 1) * dil + 1).saturating_sub(stride);
+        let t = t_in.div_ceil(stride);
         let mut y = vec![0f32; t * self.cout];
         // im2col a block of rows at a time
         let block = (1usize << 22) / (k * cin).max(1);
@@ -708,12 +733,12 @@ impl Conv {
             let cp = SendMut(col.as_mut_ptr());
             par_rows(pool, nb, &|lo, hi| {
                 for r in lo..hi {
-                    let tt = t0 + r;
+                    let tt = (t0 + r) * stride;
                     for j in 0..k {
                         let src = tt as isize + (j * dil) as isize - pad as isize;
                         // SAFETY: row r of `col` belongs to this worker alone
                         let dst = unsafe { std::slice::from_raw_parts_mut(cp.get().add((r * k + j) * cin), cin) };
-                        if src < 0 {
+                        if src < 0 || src as usize >= t_in {
                             dst.fill(0.0);
                         } else {
                             dst.copy_from_slice(&x[src as usize * cin..(src as usize + 1) * cin]);
@@ -742,18 +767,42 @@ impl Conv {
 /// A transposed convolution of kernel `2s`, stride `s`, the right `k - s`
 /// samples cut (`Qwen3TTSTokenizerV2CausalTransConvNet`): `[T][cin]` →
 /// `[T·s][cout]`.
-struct ConvT {
+pub struct ConvT {
     /// `[cout·k][cin]` (rows `(o, j)`), from the source `[cin][cout][k]`.
     w: Vec<f32>,
     b: Vec<f32>,
     cin: usize,
     cout: usize,
     k: usize,
-    s: usize,
+    pub(crate) s: usize,
+}
+
+/// A step of a causal waveform coder, as a device takes the whole chain
+/// (`gpu::dac_chain`).
+#[cfg_attr(not(any(feature = "cuda", feature = "gpu")), allow(dead_code))]
+pub enum DacOp<'a> {
+    /// with its stride
+    Conv(&'a Conv, usize),
+    ConvT(&'a ConvT),
+    Snake(&'a Snake),
+    /// Set the rows aside; `Add` puts them back on top.
+    Keep,
+    Add,
 }
 
 impl ConvT {
-    fn load(model: &CmfModel, name: &str, cin: usize, cout: usize, k: usize, s: usize) -> Result<Self, String> {
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn of(w: Vec<f32>, b: Vec<f32>, cin: usize, cout: usize, k: usize, s: usize) -> Self {
+        Self { w, b, cin, cout, k, s }
+    }
+
+    /// Weights `[cout][k][cin]`, bias, cin, cout, k, stride.
+    #[cfg(any(feature = "cuda", feature = "gpu"))]
+    pub(crate) fn parts(&self) -> (&[f32], &[f32], usize, usize, usize, usize) {
+        (&self.w, &self.b, self.cin, self.cout, self.k, self.s)
+    }
+
+    pub(crate) fn load(model: &CmfModel, name: &str, cin: usize, cout: usize, k: usize, s: usize) -> Result<Self, String> {
         let src = crate::dit::cmf_f32(model, &format!("{name}.weight"))?;
         if src.len() != cin * cout * k {
             return Err(format!("{name}.weight: {} values, expected [{cin}, {cout}, {k}]", src.len()));
@@ -769,7 +818,7 @@ impl ConvT {
         Ok(Self { w, b: vec_n(model, &format!("{name}.bias"), cout)?, cin, cout, k, s })
     }
 
-    fn apply(&self, x: &[f32], t: usize, pool: Option<&Pool>) -> Vec<f32> {
+    pub(crate) fn apply(&self, x: &[f32], t: usize, pool: Option<&Pool>) -> Vec<f32> {
         let (cout, k, s) = (self.cout, self.k, self.s);
         let full = (t - 1) * s + k;
         let keep = full - (k - s);
@@ -814,19 +863,36 @@ impl ConvT {
 }
 
 /// SnakeBeta with its parameters stored as logs: `x + sin²(x·e^α) / (e^β + 1e-9)`.
-struct Snake {
+pub struct Snake {
     a: Vec<f32>,
     inv_b: Vec<f32>,
 }
 
 impl Snake {
+    #[cfg(all(test, feature = "gpu"))]
+    pub(crate) fn of(a: Vec<f32>, inv_b: Vec<f32>) -> Self {
+        Self { a, inv_b }
+    }
+
+    /// α and the factor of sin².
+    #[cfg(any(feature = "cuda", feature = "gpu"))]
+    pub(crate) fn parts(&self) -> (&[f32], &[f32]) {
+        (&self.a, &self.inv_b)
+    }
+
+    /// DAC's plain Snake, `x + sin²(α·x) / (α + 1e-9)`, α as stored.
+    pub(crate) fn plain(model: &CmfModel, name: &str, c: usize) -> Result<Self, String> {
+        let a = vec_n(model, &format!("{name}.alpha"), c)?;
+        Ok(Self { inv_b: a.iter().map(|v| 1.0 / (v + 1e-9)).collect(), a })
+    }
+
     fn load(model: &CmfModel, name: &str, c: usize) -> Result<Self, String> {
         let a = vec_n(model, &format!("{name}.alpha"), c)?.iter().map(|v| v.exp()).collect();
         let inv_b = vec_n(model, &format!("{name}.beta"), c)?.iter().map(|v| 1.0 / (v.exp() + 1e-9)).collect();
         Ok(Self { a, inv_b })
     }
 
-    fn apply(&self, x: &mut [f32], pool: Option<&Pool>) {
+    pub(crate) fn apply(&self, x: &mut [f32], pool: Option<&Pool>) {
         let c = self.a.len();
         let rows = x.len() / c;
         let xp = SendMut(x.as_mut_ptr());
@@ -871,7 +937,7 @@ struct XLayer {
     mlp_scale: Vec<f32>,
 }
 
-struct ConvNext {
+pub(crate) struct ConvNext {
     dw: Vec<f32>,
     dw_b: Vec<f32>,
     ln_w: Vec<f32>,
@@ -968,22 +1034,7 @@ impl Codec {
         let mut upsample = Vec::new();
         for (i, &f) in ratios.iter().enumerate() {
             let b = format!("{p}.upsample.{i}");
-            let dw_raw = crate::dit::cmf_f32(model, &format!("{b}.1.dwconv.conv.weight"))?;
-            if dw_raw.len() != latent * 7 {
-                return Err(format!("qwen3_tts: {b} dwconv has {} values", dw_raw.len()));
-            }
-            upsample.push((
-                ConvT::load(model, &format!("{b}.0.conv"), latent, latent, f, f)?,
-                ConvNext {
-                    dw: dw_raw,
-                    dw_b: vec_n(model, &format!("{b}.1.dwconv.conv.bias"), latent)?,
-                    ln_w: vec_n(model, &format!("{b}.1.norm.weight"), latent)?,
-                    ln_b: vec_n(model, &format!("{b}.1.norm.bias"), latent)?,
-                    pw1: Lin::load(model, &format!("{b}.1.pwconv1"), 4 * latent, latent, true)?,
-                    pw2: Lin::load(model, &format!("{b}.1.pwconv2"), latent, 4 * latent, true)?,
-                    gamma: vec_n(model, &format!("{b}.1.gamma"), latent)?,
-                },
-            ));
+            upsample.push((ConvT::load(model, &format!("{b}.0.conv"), latent, latent, f, f)?, ConvNext::load(model, &format!("{b}.1"), latent)?));
         }
         let mut blocks = Vec::new();
         for (i, &r) in ups.iter().enumerate() {
@@ -1189,7 +1240,19 @@ impl Codec {
 }
 
 impl ConvNext {
-    fn apply(&self, x: &[f32], t: usize, pool: Option<&Pool>) -> Vec<f32> {
+    pub(crate) fn load(model: &CmfModel, b: &str, c: usize) -> Result<Self, String> {
+        Ok(Self {
+            dw: vec_n(model, &format!("{b}.dwconv.conv.weight"), c * 7)?,
+            dw_b: vec_n(model, &format!("{b}.dwconv.conv.bias"), c)?,
+            ln_w: vec_n(model, &format!("{b}.norm.weight"), c)?,
+            ln_b: vec_n(model, &format!("{b}.norm.bias"), c)?,
+            pw1: Lin::load(model, &format!("{b}.pwconv1"), 4 * c, c, true)?,
+            pw2: Lin::load(model, &format!("{b}.pwconv2"), c, 4 * c, true)?,
+            gamma: vec_n(model, &format!("{b}.gamma"), c)?,
+        })
+    }
+
+    pub(crate) fn apply(&self, x: &[f32], t: usize, pool: Option<&Pool>) -> Vec<f32> {
         let c = self.ln_w.len();
         // causal depthwise k7
         let mut d = vec![0f32; t * c];

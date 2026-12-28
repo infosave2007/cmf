@@ -34,6 +34,7 @@ const HYB_SRC: &str = include_str!("hyb.cu");
 /// The DFlash 2 block on the card, on this arm's kernels.
 pub(super) mod dflash;
 pub(super) mod dfly;
+pub mod drama3;
 pub(super) mod dory;
 pub(super) mod dory2;
 mod dory_kv;

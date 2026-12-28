@@ -15,7 +15,7 @@
 //! Not in scope: per-skill delta tensors and task masks — this writes backbones.
 //! Those come from the DTG-MA path in `converter/`.
 
-use crate::{minimax_m3, npy};
+use crate::{drama3pack, minimax_m3, npy};
 use cortiq_core::format::{CMF_VERSION, CmfHeader, TensorSpec, TokenizerBundle};
 use cortiq_core::quant::{
     Q2TP_CHUNK, Q2TP_LMAX, Q4TP_LMAX, Q4TP_NIB, bf16_to_f32, f16_to_f32, f32_to_f16,
@@ -793,6 +793,14 @@ fn canon_name_for_arch(arch: &ModelArch, raw: &str, towers: MimoTowers) -> Optio
     if arch.arch_name == crate::muse_glimmer::ARCH {
         return crate::muse_glimmer::canon(raw);
     }
+    // Drama 3 (`fish_omni`): the trunk is Qwen3.5-MoE under its usual names;
+    // the codebook tower, the speech rows of the head and the codec ride
+    // along as `d3.*` (`drama3`).
+    if arch.arch_name.starts_with("qwen3_5") {
+        if raw.starts_with("d3.") {
+            return Some(raw.to_string());
+        }
+    }
     // Haru (`HaruForConditionalGeneration`): the Qwen3.5 text model under
     // `lm.`; the audio projectors, the MeanFlow head, the VibeVoice codec and
     // the latent scale ride along as `haru.*` (`haru`).
@@ -1371,6 +1379,8 @@ fn force_dsv41_vision_f16(arch: &ModelArch, name: &str, shape: &[usize]) -> bool
         && name.ends_with(".weight")
         && (name.starts_with("vision.") || name.starts_with("aligner.")))
         || lfm3_vision(arch, name)
+        // Drama 3's embeddings, heads and codec: f16 (`drama3`)
+        || (arch.arch_name.starts_with("qwen3_5") && drama3pack::keeps_f16(name))
         // Haru's projectors, MeanFlow head and codec: host-side f16 (`haru`)
         || (arch.arch_name.starts_with("qwen3_5") && name.starts_with("haru."))
         // Qwen3-TTS's text embedding, text projection, the code
@@ -1418,6 +1428,8 @@ fn lfm3_vision(arch: &ModelArch, name: &str) -> bool {
 /// use the established f16 router policy for their own source/runtime paths.
 fn force_arch_f32(arch: &ModelArch, name: &str) -> bool {
     force_f32(name)
+        // Drama 3's codec: its codebooks
+        || drama3pack::keeps_f32(name)
         // Haru's latent scale and bias: two scalars every latent goes through
         || name == "haru.latent_scale"
         || name == "haru.latent_bias"
@@ -4967,6 +4979,22 @@ impl SafeTensors {
         &mmap[self.data_start + m.start..self.data_start + m.end]
     }
 
+    /// A shard held in anonymous memory, for tensors computed from others
+    /// (Drama 3's tower) or read from another container (its `.pth` codec):
+    /// `(name, dtype, shape, little-endian bytes)`.
+    pub(crate) fn from_parts(name: &str, items: Vec<(String, &'static str, Vec<usize>, Vec<u8>)>) -> anyhow::Result<Self> {
+        let total: usize = items.iter().map(|i| i.3.len()).sum();
+        let mut map = memmap2::MmapMut::map_anon(total.max(1))?;
+        let mut tensors = Vec::with_capacity(items.len());
+        let mut at = 0;
+        for (n, dtype, shape, b) in items {
+            map[at..at + b.len()].copy_from_slice(&b);
+            tensors.push(TensorMeta { name: n, dtype: dtype.to_string(), shape, start: at, end: at + b.len() });
+            at += b.len();
+        }
+        Ok(Self { mmap: Some(map.make_read_only()?), data_start: 0, tensors, name: name.to_string() })
+    }
+
     /// `bytes`, or `None` once this shard's mapping has been released.
     pub(crate) fn try_bytes(&self, m: &TensorMeta) -> Option<&[u8]> {
         let mmap = self.mmap.as_ref()?;
@@ -5396,6 +5424,11 @@ fn source_shard_counts(dir: &Path) -> anyhow::Result<Vec<(String, usize)>> {
     if let Some(n) = ov_codec_count(dir)? {
         shards.push((OV_CODEC_SHARD.to_string(), n));
     }
+    if let Some(n) = drama3pack::codec_count(dir)? {
+        let config: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
+        shards.push((drama3pack::TOWER_SHARD.to_string(), drama3pack::tower_count(&config)?));
+        shards.push((drama3pack::CODEC_SHARD.to_string(), n));
+    }
     Ok(shards)
 }
 
@@ -5556,6 +5589,23 @@ pub(crate) fn open_model_filtered(
     }
     if !completed_shards.contains(OV_CODEC_SHARD) {
         shards.extend(open_ov_codec_shard(dir)?);
+    }
+    if drama3pack::is_drama3(dir) {
+        let config: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
+        for st in &mut shards {
+            drama3pack::split_head(st, &config)?;
+        }
+        if !completed_shards.contains(drama3pack::TOWER_SHARD) {
+            // its tensors are spread over the source shards: every one is read
+            let mut all = open_model_filtered_main(dir, &Default::default())?;
+            shards.push(drama3pack::tower_shard(&mut all, &config)?);
+        }
+        for st in &mut shards {
+            drama3pack::drop_tower(st);
+        }
+        if !completed_shards.contains(drama3pack::CODEC_SHARD) {
+            shards.extend(drama3pack::codec_shard(dir)?);
+        }
     }
     Ok(shards)
 }
@@ -8171,6 +8221,11 @@ fn build_minimax_m3_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch
 }
 
 pub(crate) fn build_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch> {
+    // Drama 3: the trunk is Qwen3.5-MoE (`text_config`); the codebook tower
+    // and the codec ride in provenance and under `d3.*`.
+    if drama3pack::is_drama3_config(config) {
+        return build_arch(&drama3pack::trunk_config(config)?);
+    }
     // Haru: the language model is Qwen3.5 text (`lm`); the speech parts
     // ride in provenance and under `haru.*`.
     if config.get("model_type").and_then(|v| v.as_str()) == Some("haru") {
@@ -12792,6 +12847,14 @@ pub fn run_convert_multi_excluding(
             "codec": codec,
             "generation": generation,
         });
+        p
+    } else {
+        provenance
+    };
+    // Drama 3: the checkpoint config (special ids, the codebook tower).
+    let provenance = if drama3pack::is_drama3_config(&config) {
+        let mut p = provenance;
+        p["drama3"] = serde_json::json!({ "config": config.clone() });
         p
     } else {
         provenance

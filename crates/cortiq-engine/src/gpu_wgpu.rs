@@ -35,6 +35,8 @@ pub(crate) mod qi21_vae;
 pub(crate) mod h3;
 /// The MiniMax-H3 VAE encoder's convolution chain.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) mod dac;
+pub(crate) mod drama3;
 pub(crate) mod h3_conv;
 /// SeedVR2 (NaDiT and the 3-D VAE) as resident device programs.
 #[cfg_attr(target_os = "macos", allow(dead_code))]

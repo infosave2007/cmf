@@ -293,6 +293,14 @@ pub fn recipes(m: &CmfModel) -> Vec<Recipe> {
                 .with([Field::choices("language", offered, Some("en".into())), Field::number("speed", 2.0, 6.0, 0.5), seed()]),
         ];
     }
+    if e::drama3::is_drama3(m) {
+        // The language is read from the text; a voice comes with its transcript.
+        return vec![
+            Recipe::new(Kind::Speech, Words::Needed, Command::Tts { reference_text: true })
+                .takes(Input { key: "audio", min: 0, max: 1, cutout: false })
+                .with([Field::text("ref_text"), seed()]),
+        ];
+    }
     if e::qwen3_tts::is_qwen3_tts(m) {
         let Ok(cfg) = e::qwen3_tts::Qwen3TtsConfig::from_model(m) else { return Vec::new() };
         let voices = cfg.speaker_names().into_iter().map(str::to_string).collect::<Vec<_>>();
