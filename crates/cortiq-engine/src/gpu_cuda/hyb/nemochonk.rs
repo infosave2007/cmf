@@ -778,6 +778,9 @@ struct Fx {
     dsa_kv_put: cs::CUfunction,
     dsa_indexer_score: cs::CUfunction,
     dsa_indexer_select: cs::CUfunction,
+    dsa_sel_hist: cs::CUfunction,
+    dsa_sel_count: cs::CUfunction,
+    dsa_sel_write: cs::CUfunction,
     dsa_attn: cs::CUfunction,
     dsa_attn4: cs::CUfunction,
     dsa_take: cs::CUfunction,
@@ -1613,6 +1616,7 @@ struct Dev {
     ix_scores: Buf,
     sel_pos: Buf,
     sel_cnt: Buf,
+    sel_ws: Buf,
     dsa_o: Buf,
     dsa_op: [Buf; 2],
     // FFN / MoE scratch
@@ -2665,6 +2669,9 @@ fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         dsa_kv_put: func(module, "nc_dsa_kv_put")?,
         dsa_indexer_score: func(module, "nc_dsa_indexer_score")?,
         dsa_indexer_select: func(module, "nc_dsa_indexer_select")?,
+        dsa_sel_hist: func(module, "nc_dsa_sel_hist")?,
+        dsa_sel_count: func(module, "nc_dsa_sel_count")?,
+        dsa_sel_write: func(module, "nc_dsa_sel_write")?,
         dsa_attn: func(module, "nc_dsa_attn")?,
         dsa_attn4: func(module, "nc_dsa_attn4")?,
         dsa_take: func(module, "nc_dsa_take")?,
@@ -3084,6 +3091,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
     };
     let sel_pos = f4(rows * cfg.ix_topk)?;
     let sel_cnt = f4(rows)?;
+    let sel_ws = f4(rows * SEL_WS)?;
     let dsa_o = f4(rows * mqa_q_dim)?;
     let dsa_op = [h2(rows * mqa_q_dim)?, h2(rows * mqa_q_dim)?];
 
@@ -3931,6 +3939,7 @@ fn build(c: &Ctx, st: &mut State, g: &Globals, layers: &[Layer], cfg: &Cfg) -> R
         ix_scores,
         sel_pos,
         sel_cnt,
+        sel_ws,
         dsa_o,
         dsa_op,
         dh,
@@ -8084,20 +8093,18 @@ unsafe fn go(
                                     ),
                                 )?;
                                 let topk_i = cfg.ix_topk as i32;
-                                c.launch(
-                                    f.dsa_indexer_select,
-                                    (n as u32, 1),
-                                    256,
-                                    0,
-                                    kargs!(
-                                        at(&d.ix_scores, cap_i as usize),
-                                        at(&d.sel_pos, cfg.ix_topk),
-                                        at(&d.sel_cnt, 1),
-                                        cr,
-                                        n_i,
-                                        cap_i,
-                                        topk_i
-                                    ),
+                                launch_dsa_select(
+                                    c,
+                                    f,
+                                    at(&d.ix_scores, cap_i as usize),
+                                    at(&d.sel_pos, cfg.ix_topk),
+                                    at(&d.sel_cnt, 1),
+                                    at(&d.sel_ws, SEL_WS),
+                                    cr,
+                                    n,
+                                    sg.pos + n,
+                                    cap_i,
+                                    topk_i,
                                 )?;
                             }
                         }
@@ -8764,6 +8771,50 @@ unsafe fn read_out(c: &Ctx, d: &Dev, cfg: &Cfg, streams: u64, row0: usize, out_n
 }
 
 /// `CMF_NC_MTP_CACHE_ONLY=0`: the draft layer computes attention and experts for the rows it drafts nothing from, too.
+/// A row's work space for the many-block top-k, in ints (`DSA_WS` in nemochonk.cu).
+const SEL_WS: usize = 1312;
+
+/// Rows that see this many positions or more are selected by the kernels that split a row over many
+/// blocks (`CMF_NC_SEL_WIDE=<positions>`, 32768 by default; 0: always one block a row).
+fn sel_wide_from() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_NC_SEL_WIDE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(32768))
+}
+
+/// The indexer's top-k for the `n` rows of one conversation, the last of which sees `seen` positions:
+/// one block a row, or from `sel_wide_from()` positions on, four histogram passes, a count and a write
+/// over `nb` blocks a row. The same positions either way.
+#[allow(clippy::too_many_arguments)]
+unsafe fn launch_dsa_select(
+    c: &Ctx,
+    f: &Fx,
+    scores: u64,
+    sel_pos: u64,
+    sel_cnt: u64,
+    ws: u64,
+    cr: u64,
+    n: usize,
+    seen: usize,
+    cap_i: i32,
+    topk_i: i32,
+) -> Res<()> {
+    let n_i = n as i32;
+    let wide = sel_wide_from();
+    unsafe {
+        if wide == 0 || seen < wide {
+            return c.launch(f.dsa_indexer_select, (n as u32, 1), 256, 0, kargs!(scores, sel_pos, sel_cnt, cr, n_i, cap_i, topk_i));
+        }
+        let nb = seen.div_ceil(2048).clamp(1, 128) as u32;
+        let nb_i = nb as i32;
+        cu::memset_d8_async(ws, 0, n * SEL_WS * 4, c.stream).map_err(derr)?;
+        for level in 0..4i32 {
+            c.launch(f.dsa_sel_hist, (nb, n as u32), 256, 0, kargs!(scores, ws, cr, n_i, cap_i, topk_i, level, nb_i))?;
+        }
+        c.launch(f.dsa_sel_count, (nb, n as u32), 256, 0, kargs!(scores, ws, cr, n_i, cap_i, topk_i, nb_i))?;
+        c.launch(f.dsa_sel_write, (nb, n as u32), 256, 0, kargs!(scores, sel_pos, sel_cnt, ws, cr, n_i, cap_i, topk_i, nb_i))
+    }
+}
+
 fn mtp_cache_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("CMF_NC_MTP_CACHE_ONLY").as_deref() != Ok("0"))
@@ -8976,20 +9027,18 @@ unsafe fn run_mtp_step(
                     ),
                 )?;
                 let topk_i = cfg.ix_topk as i32;
-                c.launch(
-                    f.dsa_indexer_select,
-                    (n as u32, 1),
-                    256,
-                    0,
-                    kargs!(
-                        at(&d.ix_scores, cap_i as usize),
-                        at(&d.sel_pos, cfg.ix_topk),
-                        at(&d.sel_cnt, 1),
-                        cr,
-                        n_i,
-                        cap_i,
-                        topk_i
-                    ),
+                launch_dsa_select(
+                    c,
+                    f,
+                    at(&d.ix_scores, cap_i as usize),
+                    at(&d.sel_pos, cfg.ix_topk),
+                    at(&d.sel_cnt, 1),
+                    at(&d.sel_ws, SEL_WS),
+                    cr,
+                    n,
+                    sg.pos + n,
+                    cap_i,
+                    topk_i,
                 )?;
             }
             let (nh_i, kvh_i, topk_i, sparse_i) = (
