@@ -214,6 +214,12 @@ pub fn encode_group(group: &[f32; GROUP], inv_global: f32) -> ([u8; GROUP_BYTES]
 /// Quantize a row-major `[rows, cols]` f32 matrix into the `nvfp4` payload: the tensor factor of [`global_for`]
 /// and [`encode_group`] for every 16 elements of a row. `cols % 16 == 0`; a value that is not finite is refused.
 pub fn quantize(vals: &[f32], rows: usize, cols: usize) -> Result<Vec<u8>, String> {
+    quantize_threads(vals, rows, cols, 1)
+}
+
+/// [`quantize`] spread over up to `threads` threads, a share of the groups each: the bytes are the same, no group
+/// reads another. A small matrix takes fewer threads.
+pub fn quantize_threads(vals: &[f32], rows: usize, cols: usize, threads: usize) -> Result<Vec<u8>, String> {
     let n = nbytes(rows, cols).ok_or_else(|| format!("nvfp4: [{rows}, {cols}] is not a shape of the format"))?;
     if vals.len() != rows * cols {
         return Err(format!("nvfp4: {} values for [{rows}, {cols}]", vals.len()));
@@ -233,10 +239,24 @@ pub fn quantize(vals: &[f32], rows: usize, cols: usize) -> Result<Vec<u8>, Strin
     let mut out = vec![0u8; n];
     let (codes, rest) = out.split_at_mut(scale_offset(rows, cols));
     let (scales, tail) = rest.split_at_mut(rows * cols / GROUP);
-    for ((v, c), s) in vals.as_chunks::<GROUP>().0.iter().zip(codes.chunks_exact_mut(GROUP_BYTES)).zip(scales) {
-        let (cb, sb) = encode_group(v, inv);
-        c.copy_from_slice(&cb);
-        *s = sb;
+    let encode = |vals: &[f32], codes: &mut [u8], scales: &mut [u8]| {
+        for ((v, c), s) in vals.as_chunks::<GROUP>().0.iter().zip(codes.chunks_exact_mut(GROUP_BYTES)).zip(scales) {
+            let (cb, sb) = encode_group(v, inv);
+            c.copy_from_slice(&cb);
+            *s = sb;
+        }
+    };
+    let encode = &encode;
+    const GROUPS_PER_THREAD: usize = 1024;
+    let per = scales.len().div_ceil(threads.max(1)).max(GROUPS_PER_THREAD);
+    if per >= scales.len() {
+        encode(vals, codes, scales);
+    } else {
+        std::thread::scope(|sc| {
+            for ((v, c), s) in vals.chunks(per * GROUP).zip(codes.chunks_mut(per * GROUP_BYTES)).zip(scales.chunks_mut(per)) {
+                sc.spawn(move || encode(v, c, s));
+            }
+        });
     }
     tail.copy_from_slice(&g.to_le_bytes());
     Ok(out)
@@ -383,6 +403,17 @@ mod tests {
         }
         let (num, den) = vals.iter().zip(&d).fold((0f64, 0f64), |(n, q), (a, b)| (n + ((a - b) as f64).powi(2), q + (*a as f64).powi(2)));
         assert!((num / den).sqrt() < 0.1, "relative error {}", (num / den).sqrt());
+    }
+
+    #[test]
+    fn quantize_writes_the_same_bytes_with_any_number_of_threads() {
+        // 5 x 1 024 groups + 6: the last share is short
+        let (rows, cols) = (2, 41 * 1000 / GROUP * GROUP + GROUP);
+        let vals = noise(rows * cols, 11);
+        let one = quantize(&vals, rows, cols).unwrap();
+        for threads in [0, 2, 3, 7, 64] {
+            assert!(quantize_threads(&vals, rows, cols, threads).unwrap() == one, "{threads} threads");
+        }
     }
 
     #[test]
