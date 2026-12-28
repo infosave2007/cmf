@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.77] — 2026-12-28
+
+### Added
+- **Fish Audio Drama 3** speech (`fishaudio/drama-3` → CMF, `#343`, [infosave/Drama-3-cmf](https://huggingface.co/infosave/Drama-3-cmf)):
+  converter, 44.1 kHz Fish DAC audio codec (10 codebooks), CUDA, Vulkan (`wgpu`) and CPU runtime, CLI `tts` command, server media panel
+  recipe, multi-speaker dialogues with expressive cues (`[whisper]`, `[laughs]`), and voice cloning from a reference recording.
+  - On an NVIDIA A100-80GB (~1 minute of speech, where the authors' PyTorch reference runs at 39.7 frames/s; 21.5 frames = 1 s of speech):
+    `q4tp` (20.9 GB) runs at **102.9 frames/s** on CUDA (56.3 s speech in 32.0 s, 22.7 GB VRAM) and **58.4** on Vulkan (54.0 s in 54.7 s);
+    `q8_2f` (36.5 GB) runs at **88.7** on CUDA (62.7 s in 47.6 s, 38.0 GB VRAM) and **56.8** on Vulkan (65.6 s in 67.5 s).
+  - Draws the main semantic token without a `top_k` limit (matching the authors' SGLang guidance, keeping `top_k=30` on the other 9
+    codebooks), reducing whispered-line silent drop-outs from ~1 in 4 to 1 in 50.
+  - Whisper large-v3 reads 11 lines across 5 languages with 0% CER (`q8_2f` checked on CUDA); voice clone cosine similarity is 0.95–0.98.
+  - Model card added at `docs/hf/Drama-3-cmf.md`.
+
+### Changed
+- Vulkan (`wgpu`): prompt evaluation over `q8_2f` MoE experts with a shared expert runs in one GPU graph instead of falling back to the CPU
+  (`67.5 s` vs `270 s` total on Drama 3 `q8_2f`; `#343`). Also benefits other `q8_2f` MoE files.
+- NemoChonk (`mistral_large5`, CUDA): Volta/Turing Tensor Core DSA indexer scorer `nc_dsa_indexer_score_tc` (`sm_70`/`sm_75`,
+  `ix_nh == 8`, `ix_hd == 128`; `CMF_NC_SCORE_TC=0` falls back to scalar FP32; `#342`). Shares coalesced `uint4` `ik_cache` loads across
+  up to 4 query rows × 8 heads using `mma.sync.aligned.m8n8k4` with dynamic per-`(row, head)` FP16 scaling into FP32 accumulation and
+  warp-shuffle reduction.
+  - Tesla V100 microbenchmark (200K keys, median µs/layer): 297.0 → 127.0 (`n=1`, 2.34×), 519.2 → 122.9 (`n=2`, 4.22×),
+    960.5 → 144.4 (`n=4` MTP, 6.65×), 1,961.0 → 264.2 (`n=8`, 7.42×).
+  - Live 4× Tesla V100 end-to-end (`168,108`-token needle): exact needle retrieved, prefill `1,018.9 tok/s`, decode **`55.66 tok/s`**
+    (short context `77.36 tok/s`).
+
 ## [0.9.76] — 2026-12-28
 
 ### Fixed
