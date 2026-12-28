@@ -83,6 +83,8 @@ pub mod voxtream_text;
 mod omnivoice_langs;
 pub mod qwen3_tts;
 pub mod haru;
+pub mod fish_dac;
+pub mod drama3;
 pub mod lfm3_vl;
 pub mod linear_core;
 pub mod loader;

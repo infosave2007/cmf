@@ -6576,6 +6576,21 @@ pub fn conv_chain(steps: &[ConvStep<'_>], x: &[f32], c: usize, h: usize, w: usiz
     }
 }
 
+/// A causal waveform coder's steps over each of `parts` (`[t][c]` rows,
+/// windows of one signal) on the card, or None where the backend has no such
+/// chain (the caller runs its own).
+#[allow(unused_variables)]
+pub fn dac_chain(ops: &[crate::qwen3_tts::DacOp<'_>], parts: &[&[f32]]) -> Option<Vec<Vec<f32>>> {
+    match backend() {
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::dac_chain(ops, parts),
+        #[cfg(feature = "gpu")]
+        Backend::Wgpu => crate::gpu_wgpu::dac::dac_chain(ops, parts),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    }
+}
+
 /// A SeedVR2 weight matrix `[rows][cols]` where it lies in the container. The
 /// card keeps it as an f16 plane under `idx`; the bytes are read, and a
 /// quantized tensor decoded, only when that plane is not there.

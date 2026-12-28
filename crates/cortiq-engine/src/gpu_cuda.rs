@@ -1161,6 +1161,10 @@ pub use bake::{BakeGdn, BakeGdnW, BkAttn, BkFull, BkLayer, BkOut, BkStep, bake_a
 /// quantize-moe's GPTQ host parts on the card (the row-square GEMM, SFq's
 /// code refinement); declared after `kargs!`, which it uses.
 mod gptq;
+/// A DAC waveform decoder's chain (Drama 3); declared after `kargs!`, which
+/// it uses.
+mod dac;
+pub use dac::dac_chain;
 pub use gptq::{gptq_fold_chol_inv, gptq_gemm_rows_square, gptq_refine_rows};
 mod tpenc;
 pub use tpenc::{gptq_sweep, tp_encode, tp_place_q2};
@@ -4749,6 +4753,9 @@ pub fn dory_kv_bytes(id: u64) -> Option<u64> {
 pub fn hybrid_kernels_ready() -> bool {
     ctx().is_some_and(|c| hyb::kernels_ready(&c.st.lock().unwrap()))
 }
+
+/// Drama 3's codebook tower, a frame in one graph.
+pub use hyb::drama3;
 
 /// The hybrid arm's MTP draft chain: `k` greedy drafts in one graph
 /// (`hyb::mtp_chain`). Err(false) declined, Err(true) failed after admission.
