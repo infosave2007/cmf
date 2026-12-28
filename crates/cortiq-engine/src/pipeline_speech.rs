@@ -178,3 +178,104 @@ impl Pipeline {
         out
     }
 }
+
+// (macOS runs a prompt of rows elsewhere, not in this graph)
+#[cfg(all(test, not(target_os = "macos"), any(feature = "cuda", feature = "gpu")))]
+mod tests {
+    use super::Pipeline;
+    use cortiq_core::CmfModel;
+    use cortiq_core::format::{CMF_VERSION, CmfHeader, TensorSpec};
+    use cortiq_core::quant::{dequant_q8_2f, encode_q8_2f, f32_to_f16};
+    use cortiq_core::types::TensorDtype;
+    use std::sync::Arc;
+
+    const D: usize = 256;
+
+    /// One Qwen3.5-MoE layer with random weights: 16 experts, top-4, a shared
+    /// expert behind a gate; `plain`: the same values in f16.
+    fn small(path: &std::path::Path, plain: bool) -> Arc<CmfModel> {
+        let (experts, inter, hd) = (16usize, 128usize, 64usize);
+        let mut state = 5u64;
+        let mut specs = Vec::new();
+        let mut add = |name: String, shape: Vec<usize>, by: f32, half: bool| {
+            let mut v: Vec<f32> = (0..shape.iter().product())
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((state >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * by
+                })
+                .collect();
+            let block = !half && shape.len() == 2;
+            let mut data = Vec::new();
+            if block {
+                data = encode_q8_2f(&v, shape[0], shape[1]);
+                dequant_q8_2f(&data, shape[0], shape[1], &mut v);
+            }
+            let dtype = if block && !plain { TensorDtype::Q8_2f } else { TensorDtype::F16 };
+            if dtype == TensorDtype::F16 {
+                data = v.iter().flat_map(|&v| f32_to_f16(v).to_le_bytes()).collect();
+            }
+            specs.push(TensorSpec { name, dtype, shape, data });
+        };
+        let l = "model.layers.0";
+        for (n, r, c) in [("q_proj", 4 * hd, D), ("k_proj", 2 * hd, D), ("v_proj", 2 * hd, D), ("o_proj", D, 4 * hd)] {
+            add(format!("{l}.self_attn.{n}.weight"), vec![r, c], 0.3, false);
+        }
+        for e in (0..experts).map(|e| format!("experts.{e}")).chain(["shared_expert".to_string()]) {
+            for (n, r, c) in [("gate_proj", inter, D), ("up_proj", inter, D), ("down_proj", D, inter)] {
+                add(format!("{l}.mlp.{e}.{n}.weight"), vec![r, c], 0.6, false);
+            }
+        }
+        // (choices far enough apart that rounding does not turn them)
+        add(format!("{l}.mlp.gate.weight"), vec![experts, D], 0.6, true);
+        add(format!("{l}.mlp.shared_expert_gate.weight"), vec![1, D], 0.6, true);
+        for n in ["input_layernorm", "post_attention_layernorm"] {
+            add(format!("{l}.{n}.weight"), vec![D], 0.2, true);
+        }
+        add("model.embed_tokens.weight".into(), vec![32, D], 2.0, true);
+        add("model.norm.weight".into(), vec![D], 0.2, true);
+        let header: CmfHeader = serde_json::from_value(serde_json::json!({
+            "format": "cmf", "version": CMF_VERSION, "quant_type": "Q8_2F",
+            "arch": {
+                "arch_name": "qwen3_5_moe_text", "hidden_size": D, "intermediate_size": inter, "num_layers": 1, "num_attention_heads": 4, "num_kv_heads": 2,
+                "head_dim": hd, "vocab_size": 32, "layer_types": ["FullAttention"], "rms_norm_eps": 1e-6, "norm_style": "gemma", "rope_theta": 1e6,
+                "tie_word_embeddings": true, "attention_sink": false, "max_position_embeddings": 512,
+                "moe": {"num_experts": experts, "top_k": 4, "moe_intermediate_size": inter, "shared_expert_intermediate_size": inter}
+            }
+        }))
+        .unwrap();
+        CmfModel::write(path, &header, &specs, None, None).unwrap();
+        Arc::new(CmfModel::open(path).unwrap())
+    }
+
+    /// q8_2f experts with a shared one, a prompt in one pass on the card: the
+    /// rows of the same weights on the host.
+    #[test]
+    fn a_shared_expert_rides_the_card_s_prompt() {
+        if !crate::drama3::card::Tower::here() {
+            return;
+        }
+        let path = |n: &str| std::env::temp_dir().join(format!("cmf-shared-{n}-{}.cmf", std::process::id()));
+        let (card, host) = (small(&path("a"), false), small(&path("b"), true));
+        let rows: Vec<f32> = (0..200 * D).map(|i| ((i * 7919 + i / 13) % 2003) as f32 / 1001.5 - 1.0).collect();
+        let run = |m: &Arc<CmfModel>| Pipeline::from_model(m, crate::SamplerConfig::default()).unwrap().speech_prefill_rows(&rows).unwrap();
+        let a = run(&card);
+        let b = {
+            let _host = crate::gpu::pause_gpu();
+            run(&host)
+        };
+        let mut off: Vec<f32> = a
+            .chunks_exact(D)
+            .zip(b.chunks_exact(D))
+            .map(|(a, b)| {
+                let (d, n) = a.iter().zip(b).fold((0f32, 0f32), |(d, n), (a, b)| (d + (a - b).powi(2), n + b * b));
+                (d / n).sqrt()
+            })
+            .collect();
+        off.sort_by(f32::total_cmp);
+        eprintln!("rows off by {:.5} (middle), {:.5} (nine of ten): the same, card and host", off[100], off[180]);
+        assert!(off[100] < 0.01 && off[180] < 0.03, "{off:?}");
+        for n in ["a", "b"] {
+            let _ = std::fs::remove_file(path(n));
+        }
+    }
+}

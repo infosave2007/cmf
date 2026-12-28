@@ -815,7 +815,7 @@ pub(crate) fn prefill_job(
     hidden: usize,
     inter: usize,
     slots: usize,
-    n_exp: usize,
+    buckets: usize,
     k: usize,
 ) -> PrefillJob {
     let u = params(c, hidden, inter, slots, 0, 0);
@@ -852,7 +852,7 @@ pub(crate) fn prefill_job(
     PrefillJob {
         gu_bg,
         dn_bg,
-        gu_grid: ((inter as u32).div_ceil(64), n_exp as u32, z),
-        dn_grid: ((hidden as u32).div_ceil(64), n_exp as u32, z),
+        gu_grid: ((inter as u32).div_ceil(64), buckets as u32, z),
+        dn_grid: ((hidden as u32).div_ceil(64), buckets as u32, z),
     }
 }

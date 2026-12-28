@@ -38380,11 +38380,13 @@ pub fn forward_batch_graph_at(
                     bgraph_refused("site:5979");
                     return batch_outcome(o1_started || state_started, false);
                 }
-                // q8_2f experts ride only the expert-grouped pair, which
-                // buckets routed experts (no shared slot).
+                // q8_2f experts ride only the expert-grouped pair; a shared
+                // expert is the last bucket of it (`CMF_M8_SHARED=0`: refused
+                // as before), a gate of its own read in f32.
                 if *q82
                     && (act.code() == 3
-                        || *has_shared
+                        || *has_shared && std::env::var("CMF_M8_SHARED").as_deref() == Ok("0")
+                        || moe_r4::bucket_count(*n_exp, *has_shared).is_none()
                         || !moe_q82::fits(hidden, *mi)
                         || moe_q82::prefill(c).is_none()
                         || moe_r4::prefill(c).is_none())
@@ -38407,6 +38409,10 @@ pub fn forward_batch_graph_at(
                     bgraph_refused("site:5985");
                     return batch_outcome(o1_started || state_started, false);
                 };
+                if *q82 && *shared_gated && sgate.kind != 4 {
+                    bgraph_refused("q8_2f MoE: the shared expert's gate is not f32");
+                    return batch_outcome(o1_started || state_started, false);
+                }
                 if *q82 && router.kind != 4 && !gemmable(&router) {
                     bgraph_refused("q8_2f MoE: router weight neither f32 nor gemmable");
                     return batch_outcome(o1_started || state_started, false);
@@ -39856,7 +39862,7 @@ pub fn forward_batch_graph_at(
                 top_k,
                 q82: true,
                 ..
-            } => Some((*n_exp, *top_k + 1)),
+            } => Some((*n_exp + 1, *top_k + 1)),
             _ => None,
         })
         .map(|(mn, ms)| {
@@ -42659,7 +42665,9 @@ pub fn forward_batch_graph_at(
                 );
                 let n_ent = k * slots;
                 let (goff, gent, ypart) = moeg8_bufs.as_ref().unwrap();
-                let gr_u = uniform_u32x4(c, [*n_exp as u32, n_ent as u32, 0, 0]);
+                // (a shared expert is the block after the routed ones)
+                let buckets = *n_exp + usize::from(*has_shared);
+                let gr_u = uniform_u32x4(c, [buckets as u32, n_ent as u32, 0, 0]);
                 let gs_u =
                     uniform_u32x4(c, [hidden as u32, slots as u32, (k * hidden) as u32, 0]);
                 let bg_gr = bind_pairs(
@@ -42671,7 +42679,7 @@ pub fn forward_batch_graph_at(
                     bind_pairs(c, &pg.sum_l, &[(0, ypart), (1, mwt), (2, &ob), (3, &gs_u)]);
                 let job = moe_q82::prefill_job(
                     c, &p8, gate_all, up_all, down_all, &n1, goff, gent, mact, ypart, hidden,
-                    *mi, slots, *n_exp, k,
+                    *mi, slots, buckets, k,
                 );
                 let mut pass = begin_pass(&mut enc);
                 pass.set_pipeline(&c.moe_select_b);
