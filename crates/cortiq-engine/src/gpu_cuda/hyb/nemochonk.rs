@@ -777,6 +777,7 @@ struct Fx {
     layernorm: cs::CUfunction,
     dsa_kv_put: cs::CUfunction,
     dsa_indexer_score: cs::CUfunction,
+    dsa_indexer_score_tc: cs::CUfunction,
     dsa_indexer_select: cs::CUfunction,
     dsa_sel_hist: cs::CUfunction,
     dsa_sel_count: cs::CUfunction,
@@ -2669,6 +2670,7 @@ fn compile_fx(c: &Ctx, cfg: &Cfg) -> Res<Fx> {
         layernorm: func(module, "nc_layernorm")?,
         dsa_kv_put: func(module, "nc_dsa_kv_put")?,
         dsa_indexer_score: func(module, "nc_dsa_indexer_score")?,
+        dsa_indexer_score_tc: func(module, "nc_dsa_indexer_score_tc")?,
         dsa_indexer_select: func(module, "nc_dsa_indexer_select")?,
         dsa_sel_hist: func(module, "nc_dsa_sel_hist")?,
         dsa_sel_count: func(module, "nc_dsa_sel_count")?,
@@ -8076,22 +8078,19 @@ unsafe fn go(
                                     0,
                                     kargs!(ix.weights_proj.ptr, ih_i, dim_i, at(&d.x, dim), at(&d.iw_f, cfg.ix_nh), w_scale, n_i),
                                 )?;
-                                c.launch(
-                                    f.dsa_indexer_score,
-                                    (dsa_key_grid.div_ceil(8) as u32, n as u32),
-                                    256,
-                                    0,
-                                    kargs!(
-                                        at(&d.iq_f, cfg.ix_nh * cfg.ix_hd),
-                                        at(&d.iw_f, cfg.ix_nh),
-                                        ik_cache_ptr,
-                                        at(&d.ix_scores, cap_i as usize),
-                                        cr,
-                                        n_i,
-                                        cap_i,
-                                        ih_i,
-                                        ix_hd_i
-                                    ),
+                                launch_dsa_score(
+                                    c,
+                                    f,
+                                    at(&d.iq_f, cfg.ix_nh * cfg.ix_hd),
+                                    at(&d.iw_f, cfg.ix_nh),
+                                    ik_cache_ptr,
+                                    at(&d.ix_scores, cap_i as usize),
+                                    cr,
+                                    n,
+                                    dsa_key_grid,
+                                    cap_i,
+                                    ih_i,
+                                    ix_hd_i,
                                 )?;
                                 let topk_i = cfg.ix_topk as i32;
                                 launch_dsa_select(
@@ -8772,6 +8771,49 @@ unsafe fn read_out(c: &Ctx, d: &Dev, cfg: &Cfg, streams: u64, row0: usize, out_n
 }
 
 /// `CMF_NC_MTP_CACHE_ONLY=0`: the draft layer computes attention and experts for the rows it drafts nothing from, too.
+/// `CMF_NC_SCORE_TC=0`: use the scalar FP32 indexer scorer instead of the Volta Tensor Core scorer.
+fn score_tc_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CMF_NC_SCORE_TC").as_deref() != Ok("0") && super::super::cc_major() == 7)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn launch_dsa_score(
+    c: &Ctx,
+    f: &Fx,
+    iq: u64,
+    iw: u64,
+    ik_cache: u64,
+    scores: u64,
+    cr: u64,
+    n: usize,
+    key_grid: usize,
+    cap_i: i32,
+    ih_i: i32,
+    ix_hd_i: i32,
+) -> Res<()> {
+    let n_i = n as i32;
+    unsafe {
+        if score_tc_on() && ih_i == 8 && ix_hd_i == 128 {
+            c.launch(
+                f.dsa_indexer_score_tc,
+                (key_grid.div_ceil(128) as u32, n.div_ceil(4) as u32),
+                256,
+                0,
+                kargs!(iq, iw, ik_cache, scores, cr, n_i, cap_i, ih_i, ix_hd_i),
+            )
+        } else {
+            c.launch(
+                f.dsa_indexer_score,
+                (key_grid.div_ceil(8) as u32, n as u32),
+                256,
+                0,
+                kargs!(iq, iw, ik_cache, scores, cr, n_i, cap_i, ih_i, ix_hd_i),
+            )
+        }
+    }
+}
+
 /// A row's work space for the many-block top-k, in ints (`DSA_WS` in nemochonk.cu).
 const SEL_WS: usize = 1312;
 
@@ -9010,22 +9052,19 @@ unsafe fn run_mtp_step(
                     0,
                     kargs!(ix.weights_proj.ptr, ih_i, dim_i, at(&d.x, dim), at(&d.iw_f, cfg.ix_nh), w_scale, n_i),
                 )?;
-                c.launch(
-                    f.dsa_indexer_score,
-                    (dsa_grid.div_ceil(8) as u32, n as u32),
-                    256,
-                    0,
-                    kargs!(
-                        at(&d.iq_f, cfg.ix_nh * cfg.ix_hd),
-                        at(&d.iw_f, cfg.ix_nh),
-                        ik_cache_ptr,
-                        at(&d.ix_scores, cap_i as usize),
-                        cr,
-                        n_i,
-                        cap_i,
-                        ih_i,
-                        ix_hd_i
-                    ),
+                launch_dsa_score(
+                    c,
+                    f,
+                    at(&d.iq_f, cfg.ix_nh * cfg.ix_hd),
+                    at(&d.iw_f, cfg.ix_nh),
+                    ik_cache_ptr,
+                    at(&d.ix_scores, cap_i as usize),
+                    cr,
+                    n,
+                    dsa_grid,
+                    cap_i,
+                    ih_i,
+                    ix_hd_i,
                 )?;
                 let topk_i = cfg.ix_topk as i32;
                 launch_dsa_select(

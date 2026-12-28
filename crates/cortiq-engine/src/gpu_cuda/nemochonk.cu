@@ -1322,6 +1322,145 @@ extern "C" __global__ void nc_dsa_indexer_score(const float* __restrict__ iq, co
     if (lane == 0) scores[(size_t)t * cap + p] = total;
 }
 
+// Volta (sm_70, sm_75) Tensor Core DSA indexer scorer: shares every coalesced ik_cache read across
+// up to 4 query rows x 8 heads using mma.sync.aligned.m8n8k4 (FP16 inputs with per-head dynamic
+// scaling into FP32 accumulation, pure warp-shuffle head reduction, zero shared atomics).
+// Specialized for ix_nh == 8, ix_hd == 128.
+// Grid: (ceil(grid_keys / 128), ceil(n / 4)), Block: 256 (8 warps x 16 keys/warp = 128 keys/block).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
+__device__ __forceinline__ u32 dsa_f2h2(float a, float b) {
+    return (u32)f2h(a) | ((u32)f2h(b) << 16);
+}
+__device__ __forceinline__ float dsa_tc_col_sum(float v) {
+    v += __shfl_xor_sync(FULL, v, 1);
+    v += __shfl_xor_sync(FULL, v, 16);
+    return v;
+}
+__device__ __forceinline__ void dsa_tc_mma84(float* c, u32 a0, u32 a1, u32 b0, u32 b1) {
+    asm volatile(
+        "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+}
+#endif
+
+extern "C" __global__ void nc_dsa_indexer_score_tc(const float* __restrict__ iq, const float* __restrict__ iw,
+                                                   const u16* __restrict__ ik_cache, float* __restrict__ scores,
+                                                   const int* __restrict__ cr, int n, int cap, int ix_nh, int ix_hd)
+{
+    PDL_PRO();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
+    (void)ix_nh;
+    (void)ix_hd;
+    const int pos0 = cr[0];
+    const int t0 = blockIdx.y * 4;
+    if (t0 >= n) return;
+    const int nt = min(4, n - t0);
+    const int max_pos = pos0 + t0 + nt - 1;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int blk_k0 = blockIdx.x * 128;
+    if (blk_k0 > max_pos) return;
+
+    __shared__ u16 s_iq[4][8][136];
+    __shared__ float s_iw[4][8];
+    __shared__ u16 s_ik[8][8][136];
+
+    const int nh_tot = nt * 8;
+    for (int rh = warp; rh < nh_tot; rh += 8) {
+        const int r = rh >> 3, h = rh & 7;
+        const float4 q = *(const float4*)(iq + (size_t)(t0 + r) * 1024 + h * 128 + lane * 4);
+        float mx = fmaxf(fmaxf(fabsf(q.x), fabsf(q.y)), fmaxf(fabsf(q.z), fabsf(q.w)));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, o));
+        const bool rescale = (mx > 64.0f || (mx > 0.0f && mx < 1e-2f));
+        const float inv = rescale ? (1.0f / mx) : 1.0f;
+        const float sc = rescale ? mx : 1.0f;
+        *(u32*)(&s_iq[r][h][lane * 4]) = dsa_f2h2(q.x * inv, q.y * inv);
+        *(u32*)(&s_iq[r][h][lane * 4 + 2]) = dsa_f2h2(q.z * inv, q.w * inv);
+        if (lane == 0) s_iw[r][h] = iw[(size_t)(t0 + r) * 8 + h] * sc;
+    }
+    __syncthreads();
+
+    const int a_row = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int b_col = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int base_col = (lane & 2);
+    const int h0 = (((lane) & 1) | (((lane) >> 4) << 2));
+    const int h2 = h0 + 2;
+    const bool writer = (lane == 0 || lane == 2);
+
+    const float w00 = s_iw[0][h0], w02 = s_iw[0][h2];
+    const float w10 = (nt > 1) ? s_iw[1][h0] : 0.0f, w12 = (nt > 1) ? s_iw[1][h2] : 0.0f;
+    const float w20 = (nt > 2) ? s_iw[2][h0] : 0.0f, w22 = (nt > 2) ? s_iw[2][h2] : 0.0f;
+    const float w30 = (nt > 3) ? s_iw[3][h0] : 0.0f, w32 = (nt > 3) ? s_iw[3][h2] : 0.0f;
+
+    const int lk_row = lane >> 4;
+    const int lk_d = (lane & 15) * 8;
+
+    for (int kt = 0; kt < 2; kt++) {
+        const int kbase = blk_k0 + (warp * 2 + kt) * 8;
+        if (kbase > max_pos) break;
+#pragma unroll
+        for (int g = 0; g < 8; g += 2) {
+            const int kr = g + lk_row;
+            const int pp = kbase + kr;
+            const uint4 v = (pp <= max_pos) ? *(const uint4*)(ik_cache + (size_t)pp * 128 + lk_d) : make_uint4(0, 0, 0, 0);
+            *(uint4*)(&s_ik[warp][kr][lk_d]) = v;
+        }
+        __syncwarp();
+
+        float c0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        float c1[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        float c2[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        float c3[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+#pragma unroll 8
+        for (int k = 0; k < 128; k += 4) {
+            const uint2 kb = *(const uint2*)(&s_ik[warp][b_col][k]);
+            {
+                const uint2 qa = *(const uint2*)(&s_iq[0][a_row][k]);
+                dsa_tc_mma84(c0, qa.x, qa.y, kb.x, kb.y);
+            }
+            if (nt > 1) {
+                const uint2 qa = *(const uint2*)(&s_iq[1][a_row][k]);
+                dsa_tc_mma84(c1, qa.x, qa.y, kb.x, kb.y);
+            }
+            if (nt > 2) {
+                const uint2 qa = *(const uint2*)(&s_iq[2][a_row][k]);
+                dsa_tc_mma84(c2, qa.x, qa.y, kb.x, kb.y);
+            }
+            if (nt > 3) {
+                const uint2 qa = *(const uint2*)(&s_iq[3][a_row][k]);
+                dsa_tc_mma84(c3, qa.x, qa.y, kb.x, kb.y);
+            }
+        }
+        __syncwarp();
+
+#pragma unroll
+        for (int g = 0; g < 4; g++) {
+            const int i0 = (g & 1) + ((g >> 1) << 2);
+            const int i2 = i0 + 2;
+            const int pp = kbase + base_col + i0;
+            float s0 = dsa_tc_col_sum((c0[i0] > 0.0f ? w00 * c0[i0] : 0.0f) + (c0[i2] > 0.0f ? w02 * c0[i2] : 0.0f));
+            if (writer && pp <= pos0 + t0) scores[(size_t)t0 * cap + pp] = s0;
+            if (nt > 1) {
+                float s1 = dsa_tc_col_sum((c1[i0] > 0.0f ? w10 * c1[i0] : 0.0f) + (c1[i2] > 0.0f ? w12 * c1[i2] : 0.0f));
+                if (writer && pp <= pos0 + t0 + 1) scores[(size_t)(t0 + 1) * cap + pp] = s1;
+            }
+            if (nt > 2) {
+                float s2 = dsa_tc_col_sum((c2[i0] > 0.0f ? w20 * c2[i0] : 0.0f) + (c2[i2] > 0.0f ? w22 * c2[i2] : 0.0f));
+                if (writer && pp <= pos0 + t0 + 2) scores[(size_t)(t0 + 2) * cap + pp] = s2;
+            }
+            if (nt > 3) {
+                float s3 = dsa_tc_col_sum((c3[i0] > 0.0f ? w30 * c3[i0] : 0.0f) + (c3[i2] > 0.0f ? w32 * c3[i2] : 0.0f));
+                if (writer && pp <= pos0 + t0 + 3) scores[(size_t)(t0 + 3) * cap + pp] = s3;
+            }
+        }
+    }
+#else
+    (void)iq; (void)iw; (void)ik_cache; (void)scores; (void)cr; (void)n; (void)cap; (void)ix_nh; (void)ix_hd;
+#endif
+}
+
 __device__ __forceinline__ u32 dsa_order_key(float f) {
     const u32 b = __float_as_uint(f);
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
