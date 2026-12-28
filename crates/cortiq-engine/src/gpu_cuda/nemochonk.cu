@@ -1347,28 +1347,41 @@ extern "C" __global__ void nc_dsa_indexer_select(const float* __restrict__ score
     const float* sc = scores + (size_t)t * cap;
     int* out = sel_pos + (size_t)t * topk;
 
-    __shared__ u32 cnt[2];
+    __shared__ u32 hist[256];
+    __shared__ u32 pick[2];
     __shared__ int pre[256];
 
-    u32 lo = 0u, hi = 0xFFFFFFFFu;
-    while (lo < hi) {
-        const u32 mid = lo + ((hi - lo) >> 1) + 1u;
-        if (tid == 0) cnt[0] = 0;
+    // The topk-th largest key, a byte at a time from the top: count the keys that still match the bytes
+    // chosen so far by their next byte, then take the byte at which the count from the top reaches what
+    // is still needed. Four passes over the scores where the bisection took 32, plus the one that counted
+    // the keys above the threshold; the threshold and `need_eq` come out the same.
+    u32 prefix = 0u, mask = 0u;
+    int need = topk;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 256; i += NT) hist[i] = 0u;
         __syncthreads();
-        u32 c = 0;
-        for (int p = tid; p < npos; p += NT) c += dsa_order_key(sc[p]) >= mid;
-        atomicAdd(&cnt[0], c);
+        for (int p = tid; p < npos; p += NT) {
+            const u32 k = dsa_order_key(sc[p]);
+            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+        }
         __syncthreads();
-        if (cnt[0] >= (u32)topk) lo = mid; else hi = mid - 1u;
+        if (tid == 0) {
+            u32 above = 0u;
+            int d = 255;
+            for (; d > 0; d--) {
+                if (above + hist[d] >= (u32)need) break;
+                above += hist[d];
+            }
+            pick[0] = (u32)d;
+            pick[1] = above;
+        }
+        __syncthreads();
+        prefix |= pick[0] << shift;
+        mask |= 255u << shift;
+        need -= (int)pick[1];
     }
-    const u32 thresh = lo;
-    if (tid == 0) cnt[1] = 0;
-    __syncthreads();
-    u32 g = 0;
-    for (int p = tid; p < npos; p += NT) g += dsa_order_key(sc[p]) > thresh;
-    atomicAdd(&cnt[1], g);
-    __syncthreads();
-    const int need_eq = topk - (int)cnt[1];
+    const u32 thresh = prefix;
+    const int need_eq = need;
 
     const int per = (npos + NT - 1) / NT;
     const int a = tid * per, b = min(npos, a + per);
