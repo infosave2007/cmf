@@ -9416,8 +9416,11 @@ fn clamp_serve_slots(
         };
     }
     if !replica_mode && arch == "qwen4_moe" {
-        // Qwen4 CUDA backend places one shared GPU pipeline stack per model;
-        // a second host slot fails GPU admission and silently runs on CPU.
+        // On CUDA the conversations of all slots share the one stack, over several cards as well: their tokens go in common
+        // passes (`qwen4_talks`). Elsewhere a second host slot fails GPU admission and silently runs on CPU.
+        if cuda {
+            return (slots.min(8), (slots > 8).then_some("note: qwen4_moe serves with 8 slots at most"));
+        }
         return (
             1,
             Some("note: qwen4_moe serves with 1 slot (one GPU stack per model; use --gpus N for replicas)"),
@@ -9561,11 +9564,13 @@ async fn cmd_serve(
             // four slots ran 185 tok/s against 210 over two. They
             // contend for the queue and for the CPU pool instead of
             // overlapping. The knob stays for hardware that disagrees.
-            let per_gpu = std::env::var("CMF_SLOTS_PER_GPU")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(1);
+            // (Qwen4 on CUDA answers the conversations of a card in common passes: there more slots than one pay.)
+            let asked = std::env::var("CMF_SLOTS_PER_GPU").ok().and_then(|v| v.parse::<usize>().ok()).filter(|v| *v > 0);
+            let per_gpu = if model.arch().arch_name == "qwen4_moe" && cortiq_engine::gpu::cuda_active() {
+                cortiq_engine::qwen4_exp::serve_slots(&model, asked.unwrap_or((avail / 4).clamp(1, 4)))
+            } else {
+                asked.unwrap_or(1)
+            };
             slots = n * per_gpu;
             devices = (0..slots).map(|i| i % n).collect();
             println!(
@@ -9579,7 +9584,7 @@ async fn cmd_serve(
         &model.arch().arch_name,
         !devices.is_empty(),
         peer.is_some(),
-        (model.arch().arch_name == "mistral_large5" || cortiq_engine::glm_loop::runs(&model.arch().arch_name)) && cortiq_engine::gpu::cuda_active(),
+        (["mistral_large5", "qwen4_moe"].contains(&model.arch().arch_name.as_str()) || cortiq_engine::glm_loop::runs(&model.arch().arch_name)) && cortiq_engine::gpu::cuda_active(),
         cuda_devices_env.as_deref(),
     );
     if let Some(note) = slot_note {
@@ -9594,15 +9599,28 @@ async fn cmd_serve(
             slots = fit;
         }
     }
+    if devices.is_empty() && slots > 1 && model.arch().arch_name == "qwen4_moe" {
+        let fit = cortiq_engine::qwen4_exp::serve_slots(&model, slots);
+        if fit < slots {
+            println!("    note: this model keeps the state of {fit} conversation(s), the others wait their turn");
+            slots = fit;
+        }
+    }
     // One device per slot: a model that takes one slot takes one of the cards asked for.
     devices.truncate(slots);
-    let common = [(cortiq_engine::glm_loop::ARCH_NAME, "CMF_GLM_TALKS"), (cortiq_engine::ling3::ARCH_NAME, "CMF_GLM_TALKS"), ("mistral_large5", "CMF_NC_TALKS")];
-    if let Some((_, talks)) = common.iter().find(|c| slots > 1 && c.0 == model.arch().arch_name) {
+    let common = [(cortiq_engine::glm_loop::ARCH_NAME, "CMF_GLM_TALKS"), (cortiq_engine::ling3::ARCH_NAME, "CMF_GLM_TALKS"), ("mistral_large5", "CMF_NC_TALKS"), ("qwen4_moe", "CMF_QWEN_TALKS")];
+    // the cards that hold a copy of the model each; Qwen4 counts the conversations of one card
+    let cards = devices.iter().max().map_or(1, |d| d + 1);
+    if let Some((arch, talks)) = common.iter().find(|c| slots > 1 && c.0 == model.arch().arch_name && (c.0 != "qwen4_moe" || slots > cards)) {
         // The card answers the conversations of all slots in common passes, and the processor's share of a pass is one
         // job for all the cores: nothing is split.
         if std::env::var(talks).is_err() {
             // SAFETY: single-threaded startup, before any pipeline/pool spawn.
-            unsafe { std::env::set_var(talks, slots.to_string()) };
+            unsafe { std::env::set_var(talks, if *arch == "qwen4_moe" { slots.div_ceil(cards) } else { slots }.to_string()) };
+        }
+        if *arch == "qwen4_moe" && cards > 1 && std::env::var("CMF_THREADS").is_err() {
+            // SAFETY: as above. The copies' passes run side by side, each on its share of the cores.
+            unsafe { std::env::set_var("CMF_THREADS", (avail.saturating_sub(1) / cards).max(1).to_string()) };
         }
     } else if slots > 1 && std::env::var("CMF_THREADS").is_err() {
         // Split the cores between slots instead of oversubscribing
@@ -15759,6 +15777,10 @@ mod tests {
             )
         );
         assert_eq!(clamp_serve_slots(4, "qwen4_moe", true, false, false, None), (4, None));
+        // on CUDA the slots share the one stack, over several cards as well
+        assert_eq!(clamp_serve_slots(4, "qwen4_moe", false, false, true, None), (4, None));
+        assert_eq!(clamp_serve_slots(4, "qwen4_moe", false, false, true, Some("0,1")), (4, None));
+        assert_eq!(clamp_serve_slots(12, "qwen4_moe", false, false, true, None).0, 8);
         assert_eq!(
             clamp_serve_slots(4, "qwen3", false, false, false, Some("0,1,2,3")),
             (1, Some("note: multi-GPU pipeline split (CMF_CUDA_DEVICES) serves with 1 slot"))

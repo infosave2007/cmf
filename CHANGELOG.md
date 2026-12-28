@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.78] — 2026-12-29
+
+### Added
+- Several requests at once with Qwen4-35B-A3B on CUDA (`qwen4_moe`: Qwen4-35B-A3B, Agent-Venus-35BA3B and their fine-tunes): `cortiq serve` answers up to
+  eight conversations from one copy of the model, on one card or cut over several (`CMF_SERVE_SLOTS`, `CMF_QWEN_TALKS`). Their next tokens come out of one
+  common pass, long prompts that arrive together are read together. 0.9.77 kept one slot and the others waited.
+  - Common passes take drafts only where they pay: the engine times both ways for each number of conversations and keeps the faster one
+    (`CMF_QWEN_TALKS_PACE=0`: drafts always).
+  - With `--gpus N` every copy answers several conversations (`CMF_SLOTS_PER_GPU`), and a request goes to the least busy card.
+  - Agent-Venus-35BA3B `q4tp`, no drafts, 256 tokens out, four requests, tok/s together, reading included: A100 40 GB, 3 393 tokens in, 106.7 → **310.4**,
+    RTX PRO 4000 24 GB, about 3 100 tokens in, 92.5 → **182.8**.
+- Qwen4-35B-A3B `q8_2f` on a 24 GB card: the experts the card has no room for wait in page-locked memory and are brought up inside the pass
+  (`CMF_QWEN_TIER`), none is computed on the processor. RTX PRO 4000: code 12.7 → **127.7** tok/s, first word 3.3–6.2 s → **0.4 s**.
+
+### Changed
+- Qwen4-35B-A3B on an A100 (compute capability 8.0), one request with the draft heads, harmonic mean of five tasks, tok/s: `q4tp` 189.3 → **280.3**,
+  `q2tp` 184.0 → **235.8**, `nvfp4` 185.1 → **267.2**, `q8_2f` 191.7 → **254.4**; without drafts `q4tp` 106.9 → **144.7**.
+  - Kernels that ask for a block's weights before they prepare its inputs, and prompt experts unpacked in fewer instructions (`CMF_QWEN_ASK`, by default on
+    8.0; `=1` turns them on for other cards from 8.0 on). The tensor-core switches measured on Blackwell are on by default there too.
+  - 8-bit experts lie in the arena (`CMF_QWEN_TUBE_ARENA=0`: as separate matrices, as before).
+- Qwen4-35B-A3B on every CUDA card: a step's recorded graph starts in pieces, so that the card does not wait for the whole of it; the card groups a prompt's
+  rows by expert for every quantization (`CMF_QWEN_GROUP_DEV=0`: the processor); without drafts it also picks the likeliest tokens for a lone request.
+- `CMF_QWEN_MTP=0` leaves the DFlash 2 drafter off the card as well.
+
+### Fixed
+- Qwen4-35B-A3B on a card that does not hold every expert: a prompt whose last chunk had eight tokens or fewer (2 049–2 056 tokens with the default chunk)
+  was answered with scraps of the question.
+
 ## [0.9.77] — 2026-12-28
 
 ### Added

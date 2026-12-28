@@ -15,6 +15,10 @@ use cortiq_core::{CmfError, CmfModel, LayerType, ModelArch, Qwen4ExpConfig, Tens
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+#[cfg(feature = "cuda")]
+#[path = "qwen4_talks.rs"]
+mod talks;
+
 /// `cortiq skill bake` for this family: a gain per expert neuron, trained on a CUDA card.
 #[path = "qwen4_bake.rs"]
 pub mod bake;
@@ -366,6 +370,15 @@ pub struct State {
     /// through cuBLAS, taken instead of the wgpu one under `CMF_GPU=cuda`.
     #[cfg(feature = "cuda")]
     cuda: Option<crate::gpu_cuda::qwen4::Dev>,
+    /// The place on a card several conversations share (`talks`): `cuda` is then here for the length of a call.
+    #[cfg(feature = "cuda")]
+    seat: Option<talks::Seat>,
+    /// While it has the shared card: that card and the place on it, to read other prompts beside its own.
+    #[cfg(feature = "cuda")]
+    place: Option<(Arc<talks::Card>, usize)>,
+    /// The last logits of a prompt that was read beside another one (`talks::read_beside`).
+    #[cfg(feature = "cuda")]
+    read: Option<Vec<f32>>,
     /// The CUDA path refused (setup or mid-sequence); stay off it.
     cuda_off: bool,
     /// The images of the prompt this sequence started with (`qwen4_vision`): their rows replace the pads'
@@ -773,6 +786,12 @@ impl State {
             host_pos: 0,
             #[cfg(feature = "cuda")]
             cuda: None,
+            #[cfg(feature = "cuda")]
+            seat: None,
+            #[cfg(feature = "cuda")]
+            place: None,
+            #[cfg(feature = "cuda")]
+            read: None,
             cuda_off: false,
             media: None,
             media_lost: false,
@@ -876,6 +895,16 @@ impl State {
         }
         #[cfg(not(feature = "gpu"))]
         None
+    }
+
+    /// Whether other conversations answer on the same card just now (`qwen4_talks`); without drafts one alone counts too: the
+    /// card then cuts its row down to the few values a draw needs, where the host went through all 248,320 with the card
+    /// waiting (0.8 ms a token beside an A100).
+    pub(crate) fn beside_others(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        return self.seat.as_ref().is_some_and(|s| s.beside(no_drafts()));
+        #[cfg(not(feature = "cuda"))]
+        false
     }
 
     /// How many more tokens the request takes after the one in hand: a copy frame drafts
@@ -2729,6 +2758,37 @@ pub(crate) fn measured_switch(env: &str) -> bool {
 
 /// Load the dedicated stack. All large matrices remain mmap-backed QTensor
 /// views, so loading does not allocate a second copy of the model.
+type Stack = (Arc<Globals>, Arc<Vec<Layer>>, Cfg);
+
+/// `load`, once for all the pipelines of a model (the slots of a server): they share the stack's host side, 300 MB of row
+/// and column scales for an 8-bit file, and each has a `State` of its own.
+pub fn load_shared(model: &Arc<CmfModel>, arch: &ModelArch) -> Result<(Arc<Globals>, Arc<Vec<Layer>>, Cfg, State), CmfError> {
+    type Kept = (usize, std::sync::Weak<Globals>, std::sync::Weak<Vec<Layer>>, Cfg);
+    static STACKS: std::sync::Mutex<Vec<Kept>> = std::sync::Mutex::new(Vec::new());
+    let mut stacks = STACKS.lock().unwrap_or_else(|e| e.into_inner());
+    stacks.retain(|s| s.1.strong_count() > 0 && s.2.strong_count() > 0);
+    // (the stack holds the model: while it stands the address is that model's)
+    let at = Arc::as_ptr(model) as usize;
+    let found: Option<Stack> = stacks.iter().filter(|s| s.0 == at).find_map(|s| Some((s.1.upgrade()?, s.2.upgrade()?, s.3.clone())));
+    if let Some((globals, layers, cfg)) = found {
+        let mut state = State::new(layers.len());
+        loop_host_only(&globals, &mut state);
+        return Ok((globals, layers, cfg, state));
+    }
+    // An 8-bit tensor's scales lie behind its values: opened one by one with the system reading ahead, the experts of a
+    // 56 GB file cost 27 GB of reads and half a minute. The scales' pages are asked for together, and nothing around them.
+    let whole = |random: bool| crate::expert_store::advise_whole(model, random);
+    whole(true);
+    let tails = model.tensors.iter().filter(|e| e.dtype == TensorDtype::Q8_2f && e.shape.len() == 2 && e.name.contains(".experts."));
+    crate::expert_store::rows_will_need(model, tails.filter_map(|e| model.entry_bytes(e).get(e.shape[0] * e.shape[1]..)));
+    let loaded = load(model, arch);
+    whole(false);
+    let (globals, layers, cfg, state) = loaded?;
+    let (globals, layers) = (Arc::new(globals), Arc::new(layers));
+    stacks.push((at, Arc::downgrade(&globals), Arc::downgrade(&layers), cfg.clone()));
+    Ok((globals, layers, cfg, state))
+}
+
 pub fn load(
     model: &Arc<CmfModel>,
     arch: &ModelArch,
@@ -3639,12 +3699,14 @@ fn ple_row_ids(w: &PleWeights, cfg: &Cfg, history: &[u32], token: u32) -> Vec<i6
 /// Room in the page cache for what the host still reads (`CMF_QWEN_CACHE_TRIM`, on by default on the CUDA path;
 /// 0 = off): once the device holds its weights and the arena is prefilled, the file's pages other than the n-gram
 /// table are dropped from this process's mapping and from the page cache (they are on the card, or come back on
-/// demand), and the table is asked for ahead (`MADV_WILLNEED`). A host whose RAM does not hold the whole file then
-/// keeps the table (the decode steps' random reads) instead of the pages the load happened to read last. From a
-/// background thread; returns at once. `drop`: false keeps the pages (experts outside the arena that nothing pins
-/// are read from them) and only asks for the table.
+/// demand), and the table is read ahead, as much of it as the RAM still holds beside `beside` bytes: the embedding
+/// rows and the rows' scales first (a row then waits for one page instead of two), then the codes. A host whose RAM
+/// does not hold the whole file then keeps the table (the decode steps' random reads) instead of the pages the load
+/// happened to read last. The kernel cuts one `MADV_WILLNEED` at the device's read-ahead (128 KiB by default), so
+/// the table is read with `pread` from a few threads. From a background thread; returns at once. `drop`: false
+/// keeps the pages (experts outside the arena that nothing pins are read from them, `beside` bytes of them).
 #[cfg(feature = "cuda")]
-fn cache_trim(layers: &[Layer], embed: &QTensor, drop: bool) {
+fn cache_trim(layers: &[Layer], embed: &QTensor, drop: bool, beside: usize) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if std::env::var("CMF_QWEN_CACHE_TRIM").is_ok_and(|v| v.trim() == "0") {
@@ -3654,41 +3716,59 @@ fn cache_trim(layers: &[Layer], embed: &QTensor, drop: bool) {
         // SAFETY: plain sysconf query.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
         let mut keep: Vec<(usize, usize)> = Vec::new();
+        let (mut first, mut codes): (Vec<(usize, usize)>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
         if let Some(b) = embed.mapped_bytes() {
             keep.push((b.as_ptr() as usize, b.len()));
+            first.push((b.as_ptr() as usize, b.len()));
         }
         for l in layers {
             let Some(pw) = l.ple.as_ref() else { continue };
             for sh in &pw.shards {
                 if let Some(b) = sh.mapped_bytes() {
-                    keep.push((b.as_ptr() as usize, b.len()));
+                    let at = b.as_ptr() as usize;
+                    keep.push((at, b.len()));
+                    let body = if sh.mapped_q8_2f().is_some() { (sh.rows() * sh.cols()).min(b.len()) } else { b.len() };
+                    codes.push((at, body));
+                    if body < b.len() {
+                        first.push((at + body, b.len() - body));
+                    }
                 }
             }
         }
-        keep.sort_unstable();
-        keep.dedup();
+        for v in [&mut keep, &mut first, &mut codes] {
+            v.sort_unstable();
+            v.dedup();
+        }
         let _ = std::thread::Builder::new().name("cache-trim".into()).spawn(move || {
             let t0 = std::time::Instant::now();
             let Ok(f) = std::fs::File::open(&model.path) else { return };
             let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
             let in_keep = |a: usize, n: usize| keep.iter().any(|&(k, kl)| a < k + kl && k < a + n);
             let (mut dropped, mut spans) = (0usize, 0usize);
-            for e in model.tensors.iter().filter(|_| drop) {
-                if e.shard != 0 {
-                    continue;
-                }
+            // what lies side by side goes as one: a 4-bit expert's matrices are half a MiB each and most of the file, and
+            // pages left behind push the table's own out of the cache
+            let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+            let mut all: Vec<_> = model.tensors.iter().filter(|e| drop && e.shard == 0).collect();
+            all.sort_unstable_by_key(|e| model.entry_bytes(e).as_ptr() as usize);
+            for e in all {
                 let b = model.entry_bytes(e);
                 let (a, n) = (b.as_ptr() as usize, b.len());
-                if n < (1 << 20) || in_keep(a, n) {
-                    continue;
-                }
-                // whole pages inside the tensor only, so a neighbour that is kept keeps its pages
-                let start = a.div_ceil(page) * page;
-                let end = (a + n) / page * page;
-                if end <= start {
+                if n == 0 || in_keep(a, n) {
                     continue;
                 }
                 let Some(abs) = model.entry_abs_offset(e) else { continue };
+                match runs.last_mut() {
+                    Some(r) if a >= r.0 && a <= r.1 + page && !in_keep(r.1, (a - r.1.min(a)).max(1)) => r.1 = r.1.max(a + n),
+                    _ => runs.push((a, a + n, abs)),
+                }
+            }
+            for (a, z, abs) in runs {
+                // whole pages inside the run only, so a neighbour that is kept keeps its pages
+                let start = a.div_ceil(page) * page;
+                let end = z / page * page;
+                if end < start + (1 << 20) {
+                    continue;
+                }
                 let off = abs + (start - a);
                 // SAFETY: whole pages of our read-only file mapping; a later read faults them back in.
                 unsafe {
@@ -3698,24 +3778,50 @@ fn cache_trim(layers: &[Layer], embed: &QTensor, drop: bool) {
                 dropped += end - start;
                 spans += 1;
             }
-            let mut asked = 0usize;
-            for &(a, n) in &keep {
-                let start = a / page * page;
-                let len = (a + n).div_ceil(page) * page - start;
-                // SAFETY: advice on our read-only mapping.
-                unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_WILLNEED) };
-                asked += len;
+            // the table's pages by their place in the file (the primary one: a part in another file is left to its faults)
+            let map = model.primary_bytes();
+            let (base, len) = (map.as_ptr() as usize, map.len());
+            let table: usize = first.iter().chain(&codes).map(|s| s.1).sum();
+            let mut left = mem_available().saturating_sub(beside + (2 << 30));
+            const BLOCK: usize = 1 << 20;
+            let mut jobs: Vec<(u64, usize)> = Vec::new();
+            for &(a, n) in first.iter().chain(&codes) {
+                if a < base || a + n > base + len {
+                    continue;
+                }
+                let n = n.min(left);
+                left -= n;
+                let at = a - base;
+                jobs.extend((0..n.div_ceil(BLOCK)).map(|i| ((at + i * BLOCK) as u64, BLOCK.min(n - i * BLOCK))));
             }
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let read = std::sync::atomic::AtomicUsize::new(0);
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+            std::thread::scope(|sc| {
+                for _ in 0..threads {
+                    sc.spawn(|| {
+                        let mut buf = vec![0u8; BLOCK];
+                        while let Some(&(at, n)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                            if std::os::unix::fs::FileExt::read_exact_at(&f, &mut buf[..n], at).is_ok() {
+                                read.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+            let read = read.into_inner();
+            PLE_IN_RAM.store(read == table && table > 0, std::sync::atomic::Ordering::Relaxed);
             eprintln!(
-                "qwen4 cuda: page cache: {:.1} GB of {spans} tensors dropped, the n-gram table ({:.1} GB) asked for, in {:.1} s",
+                "qwen4 cuda: page cache: {:.1} GB in {spans} stretches dropped, {:.1} of the n-gram table's {:.1} GB read ahead, in {:.1} s",
                 dropped as f64 / 1e9,
-                asked as f64 / 1e9,
+                read as f64 / 1e9,
+                table as f64 / 1e9,
                 t0.elapsed().as_secs_f64()
             );
         });
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let _ = (layers, embed, drop);
+    let _ = (layers, embed, drop, beside);
 }
 
 /// The n-gram table in RAM for good (`CMF_QWEN_PLE_LOCK`, on by default on the CUDA path; 0 = off): a decode
@@ -3879,6 +3985,7 @@ fn ple_prefetch_min(layers: &[Layer], cfg: &Cfg, history: &[u32], ids: &[u32], m
         }
         let t0 = std::time::Instant::now();
         let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut rows = 0usize;
         let mut model = None;
         let tail = &history[history.len().saturating_sub(cfg.ngram_size)..];
         let mut hist: Vec<u32> = Vec::with_capacity(tail.len() + ids.len());
@@ -3893,7 +4000,7 @@ fn ple_prefetch_min(layers: &[Layer], cfg: &Cfg, history: &[u32], ids: &[u32], m
                 for r in ple_row_ids(pw, cfg, &hist, id) {
                     let global = r as usize;
                     if let Some(s) = pw.shards.get(global / pw.rows_per_shard) {
-                        s.row_spans(global % pw.rows_per_shard, &mut spans);
+                        rows += usize::from(s.row_spans(global % pw.rows_per_shard, &mut spans));
                     }
                 }
                 hist.push(id);
@@ -3903,7 +4010,7 @@ fn ple_prefetch_min(layers: &[Layer], cfg: &Cfg, history: &[u32], ids: &[u32], m
         if spans.is_empty() {
             return 0;
         }
-        let (rows, ntok) = (spans.len() / 3, ids.len());
+        let ntok = ids.len();
         let prof = std::env::var_os("CMF_QWEN_PROF").is_some();
         // the page list, its sort and the advice itself stay off the request's thread
         let _ = std::thread::Builder::new().name("ple-readahead".into()).spawn(move || {
@@ -3977,6 +4084,11 @@ fn ple_frame_rows(
     ple_rows_of(layers, cfg, history, ids, pool, None)
 }
 
+/// The whole n-gram table has been read into the page cache: a few of its rows come faster on the thread that asks than by
+/// read-ahead or the pool.
+#[cfg(feature = "cuda")]
+static PLE_IN_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[inline]
 fn ple_host_pinned() -> bool {
     #[cfg(feature = "cuda")]
@@ -4016,6 +4128,39 @@ fn ple_rows_into(pw: &PleWeights, cfg: &Cfg, history: &[u32], ids: &[u32], from:
         Some(p) if n > 1 => p.run_rows(n, &work),
         _ => work(0, n),
     }
+}
+
+/// The n-gram rows of layer `l` for the tokens of several conversations, each given as what came before and its own tokens:
+/// one row a token, in order. All of them are read at once, or the conversations' page reads would wait for one another.
+#[cfg(feature = "cuda")]
+fn ple_rows_beside(l: &Layer, cfg: &Cfg, parts: &[(&[u32], &[u32])], pool: Option<&Pool>) -> Vec<Vec<f32>> {
+    let Some(pw) = l.ple.as_ref() else { return Vec::new() };
+    let n_heads = cfg.ngram_size.saturating_sub(1) * cfg.heads_per_ngram;
+    let n = parts.iter().map(|p| p.1.len()).sum::<usize>();
+    let mut at = Vec::with_capacity(n * n_heads);
+    let (mut shifted, mut rid) = (vec![0i64; cfg.ngram_size], vec![0i64; n_heads]);
+    for (history, ids) in parts {
+        let mut hist = history[history.len().saturating_sub(cfg.ngram_size)..].to_vec();
+        for &id in *ids {
+            ple_row_ids_into(pw, cfg, &hist, id, &mut shifted, &mut rid);
+            at.extend_from_slice(&rid);
+            hist.push(id);
+        }
+    }
+    let mut rows = vec![vec![0f32; n_heads * pw.row_dim]; n];
+    let dst: Vec<crate::pool::SendMut> = rows.iter_mut().map(|r| crate::pool::SendMut::new(r.as_mut_ptr())).collect();
+    let work = |s: usize, e: usize| {
+        for (i, &id) in (s..e).zip(&at[s..e]) {
+            // SAFETY: each (token, head) item writes its own `row_dim` floats of its token's row, once
+            ple_row(pw, id, unsafe { std::slice::from_raw_parts_mut(dst[i / n_heads].at(i % n_heads * pw.row_dim), pw.row_dim) });
+        }
+    };
+    // (rows that lie in memory are read sooner than the pool wakes)
+    match pool.filter(|_| n > 1 && !ple_host_pinned() && !PLE_IN_RAM.load(std::sync::atomic::Ordering::Relaxed)) {
+        Some(p) => p.run_rows(at.len(), &work),
+        None => work(0, at.len()),
+    }
+    rows
 }
 
 /// `ple_frame_rows`, for layer `only` alone when given (the others empty).
@@ -5769,6 +5914,29 @@ fn cuda_spec_round(
     if state.cuda_off || next_pos == 0 || all_ids.len() != next_pos + 1 || state.pos != next_pos || state.token_history.len() != next_pos {
         return None;
     }
+    if state.seat.is_none() {
+        return cuda_round_held(globals, layers, cfg, state, next_pos, all_ids, pool, is_stop, pick);
+    }
+    if let Some(r) = cuda_round_beside(globals, layers, cfg, state, next_pos, all_ids, pool, is_stop, &mut pick) {
+        return r;
+    }
+    cuda_turn(globals, layers, state, |state| cuda_round_held(globals, layers, cfg, state, next_pos, all_ids, pool, is_stop, pick))
+}
+
+/// `cuda_spec_round` with the card in hand (`cuda_turn`).
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn cuda_round_held(
+    globals: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    next_pos: usize,
+    all_ids: &[u32],
+    pool: Option<&Pool>,
+    is_stop: &dyn Fn(u32) -> bool,
+    mut pick: Option<SpecPick<'_>>,
+) -> Option<SpecRound> {
     // a drafter behind the MTP head has nothing to start from once the head is off: the copy drafts take over
     if let Some(d) = state.cuda.as_mut()
         && d.flash_behind()
@@ -6290,6 +6458,20 @@ fn host_chunk() -> usize {
     std::env::var("CMF_QWEN_HOST_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256).max(1)
 }
 
+/// How many conversations `serve` answers at once with this model on a CUDA card, `asked` at the most. A looped stack
+/// (`<stem>.loop.cmf`) and one with latent experts keep one conversation's state.
+#[cfg(feature = "cuda")]
+pub fn serve_slots(model: &CmfModel, asked: usize) -> usize {
+    let looped = model.path.with_extension("loop.cmf").exists() && std::env::var(crate::qwen4_loop::ENV_LOOPS).as_deref().map(str::trim) != Ok("1");
+    let latent = model.tensors.iter().any(|t| t.name.ends_with("mlp.latent_down.weight"));
+    if looped || latent { asked.min(1) } else { asked.min(crate::gpu_cuda::qwen4::talks::MOST) }
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn serve_slots(_: &CmfModel, asked: usize) -> usize {
+    asked.min(1)
+}
+
 /// Where the call that starts at `pos` of a prompt of `len` tokens ends: [`prefill_call_for`] tokens on. On the host
 /// the last few tokens join the call before them: a call reads every layer's weights, whatever its length.
 pub fn prefill_end(globals: &Globals, state: &State, pos: usize, len: usize) -> usize {
@@ -6714,12 +6896,20 @@ fn host_fallback_or_exit(why: &str) {
     }
 }
 
+/// `CMF_QWEN_MTP=0` leaves an answer without drafts (`pipeline.rs`): the block drafters stay off the card with the head,
+/// or every token would still be put into their caches (80 us a conversation on an A100).
+#[cfg(feature = "cuda")]
+fn no_drafts() -> bool {
+    std::env::var("CMF_QWEN_MTP").as_deref() == Ok("0")
+}
+
 /// Whether the rounds' drafts come from the DFlash 2 sidecar beside the file (`<stem>.dflash.cmf`): it is there and
 /// `CMF_DFLASH=0` or `CMF_DFLASH_PICK=mtp` does not leave it out. The MTP head is then loaded beside it only where
 /// the two share the rounds (`race_on`).
 #[cfg(feature = "cuda")]
 fn flash_beside(layers: &[Layer]) -> bool {
-    std::env::var("CMF_DFLASH").as_deref() != Ok("0")
+    !no_drafts()
+        && std::env::var("CMF_DFLASH").as_deref() != Ok("0")
         && std::env::var("CMF_DFLASH_PICK").as_deref() != Ok("mtp")
         && (crate::gpu_cuda::spread_ords().0.len() <= 1 || crate::gpu_cuda::qwen4::multi_dflash_on())
         && model_of(layers).is_some_and(|m| crate::dflash::sidecar_path(&m.path).exists())
@@ -6786,7 +6976,8 @@ fn wgpu_flash_beside(layers: &[Layer]) -> bool {
 /// `CMF_DFLASH=0` and a `CMF_DFLASH_PICK` that names another drafter leave it out.
 #[cfg(feature = "cuda")]
 fn behind_beside(layers: &[Layer]) -> bool {
-    std::env::var("CMF_DFLASH").as_deref() != Ok("0")
+    !no_drafts()
+        && std::env::var("CMF_DFLASH").as_deref() != Ok("0")
         && !matches!(std::env::var("CMF_DFLASH_PICK").as_deref().map(str::trim), Ok("mtp" | "dflash" | "auto"))
         && (crate::gpu_cuda::spread_ords().0.len() <= 1 || crate::gpu_cuda::qwen4::multi_dflash_on())
         && model_of(layers).is_some_and(|m| crate::dflash::dmtp_path(&m.path).exists())
@@ -6837,6 +7028,233 @@ fn flash_keep(conf: &[f32]) -> usize {
     let keep = dflash_keep_env().unwrap_or(0.4);
     let mut p = 1f32;
     conf.iter().take_while(|&&c| { p *= c; p >= keep }).count().max(1).min(conf.len())
+}
+
+/// `f` with the device in `state.cuda`, where the conversations of a server share one (`talks`): the call waits for its
+/// turn on the card, with this conversation's state in the layers, and gives the card back. A `State` with a device of its
+/// own calls `f` as it is.
+#[cfg(feature = "cuda")]
+fn cuda_turn<T>(globals: &Globals, layers: &[Layer], state: &mut State, f: impl FnOnce(&mut State) -> T) -> T {
+    if state.cuda_off || !crate::gpu_cuda::selected() {
+        return f(state);
+    }
+    if state.seat.is_none() && state.cuda.is_none() {
+        state.seat = talks::sit(globals, layers);
+    }
+    let Some(seat) = state.seat.take() else { return f(state) };
+    match seat.enter() {
+        talks::Entered::Dev(d) => state.cuda = Some(*d),
+        talks::Entered::Make => {}
+        talks::Entered::Read(logits) => {
+            (state.seat, state.read) = (Some(seat), Some(logits));
+            return f(state);
+        }
+        talks::Entered::Dead => {
+            host_fallback_or_exit("the card is lost to its conversations");
+            cuda_refused(globals, state);
+            return f(state);
+        }
+    }
+    let back = talks::Back::new(&seat);
+    state.place = Some(seat.place());
+    let r = f(state);
+    state.place = None;
+    back.leave(state.cuda.take(), state.cuda_off);
+    if !state.cuda_off {
+        state.seat = Some(seat);
+    }
+    r
+}
+
+/// The MTP head's host side, for the drafts (the file's; `CMF_QWEN_MTP=0` leaves it out).
+#[cfg(feature = "cuda")]
+fn cuda_head(state: &mut State, layers: &[Layer]) {
+    if state.mtp.is_none()
+        && !state.mtp_tried
+        && (state.cuda.as_ref().is_some_and(|d| d.has_mtp()) || state.seat.as_ref().is_some_and(|s| s.has_mtp()))
+        && let Some(model) = model_of(layers)
+    {
+        state.mtp_tried = true;
+        state.mtp = MtpHead::load(&model, model.arch());
+    }
+}
+
+/// The step of a conversation whose turn is beside others' (`talks`): one common window for all of them. `None`: it goes
+/// alone. `pick`: see `cuda_spec_round`.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn cuda_round_beside(
+    globals: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    next_pos: usize,
+    all_ids: &[u32],
+    pool: Option<&Pool>,
+    is_stop: &dyn Fn(u32) -> bool,
+    pick: &mut Option<SpecPick<'_>>,
+) -> Option<Option<SpecRound>> {
+    use crate::gpu_cuda::qwen4::talks::MOST;
+    if !state.seat.as_ref()?.beside(no_drafts()) {
+        return None;
+    }
+    let budget = state.draft_budget.min(MOST - 1);
+    let mut drafts: Vec<u32> = Vec::new();
+    if budget > 0
+        && let Some(sc) = cuda_copy_cfg()
+    {
+        state.cuda_copy.account(all_ids);
+        if state.cuda_copy.at.is_none() && sc.strong > 0 {
+            let (m, j) = suffix_find(all_ids, sc.strong);
+            if m >= sc.strong {
+                state.cuda_copy.start(j + 1, 1);
+            }
+        }
+        if state.cuda_copy.at.is_some() {
+            let most = (1 + 2 * state.cuda_copy.run).min(sc.max).min(budget);
+            drafts = state.cuda_copy.draft(all_ids, most);
+        }
+    }
+    let shallow = state.mtp.as_ref().is_some_and(|h| h.shallow);
+    let kmax = state.mtp.as_ref().map_or(0, |h| h.k.min(budget));
+    let kmax = if kmax > 0 { state.cuda_draft.k(kmax, draft_keep(shallow), shallow) } else { 0 };
+    let ask = state.top_ask.filter(|t| pick.is_some() && crate::gpu_cuda::qwen4::cuts_top(t, globals.lm_head.rows()));
+    let rng = &mut state.draft_rng;
+    let draw = (pick.is_some() && state.draft_draw > 1e-3)
+        .then(|| crate::gpu_cuda::qwen4::DraftDraw { sharp: 1.0 / state.draft_draw, at: std::array::from_fn(|_| rng.next_f32()) });
+    let step = talks::Step {
+        draw,
+        budget,
+        pos: next_pos,
+        anchor: all_ids[next_pos],
+        drafts,
+        kmax,
+        recent: all_ids[all_ids.len().saturating_sub(256)..].to_vec(),
+        tail: state.token_history[state.token_history.len().saturating_sub(cfg.ngram_size)..].to_vec(),
+        ask,
+        whole: pick.is_some() && ask.is_none(),
+    };
+    let seat = state.seat.take()?;
+    let said = seat.step(step, &talks::Model { globals, layers, cfg, head: state.mtp.as_ref(), pool });
+    // (the seat is this conversation's whatever becomes of the round)
+    let r = 'round: {
+    match said {
+        talks::Said::Alone => None,
+        talks::Said::Failed(e) => {
+            host_fallback_or_exit(&e);
+            eprintln!("qwen4 cuda: {e}; the sequence continues on the host path");
+            cuda_refused(globals, state);
+            return Some(None);
+        }
+        talks::Said::Rows { row0, drafts, ids, drawn, head } => {
+            let mut open = talks::Open(&seat, 0);
+            let k = drafts.len();
+            let (mut a, mut bonus) = (0, None);
+            let mut logits: Vec<f32> = Vec::new();
+            let row = |r: usize| -> Option<Vec<f32>> {
+                seat.peek(|dev| {
+                    let mut buf = Vec::new();
+                    dev.window_row(row0 + r, &mut buf).map(<[f32]>::to_vec)
+                })?
+                .map_err(|e| eprintln!("{e}"))
+                .ok()
+            };
+            if let Some(pick) = pick.as_mut() {
+                let mut cand = Vec::new();
+                loop {
+                    let from = if a < k { drawn.get(a).map(|q| (&q[..], drafts[a])) } else { None };
+                    let mut s = None;
+                    if let Some((lmax, sum)) = seat.peek(|dev| dev.window_top(row0 + a, &mut cand)).flatten() {
+                        s = pick(crate::sampler::Row::Top { cand: &mut cand, lmax, sum }, &drafts[..a], from);
+                        if s.is_none() {
+                            seat.peek(|dev| dev.top_short());
+                        }
+                    }
+                    let s = match s {
+                        Some(s) => s,
+                        None => {
+                            let Some(whole) = row(a) else { break 'round None };
+                            pick(crate::sampler::Row::Whole(&whole), &drafts[..a], from).unwrap_or(ids[a])
+                        }
+                    };
+                    if a == k || s != drafts[a] || is_stop(s) {
+                        bonus = Some(s);
+                        break;
+                    }
+                    a += 1;
+                }
+            } else {
+                while a < k && ids[a] == drafts[a] && !is_stop(drafts[a]) {
+                    a += 1;
+                }
+                if is_stop(ids[a]) {
+                    // (a barred id: the sampler draws from the row)
+                    let Some(whole) = row(a) else { break 'round None };
+                    logits = whole;
+                } else {
+                    bonus = Some(ids[a]);
+                }
+            }
+            open.1 = a + 1;
+            drop(open);
+            state.token_history.extend(std::iter::once(all_ids[next_pos]).chain(drafts[..a].iter().copied()));
+            state.pos = next_pos + a + 1;
+            if head && k > 0 {
+                state.cuda_draft.note(k, a, shallow);
+            }
+            Some(Some(SpecRound { accepted: drafts[..a].to_vec(), logits, drafted: k, bonus }))
+        }
+    }
+    };
+    state.seat = Some(seat);
+    r
+}
+
+/// One token of a plain decode beside other conversations, its row of logits in `logits` when `want`. `None`: it goes alone.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn cuda_token_beside(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, id: u32, pool: Option<&Pool>, logits: &mut Vec<f32>, want: bool) -> Option<bool> {
+    if state.cuda_off || state.pos == 0 || state.token_history.len() != state.pos || !state.seat.as_ref()?.beside(false) {
+        return None;
+    }
+    let tail = state.token_history[state.token_history.len().saturating_sub(cfg.ngram_size)..].to_vec();
+    let step = talks::Step { pos: state.pos, anchor: id, drafts: Vec::new(), kmax: 0, draw: None, budget: 0, recent: Vec::new(), tail, ask: None, whole: want };
+    let seat = state.seat.take()?;
+    let said = seat.step(step, &talks::Model { globals, layers, cfg, head: state.mtp.as_ref(), pool });
+    let r = match said {
+        talks::Said::Alone => None,
+        talks::Said::Failed(e) => {
+            host_fallback_or_exit(&e);
+            eprintln!("qwen4 cuda: {e}; the sequence continues on the host path");
+            cuda_refused(globals, state);
+            return Some(false);
+        }
+        talks::Said::Rows { row0, .. } => {
+            let mut open = talks::Open(&seat, 0);
+            let got = !want
+                || seat
+                    .peek(|dev| {
+                        let mut buf = Vec::new();
+                        dev.window_row(row0, &mut buf).map(|r| {
+                            logits.clear();
+                            logits.extend_from_slice(r);
+                        })
+                    })
+                    .is_some_and(|r| r.is_ok());
+            if !want {
+                logits.clear();
+            }
+            open.1 = usize::from(got);
+            drop(open);
+            if got {
+                state.token_history.push(id);
+                state.pos += 1;
+            }
+            got.then_some(true)
+        }
+    };
+    state.seat = Some(seat);
+    r
 }
 
 /// The stack's device on the CUDA card (`state.cuda`), made by the first call. Returns `false` when the CUDA
@@ -6964,7 +7382,12 @@ fn cuda_open(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, 
                 if spill {
                     eprintln!("qwen4 cuda: the experts' file pages stay in the page cache (some are neither on a card nor pinned)");
                 }
-                cache_trim(layers, &globals.embed, !spill);
+                // the table's rows are random reads: a fault takes its own page, not the device's read-ahead (8 MiB on
+                // some hosts, which pushed the rest of the table out of the page cache)
+                if let Some(model) = layers.iter().find_map(|l| l.ple.as_ref()?.shards.first()?.model_arc()) {
+                    crate::expert_store::advise_random(&model, |n| n.contains("ngram_embedding.shard_"));
+                }
+                cache_trim(layers, &globals.embed, !spill, if spill { d.spill_bytes() } else { 0 });
                 state.cuda = Some(d)
             }
             Err(e) => {
@@ -6996,9 +7419,57 @@ fn cuda_forward(
     logits: &mut Vec<f32>,
     want_logits: bool,
 ) -> bool {
+    if let &[id] = ids
+        && position == state.pos
+        && let Some(r) = cuda_token_beside(globals, layers, cfg, state, id, pool, logits, want_logits)
+    {
+        return r;
+    }
+    // a prompt may be read beside another one while it waits for its turn
+    if ids.len() > 1 && state.media.is_none() && !state.cuda_off && !cuda_check_on() && crate::gpu_cuda::selected() {
+        if state.seat.is_none() && state.cuda.is_none() {
+            state.seat = talks::sit(globals, layers);
+        }
+        if let Some(seat) = &state.seat
+            && (position == 0 || position == state.pos && position == state.token_history.len())
+        {
+            seat.offer(if position == 0 { &[] } else { &state.token_history }, ids, position, want_logits, cfg);
+        }
+    }
+    cuda_turn(globals, layers, state, |state| {
+        let Some(read) = state.read.take() else {
+            return cuda_forward_held(globals, layers, cfg, state, ids, position, inv_freq, pool, logits, want_logits);
+        };
+        if position == 0 {
+            state.reset();
+        }
+        cuda_head(state, layers);
+        state.token_history.extend_from_slice(ids);
+        state.pos = position + ids.len();
+        *logits = read;
+        true
+    })
+}
+
+/// `cuda_forward` with the card in hand (`cuda_turn`).
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn cuda_forward_held(
+    globals: &Globals,
+    layers: &[Layer],
+    cfg: &Cfg,
+    state: &mut State,
+    ids: &[u32],
+    position: usize,
+    inv_freq: &[f32],
+    pool: Option<&Pool>,
+    logits: &mut Vec<f32>,
+    want_logits: bool,
+) -> bool {
     if ids.is_empty() || !cuda_open(globals, layers, cfg, state, inv_freq, pool) {
         return false;
     }
+    cuda_head(state, layers);
     let Some(mut dev) = state.cuda.take() else {
         return false;
     };
@@ -7031,6 +7502,23 @@ fn cuda_forward(
             }
             dev.reset()?;
             cuda_run(globals, layers, cfg, &mut dev, &[], &state.token_history, 0, pool, None, None, state.media.as_deref())?;
+        }
+        if let Some((card, talk)) = &state.place
+            && state.media.is_none()
+            && !check
+            && talks::read_beside(
+                card,
+                *talk,
+                &mut dev,
+                &talks::Model { globals, layers, cfg, head: None, pool },
+                &state.token_history,
+                ids,
+                position,
+                want_logits,
+                logits,
+            )?
+        {
+            return Ok(true);
         }
         cuda_run(
             globals,
@@ -7305,7 +7793,7 @@ pub fn score_ids(
     loop_host_only(globals, state);
     #[cfg(feature = "cuda")]
     {
-        cuda_score(globals, layers, cfg, state, ids, start, inv_freq, pool)
+        cuda_turn(globals, layers, state, |state| cuda_score(globals, layers, cfg, state, ids, start, inv_freq, pool))
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -7341,7 +7829,7 @@ pub fn vision_room(
     need: u64,
 ) -> Result<bool, String> {
     #[cfg(feature = "cuda")]
-    {
+    return cuda_turn(globals, layers, state, |state| {
         if !cuda_open(globals, layers, cfg, state, inv_freq, pool) {
             if !loop_on_cuda() && crate::gpu::enabled_here() && !state.device_off {
                 return Ok(true);
@@ -7364,7 +7852,7 @@ pub fn vision_room(
             Ok("1") => false,
             _ => gave > 0 || free < need + (4 << 30),
         })
-    }
+    });
     #[cfg(not(feature = "cuda"))]
     {
         let _ = (globals, layers, cfg, inv_freq, pool, need);
@@ -12499,9 +12987,9 @@ mod tests {
             routed_scaling: 1.0,
             route_tau: None,
             shared: Some((loop_dense(rng, hidden, 6), Some(loop_mat(rng, 1, hidden, 0.5)))),
-            stats: std::cell::RefCell::new(Vec::new()),
-            act_sq: std::cell::RefCell::new(Vec::new()),
-            act_rows: std::cell::RefCell::new(Vec::new()),
+            stats: crate::pipeline::Tally::new(Vec::new()),
+            act_sq: crate::pipeline::Tally::new(Vec::new()),
+            act_rows: crate::pipeline::Tally::new(Vec::new()),
             mask: None,
             per_expert_scale: None,
             router_input_norm: false,

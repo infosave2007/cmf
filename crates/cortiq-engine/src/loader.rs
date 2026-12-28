@@ -554,9 +554,9 @@ pub(crate) fn build_ffn_at(
         expert_bias,
         routed_scaling: cfg.routed_scaling_factor.unwrap_or(1.0),
         shared,
-        stats: std::cell::RefCell::new(Vec::new()),
-        act_sq: std::cell::RefCell::new(Vec::new()),
-        act_rows: std::cell::RefCell::new(Vec::new()),
+        stats: crate::pipeline::Tally::new(Vec::new()),
+        act_sq: crate::pipeline::Tally::new(Vec::new()),
+        act_rows: crate::pipeline::Tally::new(Vec::new()),
         mask,
         per_expert_scale,
         router_input_norm,
@@ -2394,8 +2394,7 @@ impl Pipeline {
             pipeline.clover = Some(std::sync::Arc::new(c));
         }
         if arch.qwen4_exp.is_some() {
-            let (globals, layers, cfg, state) = crate::qwen4_exp::load(model, &arch)?;
-            pipeline.qwen4_exp = Some(Box::new((globals, layers, cfg, state)));
+            pipeline.qwen4_exp = Some(Box::new(crate::qwen4_exp::load_shared(model, &arch)?));
         }
         if arch.glm5_next.is_some() {
             let (globals, layers, cfg, state) = crate::glm5_next::load(model, &arch)?;

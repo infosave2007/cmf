@@ -1419,7 +1419,8 @@ pub(crate) fn device_list() -> Vec<i32> {
         }
         let mut list: Vec<i32> = Vec::new();
         for x in v.split(',').filter_map(|x| x.trim().parse::<i32>().ok()) {
-            if x >= 0 && !list.contains(&x) {
+            // (`CMF_CUDA_TWICE=1`, for tests: a card listed twice stands for two, to run a split stack where there is one)
+            if x >= 0 && (!list.contains(&x) || std::env::var_os("CMF_CUDA_TWICE").is_some()) {
                 list.push(x);
             }
         }
@@ -1631,6 +1632,10 @@ pub fn device_count() -> usize {
     let mut n: i32 = 0;
     // SAFETY: plain driver calls.
     let ok = unsafe { cs::is_culib_present() } && cu::init().is_ok() && unsafe { cs::cuDeviceGetCount(&mut n) }.result().is_ok();
+    // (`CMF_CUDA_TWICE`, for tests: the cards as `CMF_CUDA_DEVICES` lists them)
+    if ok && std::env::var_os("CMF_CUDA_TWICE").is_some() {
+        return device_list().len();
+    }
     if ok { n.max(0) as usize } else { 0 }
 }
 

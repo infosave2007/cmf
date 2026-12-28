@@ -7066,7 +7066,15 @@ fn row_span_offsets(
     cols: usize,
     r: usize,
 ) -> Option<[(usize, usize); 3]> {
-    if r >= rows || cols % GROUP_SIZE != 0 {
+    if r >= rows {
+        return None;
+    }
+    if dtype == TensorDtype::Q8_2f {
+        // the codes and the row's f16 scale; the f16 column field behind the scales is the whole tensor's, a page
+        // or two that every row reads
+        return Some([(r * cols, cols), (rows * cols + 2 * r, 2), (0, 0)]);
+    }
+    if cols % GROUP_SIZE != 0 {
         return None;
     }
     let gpr = cols / GROUP_SIZE;
@@ -21041,7 +21049,12 @@ mod row_span_tests {
             assert_eq!(a.nib[nib.clone()], b.nib[nib], "row {r} nibbles");
         }
         assert!(super::row_span_offsets(TensorDtype::Q4TiledP, rows, cols, rows).is_none());
-        assert!(super::row_span_offsets(TensorDtype::Q8_2f, rows, cols, 0).is_none());
+        assert!(super::row_span_offsets(TensorDtype::Q8_2f, rows, cols, rows).is_none());
+        // q8_2f: a row's codes and its scale, the column field left out
+        let q8 = super::row_span_offsets(TensorDtype::Q8_2f, rows, cols, 5).unwrap();
+        assert_eq!(q8, [(5 * cols, cols), (rows * cols + 10, 2), (0, 0)]);
+        let q8_total = cortiq_core::quant::expected_nbytes(TensorDtype::Q8_2f, &[rows, cols]).unwrap();
+        assert_eq!(rows * (cols + 2) + 2 * cols, q8_total);
         let t = super::row_span_offsets(TensorDtype::Q4Tiled, rows, cols, 3).unwrap();
         assert_eq!(t[0], (3 * gpr * super::Q4_TILE, gpr * super::Q4_TILE));
     }

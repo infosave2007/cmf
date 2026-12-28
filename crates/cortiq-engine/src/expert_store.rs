@@ -1294,6 +1294,25 @@ pub(crate) fn advise_random(model: &CmfModel, pred: impl Fn(&str) -> bool) -> us
     }
 }
 
+/// How the system reads around a fault anywhere in the model's mapping: not at all (`random`), or as it does by default.
+/// One range, so the mapping stays in one piece. Unix only; advisory.
+pub(crate) fn advise_whole(model: &CmfModel, random: bool) {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        let b = model.primary_bytes();
+        // SAFETY: plain sysconf query.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        let s = (b.as_ptr() as usize).next_multiple_of(page);
+        let len = (b.as_ptr() as usize + b.len()).saturating_sub(s);
+        if len > 0 {
+            // SAFETY: a range inside our read-only mapping; the advice only changes how much is read ahead.
+            unsafe { libc::madvise(s as *mut libc::c_void, len, if random { libc::MADV_RANDOM } else { libc::MADV_NORMAL }) };
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    let _ = (model, random);
+}
+
 /// Ask the system to read the pages under `parts` of `model`'s mapping now,
 /// all of them at once: rows picked out of a table larger than the memory
 /// then cost one wait for the disk together, not one each. Unix only;
