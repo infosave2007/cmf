@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Tool calls of Qwen's XML grammar (`<function=NAME><parameter=K>`, Qwen4 and its fine-tunes, Nanbeige): an argument takes the type its tool
+  declares. Arrays, numbers, booleans and objects left as strings before, `"point": "[798, 710]"` instead of `"point": [798, 710]`, and
+  programs that check the types refused the call.
+
+### Changed
+- `cortiq convert --quant nvfp4` encodes on all processor threads; the file is the same byte for byte.
+
 ## [0.9.75] — 2026-12-27
 
 ### Changed

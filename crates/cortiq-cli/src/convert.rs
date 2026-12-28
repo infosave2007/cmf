@@ -2164,7 +2164,7 @@ pub(crate) fn quantize_2d(
         Quant::Mxfp4 => (TensorDtype::Q8_2f, encode_q8_2f(vals, out_dim, in_dim)),
         // a matrix the codec does not take (a row length that is not a
         // multiple of 16, values that are not finite) goes to q8_2f
-        Quant::Nvfp4 => match cortiq_core::nvfp4::quantize(vals, out_dim, in_dim) {
+        Quant::Nvfp4 => match cortiq_core::nvfp4::quantize_threads(vals, out_dim, in_dim, encode_threads()) {
             Ok(p) => (TensorDtype::Nvfp4, p),
             Err(_) => (TensorDtype::Q8_2f, encode_q8_2f(vals, out_dim, in_dim)),
         },
