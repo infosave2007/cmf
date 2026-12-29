@@ -144,15 +144,19 @@ pub const EXACT_FIT_ROWS: usize = 248;
 /// well as codes: 2 found with 248 rows, 7 with 1000, 8 with 2000. A row is 1 KB in each of its 13 full layers.
 pub const EXACT_FIT_ROWS_CUDA: usize = 4096;
 /// The prompt from which a turbo file of such a model goes over to the far field on CUDA. An A100 answers a shorter one
-/// faster exactly (Muse Glimmer q4tp after 10 092 tokens: 58.8 tok/s against 50.7, after 29 201: 54.8 against 56.1).
-pub const EXACT_FIT_SEAL_CUDA: usize = 24_576;
+/// as fast exactly (Muse Glimmer q4tp after 29 201 tokens: 54.8 tok/s).
+pub const EXACT_FIT_SEAL_CUDA: usize = 32_768;
 
 /// The prompt's last rows whose attention names rows to keep exact beside the fit's (CUDA): the question, mostly.
 pub const LOOK_ROWS: usize = 192;
 
-/// Rows kept for what the question looks at (`CMF_O1_ASK=N`; 0: none).
-pub fn exact_asked() -> usize {
-    std::env::var("CMF_O1_ASK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2048)
+/// Rows of a prompt of `rows` kept for what the question looks at (`CMF_O1_ASK=N`; 0: none): a quarter, from 2048 to
+/// 24 576; 2048 on a card without room. A question about one place needs few. Asked for an overview of 124 000 tokens
+/// (Muse Glimmer q4tp, A100), 2048 rows named the first of the text's documents and made figures up, 8192 named them all
+/// and still mixed figures, 24 576 gave both right; 52.3, 48.3 and 44.8 tok/s, the whole text exact 30.9.
+pub fn exact_asked(rows: usize) -> usize {
+    let most = if crate::gpu::tight_card() { 2048 } else { 24_576 };
+    std::env::var("CMF_O1_ASK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or((rows / 4).clamp(2048, most))
 }
 
 /// `keep` and up to `budget` rows more: those the last rows looked at most (`look`, a row each), with their neighbours, for
@@ -1738,6 +1742,7 @@ mod tests {
         // room for one place only
         assert_eq!(with_asked(vec![50], &look, 8..310, 40), [50].into_iter().chain(84..117).collect::<Vec<_>>());
         assert_eq!(with_asked(vec![50], &[], 8..310, 40), [50]);
+        assert_eq!([4_000, 40_000, 400_000].map(exact_asked), [2048, 10_000, 24_576]);
     }
 
     fn tiny(window: usize, kv: KvMode, loops: usize) -> Dory {

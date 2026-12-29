@@ -388,7 +388,7 @@ struct FarTurboCard {
     /// Far field on a card: landmarks,window,sinks; `none` leaves a card with the whole K/V
     #[arg(long, default_value = "32,1800,4")]
     o1: String,
-    /// A prompt at least this long goes over to the far field: 8192, or 24576 with the engine's own
+    /// A prompt at least this long goes over to the far field: 8192, or 32768 with the engine's own
     /// weights (a shorter one is answered as fast exactly)
     #[arg(long)]
     seal: Option<usize>,
@@ -15818,7 +15818,7 @@ mod tests {
         let (same, turbo) = run("muse_glimmer", card(None));
         assert!(same);
         // no "seal" and no "exact_rows": every backend but CUDA, and an engine from before the fit, runs the plain file
-        assert_eq!(turbo, serde_json::json!({ "layers": "all", "m": 32, "w": 1800, "sink": 4, "seal_cuda": 24576, "exact_rows_cuda": 4096 }));
+        assert_eq!(turbo, serde_json::json!({ "layers": "all", "m": 32, "w": 1800, "sink": 4, "seal_cuda": 32768, "exact_rows_cuda": 4096 }));
         assert_eq!(run("muse_glimmer", card(Some(1000))).1["exact_rows_cuda"], 1000);
         // no weights of its own and none in the engine: no row is kept exact, whatever is asked
         let (same, turbo) = run("qwen3", card(Some(1000)));

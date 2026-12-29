@@ -4531,7 +4531,7 @@ fn pull_rows(plan: &PullPlan, job: &PullJob, stream: cs::CUstream, stage: &qwen4
         }
         Ok(())
     };
-    // a turn's old rows come all at once (6.5 GB at 124 000): each thread widens its share of the KV heads
+    // a turn's old rows come all at once (3.3 GB of f32 at 124 000): each thread widens its share of the KV heads
     let threads = std::thread::available_parallelism().map_or(1, |p| p.get() / 2).clamp(1, nkv);
     let widen = |dst: &mut [Vec<f32>], first: usize, piece: &[u8]| {
         let heads = |part: &mut [Vec<f32>], g0: usize| {

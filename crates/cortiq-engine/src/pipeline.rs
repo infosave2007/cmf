@@ -6795,7 +6795,7 @@ impl Pipeline {
             crate::dory::pick_exact_rows(&x, &refs, rows, nk, hd, c.m, c.sink, rows.saturating_sub(c.w))
         };
         let look = std::mem::take(&mut self.o1_look);
-        let keep = if look.is_empty() { keep } else { crate::dory::with_asked(keep, &look, c.sink..rows.saturating_sub(c.w), crate::dory::exact_asked()) };
+        let keep = if look.is_empty() { keep } else { crate::dory::with_asked(keep, &look, c.sink..rows.saturating_sub(c.w), crate::dory::exact_asked(rows)) };
         tracing::info!("o1: {} exact rows of {rows} chosen in {:.2} s", keep.len(), t0.elapsed().as_secs_f64());
         for &li in &layers {
             self.kv_cache.layers[li].o1_keep = keep.clone();
@@ -6947,7 +6947,7 @@ impl Pipeline {
         let q_all = n.div_ceil(QT_STRIDE) * qrow;
         let mut pull = false;
         self.o1_look = Vec::new();
-        if strided && arch.is_none() && crate::dory::exact_asked() > 0 && self.o1_exact_cfg().is_some_and(|x| x.budget > crate::dory::EXACT_FIT_ROWS) {
+        if strided && arch.is_none() && crate::dory::exact_asked(n) > 0 && self.o1_exact_cfg().is_some_and(|x| x.budget > crate::dory::EXACT_FIT_ROWS) {
             crate::gpu::o1_look_begin(self.graph_kv_id, n.saturating_sub(crate::dory::LOOK_ROWS).max(from));
         }
         while pos < n {
