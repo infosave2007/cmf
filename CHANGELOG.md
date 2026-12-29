@@ -11,16 +11,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Muse Glimmer 1.5 30B Turbo** ([infosave/Muse-Glimmer-1.5-30B-Turbo-cmf](https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-Turbo-cmf)): the file's header
-  turns on the O(1) far field from 8 192 tokens on CUDA, without a flag and past 32 768 tokens. A100 40 GB, `q4tp`, 300 tokens
-  after a text of 124 286: 47.3 tok/s against 17.1 of the plain file, first token 130.7 s against 118.8; after 10 092 tokens 48.9 against 47.8.
+  turns on the O(1) far field from 24 576 tokens on CUDA, without a flag and past 32 768 tokens. A100 40 GB, `q4tp`, 300 tokens after a text of
+  124 286: **50.8** tok/s against 31.4 of the plain file, first token 121.9 s against 118.8. The same holds for `--o1 turbo` on the plain file.
+  - What the question looks at stays exact: up to 2 048 rows around the places the prompt's last 192 rows attend to (`CMF_O1_ASK`), beside the
+    4 096 the fit chooses. Eight facts planted in 118 000 tokens, two such texts: each of the three files finds all 16; `q4tp` found 11 with the fit alone.
+  - A chat's next turn reads only what is new: the card keeps the full rows of the sealed layers aside, up to 2 GB (`CMF_FAR_TURN`). Over 29 000 tokens
+    the next answer's first word comes after 2.2 s instead of 17.6.
+  - The rows leave the card while the text is read (`CMF_O1_PULL`), so reading takes 2-4 % longer than with the plain file.
 - `cortiq far-turbo` takes the engine's own weights for the exact rows where it has them (Muse Glimmer 1.5 30B) when `--exact-weights` is absent, and leaves
   them out of the file: the plain file's DFlash drafter fits the turbo file too. That header is for CUDA alone; every other backend, and cortiq before 0.9.79,
-  runs the file as the plain one. `--exact-rows-cuda` names the exact rows on CUDA.
+  runs the file as the plain one. `--exact-rows-cuda` names the exact rows on CUDA. With these weights a prompt is sealed from 24 576 tokens (`--seal`; 8 192 otherwise).
+
+### Changed
+- **Faster decode of dense models on CUDA.** The attention of a decode step sums its query heads in 16 exchanges of a warp instead of 80 and
+  loads each score once, with the same sums to the bit; on an A100 a single row's weights are read without the prefetch. Muse Glimmer 1.5
+  `q4tp` on an A100: 34.9 to 45.7 tok/s without drafts.
 
 ### Fixed
 - Muse Glimmer on CUDA: a prompt longer than the context is refused before a token is read (`cortiq run` says so, `cortiq serve` answers 400
   `context_length_exceeded`). It was read up to the context on the card and from there on the processor.
 - A turbo file reads a prompt with pictures exactly at any length; from its seal on such a request was refused.
+- A stopped request ends the reading of a turbo prompt at the next chunk; the card read it to its end.
 
 ## [0.9.78] — 2026-12-29
 
