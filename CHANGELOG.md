@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.80] — 2026-12-29
+
 ### Changed
 - **Qwen4-35B-A3B on two 24 GB cards (CUDA).** `cortiq serve --gpus 2` puts a whole copy of the `q4tp` file on each card: the n-gram table, which stays in
   RAM, no longer counts as weights for a card. Two RTX 4090, DFlash 2 drafts, 3 393 tokens in and 256 out, one, two and four requests at once:

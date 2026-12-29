@@ -839,7 +839,7 @@ Two RTX 4090 of 24 GB (AMD EPYC 7543, 25 of its cores), `cortiq serve qwen4-35b-
 four conversations a copy, the n-gram table once in RAM (11.4 GB). With the DFlash 2 drafter (`CMF_DFLASH_ANY_TRUNK=1`), the model's own sampling with
 repetition penalty 1.1, about 3 393 tokens in, 256 out; all answer tokens over the time of the whole group, reading included:
 
-| tok/s together | 0.9.79, cut over both cards | now, a copy a card | first word |
+| tok/s together | 0.9.79, cut over both cards | 0.9.80, a copy a card | first word |
 |---|---:|---:|---:|
 | 1 request | 164 | **198** | 0.28 s |
 | 2 requests | 201 | **391** | 0.28–0.32 s |
