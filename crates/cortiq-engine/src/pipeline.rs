@@ -562,6 +562,8 @@ pub struct Pipeline {
     /// A whole prompt's tail rows read by the far field's prefix (the draft
     /// head is warmed over them).
     o1_prefix_tail: Vec<f32>,
+    /// What the prompt's last rows looked at, a row each (`dory::with_asked`), for the seal about to choose its exact rows.
+    o1_look: Vec<f32>,
     /// The CUDA hybrid arm's chat snapshot: the prompt ids before the last
     /// turn's assistant header, whose GDN states the card keeps a copy of
     /// (`gpu::gdn_snapshot`). The next turn that starts with them goes back
@@ -571,6 +573,8 @@ pub struct Pipeline {
     /// prompt ([`Self::read_to_marks`]): after its first turn (the system
     /// text with its functions) and before its last header.
     turn_marks: [Option<TurnMark>; 2],
+    /// The prompt whose rows the last seal was made of, while CUDA still has them (`far_turn_len`).
+    far_turn: Vec<u32>,
     /// The draft head's base position when the last turn warmed it over
     /// its whole prompt on the batched path (None otherwise): its rows from
     /// there to that prompt's end are prompt rows a chat snapshot keeps.
@@ -2450,6 +2454,21 @@ pub(crate) struct O1Turbo {
 }
 
 /// Said before a token of the prompt is read.
+/// The answer of a request cancelled while its prompt was read.
+fn cancelled_reading(prompt_tokens: usize) -> GenerateResult {
+    GenerateResult {
+        text: String::new(),
+        token_ids: Vec::new(),
+        prompt_tokens,
+        tokens_generated: 0,
+        finish_reason: "cancelled".to_string(),
+        mtp_drafted: 0,
+        mtp_accepted: 0,
+        token_confidence: Vec::new(),
+        traces: Vec::new(),
+    }
+}
+
 fn over_context(tokens: usize, context: usize) -> String {
     format!("the prompt has {tokens} tokens and the context holds {context}: raise CMF_MAX_SEQ or shorten the prompt")
 }
@@ -2951,6 +2970,7 @@ impl Pipeline {
             crate::gpu::dory2_reset(self.graph_kv_id);
         }
         crate::gpu::graph_kv_reset(self.graph_kv_id);
+        self.far_turn = Vec::new();
         // the card's GDN snapshot went with the sequence's states
         self.gdn_snap = None;
         self.mtp_warm_base = None;
@@ -5301,8 +5321,10 @@ impl Pipeline {
             o1_host: None,
             mtp_pos_base: 0,
             o1_prefix_tail: Vec::new(),
+            o1_look: Vec::new(),
             gdn_snap: None,
             turn_marks: [None, None],
+            far_turn: Vec::new(),
             mtp_warm_base: None,
             o1_epoch: 0,
             o1_flags: Vec::new(),
@@ -5636,6 +5658,50 @@ impl Pipeline {
         self.embryo_graph = None;
     }
 
+    /// Rows of the last prompt a turn that starts with them need not read again though its far field was sealed: the card
+    /// put the sealed layers' exact rows aside, the host kept the seal's queries, and the turn seals anew over all of its own
+    /// rows. 0: it reads from the start (`CMF_FAR_TURN=0`, `CMF_KV_REUSE=0`: always).
+    fn far_turn_len(&self, input_ids: &[u32]) -> usize {
+        if self.far_turn.is_empty()
+            || self.kv_history.is_empty()
+            || !self.o1_active()
+            || !crate::gpu::cuda_active()
+            || self.mtp.is_some()
+            || self.dyn_router.is_some()
+            || self.far_layers().iter().any(|&li| self.kv_cache.layers[li].o1_trace.is_empty())
+            || input_ids.len() < self.far_turbo_seal()
+            || ["CMF_FAR_TURN", "CMF_KV_REUSE"].iter().any(|v| std::env::var(v).as_deref() == Ok("0"))
+        {
+            return 0;
+        }
+        let same = self.far_turn.iter().zip(input_ids).take_while(|(a, b)| a == b).count();
+        crate::gpu::graph_far_rewindable(self.graph_kv_id, self.num_layers, &self.far_layers(), same.min(input_ids.len() - 1))
+    }
+
+    fn far_layers(&self) -> Vec<usize> {
+        (0..self.num_layers).filter(|&li| self.o1_flags.get(li).copied().unwrap_or(false)).collect()
+    }
+
+    /// Back to the first `n` rows of the last prompt, exact again in every layer, the queries' trace beside them.
+    fn far_turn_back(&mut self, n: usize) -> bool {
+        if n == 0 || !crate::gpu::graph_far_rewind(self.graph_kv_id, self.num_layers, &self.far_layers(), n) {
+            return false;
+        }
+        let traces: Vec<Vec<f32>> = self.kv_cache.layers.iter_mut().map(|l| std::mem::take(&mut l.o1_trace)).collect();
+        self.kv_cache.clear();
+        for (l, q) in self.kv_cache.layers.iter_mut().zip(traces) {
+            l.o1_trace = q;
+        }
+        self.clear_history();
+        self.graph_logits = None;
+        self.dflash_rows = None;
+        self.dflash_taps.lock().unwrap().clear();
+        if let Some(d) = &mut self.dflash {
+            d.truncate(n);
+        }
+        true
+    }
+
     /// Forget the kept copies of this pipeline's sequence, the device's too
     /// (the probe's head among them).
     fn drop_turn_marks(&mut self) {
@@ -5917,7 +5983,7 @@ impl Pipeline {
     /// Public view of the prefix-reuse decision for `input_ids` (positions
     /// the next `generate*` would take from the cache; 0 = fresh sequence).
     pub fn reusable_prefix_len(&self, input_ids: &[u32]) -> usize {
-        self.turn_mark_for(input_ids).map_or_else(|| self.cached_prefix_len(input_ids), |(n, _)| n)
+        self.turn_mark_for(input_ids).map_or_else(|| self.cached_prefix_len(input_ids), |(n, _)| n).max(self.far_turn_len(input_ids))
     }
 
     /// Record the forwarded prefix as the next turn's reuse key. A
@@ -6698,7 +6764,7 @@ impl Pipeline {
 
     /// The rows this seal keeps exact (`CMF_O1_EXACT=FILE:rows`), the same in every layer.
     fn o1_choose_exact_rows(&mut self) {
-        let Some(x) = self.o1_exact_cfg().cloned() else { return };
+        let Some(mut x) = self.o1_exact_cfg().cloned() else { return };
         let Some(c) = self.o1_cfg.clone() else { return };
         let layers: Vec<usize> = (0..self.num_layers)
             .filter(|&li| self.o1_flags.get(li).copied().unwrap_or(false) && self.kv_cache.layers[li].seq_len > 0 && self.kv_cache.layers[li].o1_is_collecting())
@@ -6710,6 +6776,9 @@ impl Pipeline {
         if rows < target || layers.iter().any(|&li| self.kv_cache.layers[li].seq_len != rows) {
             return;
         }
+        if x.budget > crate::dory::EXACT_FIT_ROWS && crate::gpu::cuda_active() {
+            x.budget = x.budget.max(rows.checked_div(crate::dory::exact_share()).unwrap_or(0));
+        }
         let t0 = std::time::Instant::now();
         let (nk, hd) = (self.kv_cache.layers[first].num_kv_heads, self.kv_cache.layers[first].head_dim);
         let keep = {
@@ -6717,6 +6786,8 @@ impl Pipeline {
             let refs: Vec<&dyn crate::dory::LayerRows> = views.iter().map(|v| v as &dyn crate::dory::LayerRows).collect();
             crate::dory::pick_exact_rows(&x, &refs, rows, nk, hd, c.m, c.sink, rows.saturating_sub(c.w))
         };
+        let look = std::mem::take(&mut self.o1_look);
+        let keep = if look.is_empty() { keep } else { crate::dory::with_asked(keep, &look, c.sink..rows.saturating_sub(c.w), crate::dory::exact_asked()) };
         tracing::info!("o1: {} exact rows of {rows} chosen in {:.2} s", keep.len(), t0.elapsed().as_secs_f64());
         for &li in &layers {
             self.kv_cache.layers[li].o1_keep = keep.clone();
@@ -6789,10 +6860,9 @@ impl Pipeline {
         ids: &[u32],
         chunk: usize,
         mut arch: Option<&mut O1Archive>,
+        from: usize,
     ) -> Result<Option<Vec<f32>>, String> {
-        let o1_layers: Vec<usize> = (0..self.num_layers)
-            .filter(|&li| self.o1_flags.get(li).copied().unwrap_or(false))
-            .collect();
+        let o1_layers = self.far_layers();
         let Some(&first) = o1_layers.first() else {
             return Ok(None);
         };
@@ -6816,7 +6886,7 @@ impl Pipeline {
         let hs = self.hidden_size;
         let n = ids.len();
         let mut last = vec![0f32; hs];
-        let mut pos = 0;
+        let mut pos = from;
         self.o1_prefix_tail.clear();
         // `CMF_PREFILL_PROF`: where the prefix's time goes (the chunks, the
         // queries off the card, the K/V rows off the card, their way into the cache).
@@ -6829,6 +6899,18 @@ impl Pipeline {
         // A backend may hand back the kept rows alone (CUDA gathers them on the card).
         let strided = crate::gpu::o1_qcap_stride(QT_STRIDE);
         let mut qs: Vec<Vec<f32>> = vec![Vec::new(); o1_layers.len()];
+        if from > 0 {
+            // the turn before left the first rows on the card and their queries here
+            let held = from.div_ceil(QT_STRIDE) * qrow;
+            for (q, &li) in qs.iter_mut().zip(&o1_layers) {
+                *q = std::mem::take(&mut self.kv_cache.layers[li].o1_trace);
+                if !strided || q.len() < held {
+                    let _ = crate::gpu::o1_qcap_take();
+                    return Err("O(1) prefix: the last turn's queries are gone".into());
+                }
+                q.truncate(held);
+            }
+        }
         // the prompt's tail for the draft head over the far field
         let tail_from = n.saturating_sub(crate::dory::EXACT_TAIL);
         // A chunk whose rows nobody reads (before the last and the tail) is submitted
@@ -6837,8 +6919,25 @@ impl Pipeline {
         // waits for the card. SenseNova-Loop-9B over Vulkan, 8192 rows in 128-row
         // chunks: one wait a chunk spent half the prefix with the card idle.
         let drain_every = std::env::var("CMF_O1_QCAP_DRAIN").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).max(1);
-        let (mut drain_from, mut undrained) = (0usize, 0usize);
+        let (mut drain_from, mut undrained) = (from, 0usize);
+        // CUDA: K/V rows and queries leave the card on a thread of their own while the next chunks are computed
+        // (`CMF_O1_PULL=0`: after the last one). An archive keeps its own order.
+        let may_pull = strided
+            && arch.is_none()
+            && std::env::var("CMF_O1_PULL").as_deref() != Ok("0")
+            && o1_layers.iter().all(|&li| self.kv_cache.layers[li].takes_rows());
+        let q_all = n.div_ceil(QT_STRIDE) * qrow;
+        let mut pull = false;
+        self.o1_look = Vec::new();
+        if strided && arch.is_none() && crate::dory::exact_asked() > 0 && self.o1_exact_cfg().is_some_and(|x| x.budget > crate::dory::EXACT_FIT_ROWS) {
+            crate::gpu::o1_look_begin(self.graph_kv_id, n.saturating_sub(crate::dory::LOOK_ROWS).max(from));
+        }
         while pos < n {
+            if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                // the caller drops the sequence
+                let _ = crate::gpu::o1_qcap_take();
+                return Ok(None);
+            }
             let end = o1_chunk_end(pos, chunk, n);
             let bk = end - pos;
             let mut hiddens = vec![0f32; bk * hs];
@@ -6874,8 +6973,25 @@ impl Pipeline {
                     return Err("O(1) prefix batch graph stopped after admission".into());
                 }
             }
+            if pos == from && may_pull {
+                pull = crate::gpu::o1_pull_begin(self.graph_kv_id, &o1_layers, n, nkv, hd, q_all, &mut qs);
+                if pull {
+                    drain_from = 0;
+                }
+            }
             undrained += 1;
             pos = end;
+            if pull {
+                if undrained >= drain_every.min(2) || end == n {
+                    if !crate::gpu::o1_pull_push(drain_from, end) {
+                        let _ = crate::gpu::o1_qcap_take();
+                        return Err("O(1) prefix: the rows' readback failed".into());
+                    }
+                    (drain_from, undrained) = (end, 0);
+                }
+                t_q += t_d.elapsed().as_secs_f64();
+                continue;
+            }
             if defer && undrained < drain_every {
                 continue;
             }
@@ -6908,6 +7024,29 @@ impl Pipeline {
             drain_from = end;
             undrained = 0;
             t_q += t_d.elapsed().as_secs_f64();
+        }
+        self.o1_look = crate::gpu::o1_look_take().unwrap_or_default();
+        if pull {
+            let t_kv = std::time::Instant::now();
+            let rows = crate::gpu::o1_pull_end();
+            let _ = crate::gpu::o1_qcap_take();
+            let rows = rows.filter(|r| r.len() == o1_layers.len()).ok_or("O(1) prefix: the rows' readback failed")?;
+            for (&li, r) in o1_layers.iter().zip(rows) {
+                let cache = &mut self.kv_cache.layers[li];
+                if r.q.len() != q_all || !cache.adopt_rows(r.k, r.v, n, Some((self.graph_kv_id, li))) {
+                    return Err(format!("O(1) prefix: layer {li} read back {} query values, expected {q_all}", r.q.len()));
+                }
+                cache.o1_set_q_stride(QT_STRIDE);
+                cache.o1_set_q_trace(r.q);
+                cache.o1_keep_trace = true;
+            }
+            if prof {
+                eprintln!(
+                    "o1 prefix: {n} rows, chunks {t_chunks:.2} s, waiting for the rows' thread {t_q:.2} s, then {:.2} s",
+                    t_kv.elapsed().as_secs_f64()
+                );
+            }
+            return Ok(Some(last));
         }
         let _ = crate::gpu::o1_qcap_take();
         let t_kv = std::time::Instant::now();
@@ -7488,6 +7627,14 @@ impl Pipeline {
             crate::gpu::graph_kv_mark(self.graph_kv_id, self.num_layers, 0);
             if reuse_from < self.kv_history.len() && !crate::gpu::graph_kv_rewind(self.graph_kv_id, self.num_layers, reuse_from) {
                 reuse_from = 0;
+            }
+        }
+        // A turbo file's next turn: the exact rows are on the card still.
+        let mut far_from = 0;
+        if reuse_from == 0 && prompt_rows.is_none() && self.qwen4_media.is_none() && self.nemochonk_media.is_none() && self.glm_media.is_none() && task_mask.is_none() {
+            let n = self.far_turn_len(input_ids);
+            if self.far_turn_back(n) {
+                (reuse_from, far_from) = (n, n);
             }
         }
         // The CUDA hybrid arm: a chat turn that starts with the ids before
@@ -8504,7 +8651,7 @@ impl Pipeline {
             // of a 72 s TTFT at 4k. Only when a suffix follows — a prompt
             // inside the boundary stays exact on the host as before.
             // `CMF_O1_PREFIX_GPU=0` keeps the host prefill.
-            if pos == 0
+            if (pos == 0 || pos == far_from)
                 && limit < input_ids.len()
                 && batch_k > 0
                 && task_mask.is_none()
@@ -8559,7 +8706,7 @@ impl Pipeline {
                 let prefix = if crate::gpu::q1_force() {
                     self.o1_prefix_on_metal(&input_ids[..px_len], batch_k, o1_arch.as_mut())
                 } else {
-                    self.o1_prefix_on_graph(&input_ids[..px_len], batch_k, o1_arch.as_mut())
+                    self.o1_prefix_on_graph(&input_ids[..px_len], batch_k, o1_arch.as_mut(), 0)
                 };
                 #[cfg(not(target_os = "macos"))]
                 let prefix = {
@@ -8568,16 +8715,34 @@ impl Pipeline {
                     if hint {
                         crate::gpu::set_batch_kv_hint(px_len + 1);
                     }
-                    let r = self.o1_prefix_on_graph(&input_ids[..px_len], batch_k, o1_arch.as_mut());
+                    let mut r = self.o1_prefix_on_graph(&input_ids[..px_len], batch_k, o1_arch.as_mut(), far_from);
+                    if far_from > 0 && !matches!(r, Ok(Some(_))) {
+                        tracing::warn!("the last turn's rows do not go on ({:?}): the prompt is read from its start", r.as_ref().err());
+                        self.clear_sequence_state();
+                        self.o1_begin_with_prefix(o1_prefill);
+                        for li in self.far_layers() {
+                            self.kv_cache.layers[li].o1_set_boundary(px_len);
+                        }
+                        (pos, self.last_prefill_tokens) = (0, input_ids.len());
+                        r = self.o1_prefix_on_graph(&input_ids[..px_len], batch_k, o1_arch.as_mut(), 0);
+                    }
                     if hint {
                         crate::gpu::set_batch_kv_hint(0);
                     }
                     r
                 };
                 match prefix {
+                    Ok(_) if self.cancel.swap(false, std::sync::atomic::Ordering::Relaxed) => {
+                        self.finish_generation(&mut mtp, &mut router, true);
+                        return Ok(cancelled_reading(input_ids.len()));
+                    }
                     Ok(Some(last)) => {
                         hidden.copy_from_slice(&last);
                         pos = px_len;
+                        if px_len == input_ids.len() && mtp.is_none() && self.kv_cache.layers.iter().any(|l| l.o1_keep_trace) {
+                            crate::gpu::graph_kv_mark(self.graph_kv_id, self.num_layers, pos);
+                            self.far_turn = input_ids.to_vec();
+                        }
                         // the whole prompt went by the prefix (CUDA): the draft head
                         // reads its tail, as over the wgpu path's far field
                         let tail = std::mem::take(&mut self.o1_prefix_tail);
@@ -9417,17 +9582,7 @@ impl Pipeline {
             // mirror. Drop the whole partial sequence so a pooled pipeline
             // cannot carry that state into its next request.
             self.finish_generation(&mut mtp, &mut router, true);
-            return Ok(GenerateResult {
-                text: String::new(),
-                token_ids: Vec::new(),
-                prompt_tokens: input_ids.len(),
-                tokens_generated: 0,
-                finish_reason: "cancelled".to_string(),
-                mtp_drafted: 0,
-                mtp_accepted: 0,
-                token_confidence: Vec::new(),
-                traces: Vec::new(),
-            });
+            return Ok(cancelled_reading(input_ids.len()));
         }
 
         // Prompt absorbed → freeze the o1 layers' skeletons; from here

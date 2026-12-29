@@ -144,6 +144,38 @@ pub const EXACT_FIT_ROWS: usize = 248;
 /// well as codes: 2 found with 248 rows, 7 with 1000, 8 with 2000. A row is 1 KB in each of its 13 full layers.
 pub const EXACT_FIT_ROWS_CUDA: usize = 4096;
 
+/// The prompt's last rows whose attention names rows to keep exact beside the fit's (CUDA): the question, mostly.
+pub const LOOK_ROWS: usize = 192;
+
+/// Rows kept for what the question looks at (`CMF_O1_ASK=N`; 0: none).
+pub fn exact_asked() -> usize {
+    std::env::var("CMF_O1_ASK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2048)
+}
+
+/// `keep` and up to `budget` rows more: those the last rows looked at most (`look`, a row each), with their neighbours, for
+/// the words an answer needs stand around the one a query finds.
+pub fn with_asked(keep: Vec<usize>, look: &[f32], free: std::ops::Range<usize>, budget: usize) -> Vec<usize> {
+    const NEAR: usize = 16;
+    let (lo, hi) = (free.start, free.end.min(look.len()));
+    let mut order: Vec<usize> = (lo..hi).filter(|&r| look[r] > 0.0).collect();
+    order.sort_unstable_by(|&a, &b| look[b].total_cmp(&look[a]).then(a.cmp(&b)));
+    let mut asked = std::collections::BTreeSet::new();
+    for r in order {
+        if asked.len() + 2 * NEAR + 1 > budget {
+            break;
+        }
+        asked.extend(r.saturating_sub(NEAR).max(lo)..(r + NEAR + 1).min(hi));
+    }
+    asked.extend(keep);
+    asked.into_iter().collect()
+}
+
+/// On CUDA one row in this many of a long prompt stays exact where that is more than the file's own number
+/// (`CMF_O1_SHARE=N`; 0: the file's number at any length).
+pub fn exact_share() -> usize {
+    std::env::var("CMF_O1_SHARE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8)
+}
+
 /// The exact rows' weights of a model the engine has a fit for (`scripts/dory/router/q27_feat.py`), for a file that
 /// carries none (`--o1 turbo`): Muse Glimmer 1.5 30B, of any quantization. Empty: no fit.
 pub fn exact_fit(model: &cortiq_core::CmfModel) -> Vec<f32> {
@@ -1696,6 +1728,20 @@ pub fn head(m: &Dory, h: &[f32], t: usize, want: Want, pool: Option<&Pool>, logi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rows a question looks at come with their neighbours, the most looked at first, within the budget, beside the fit's.
+    #[test]
+    fn asked_rows_join_the_kept_ones() {
+        let mut look = vec![0f32; 400];
+        (look[100], look[300], look[5]) = (2.0, 1.0, 9.0);
+        // 5 is among the sinks; the window starts at 310
+        let keep = with_asked(vec![50, 101], &look, 8..310, 2048);
+        let want: Vec<usize> = [50].into_iter().chain(84..117).chain(284..310).collect();
+        assert_eq!(keep, want);
+        // room for one place only
+        assert_eq!(with_asked(vec![50], &look, 8..310, 40), [50].into_iter().chain(84..117).collect::<Vec<_>>());
+        assert_eq!(with_asked(vec![50], &[], 8..310, 40), [50]);
+    }
 
     fn tiny(window: usize, kv: KvMode, loops: usize) -> Dory {
         let (hidden, ffn, nh, nk, hd, vocab) = (16usize, 16usize, 4usize, 2usize, 8usize, 11usize);

@@ -1249,7 +1249,7 @@ fn far_up(c: &Ctx, d: &Kv, m: &FarCtx, o1: crate::dory::DoryO1, slots: &[RowsRef
                 }
                 let kg: Vec<&[f32]> = (0..nk).map(|g| &ks[g * hd..]).collect();
                 let vg: Vec<&[f32]> = (0..nk).map(|g| &vs[g * hd..]).collect();
-                match far_sums(c, nk, hpk, hd, m_eff, scale, &qt, &order[range.clone()], &kg, &vg, kv_row) {
+                match far_sums(c, nk, hpk, hd, m_eff, scale, &qt, &order[range.clone()], &kg, &vg, kv_row, None) {
                     Ok((mz, th)) => {
                         for (gi, g) in groups.iter_mut().enumerate() {
                             for h in 0..hpk {

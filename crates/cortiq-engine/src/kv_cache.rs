@@ -160,6 +160,11 @@ pub struct LayerKvCache {
     pub(crate) o1_await_keep: bool,
     /// One row in this many is in the query trace.
     o1_q_stride: usize,
+    /// The seal's query trace stays for the conversation's next turn: asked for, and there.
+    pub(crate) o1_keep_trace: bool,
+    pub(crate) o1_trace: Vec<f32>,
+    /// The card's rows these are (sequence, layer), from `adopt_rows` to the seal.
+    o1_mirror: Option<(u64, usize)>,
     /// The geometry of the last `o1_begin`.
     o1_params: Option<(usize, usize, usize, crate::nystrom::O1Rect)>,
     /// Set when a collecting state actually becomes sealed. Pipeline owns
@@ -320,6 +325,9 @@ impl LayerKvCache {
             o1_keep: Vec::new(),
             o1_await_keep: false,
             o1_q_stride: 1,
+            o1_mirror: None,
+            o1_keep_trace: false,
+            o1_trace: Vec::new(),
             o1_params: None,
             o1_transitioned: false,
             bounded: None,
@@ -907,11 +915,13 @@ impl LayerKvCache {
         let wire_layer = self.wire_layer;
         let keep = &self.o1_keep;
         let (ks, vs) = (&self.k, &self.v);
-        let q_buf = &q_buf;
+        let trace = q_buf;
+        let q_buf = &trace;
         // the far rows' sums on the card when it can take them (CUDA): the host
         // seals each group from its rows by index, without the replay, and the
         // card sums the far rows
         let t_seal0 = std::time::Instant::now();
+        let mirror = self.o1_mirror.take();
         let dev = crate::gpu::o1_far_sums_on() && std::env::var_os("CMF_O1_CAPTURE").is_none();
         let order: Vec<u32> = if keep.is_empty() { (0..t as u32).collect() } else { crate::dory::seal_order(t, sink, keep) };
         let order = &order;
@@ -985,7 +995,7 @@ impl LayerKvCache {
                 }
                 let kf: Vec<&[f32]> = ks.iter().map(|k| &k[..]).collect();
                 let vf: Vec<&[f32]> = vs.iter().map(|v| &v[..]).collect();
-                if let Some((mz, th)) = crate::gpu::o1_far_sums(self.num_kv_heads, hpk, hd, m_eff, scale, &qt, &order[range.clone()], &kf, &vf) {
+                if let Some((mz, th)) = crate::gpu::o1_far_sums(self.num_kv_heads, hpk, hd, m_eff, scale, &qt, &order[range.clone()], &kf, &vf, mirror) {
                     for (gi, g) in groups.iter_mut().enumerate() {
                         for h in 0..hpk {
                             let hh = gi * hpk + h;
@@ -1033,6 +1043,7 @@ impl LayerKvCache {
         }
         self.kv_rows_changed(0);
         self.imp = Vec::new();
+        self.o1_trace = if std::mem::take(&mut self.o1_keep_trace) { trace } else { Vec::new() };
         self.o1 = Some(O1State::Sealed { groups });
         self.o1_transitioned = true;
         Ok(true)
@@ -1180,6 +1191,26 @@ impl LayerKvCache {
             self.v[h].reserve(n);
         }
         self.imp.reserve(rows);
+    }
+
+    /// Could `adopt_rows` take a prompt's rows now?
+    pub(crate) fn takes_rows(&self) -> bool {
+        self.mode == KvMode::F32 && self.seq_len == 0 && self.o1_error.is_none()
+    }
+
+    /// The first `n` rows as the card handed them over, `[row][hd]` a KV head: what `n` calls of `append` leave.
+    /// `mirror`: whose rows on the card they are. False: nothing taken.
+    pub(crate) fn adopt_rows(&mut self, k: Vec<Vec<f32>>, v: Vec<Vec<f32>>, n: usize, mirror: Option<(u64, usize)>) -> bool {
+        let whole = |x: &[Vec<f32>]| x.len() == self.num_kv_heads && x.iter().all(|h| h.len() == n * self.head_dim);
+        if !self.takes_rows() || !whole(&k) || !whole(&v) {
+            return false;
+        }
+        (self.k, self.v) = (k, v);
+        self.imp.clear();
+        self.imp.resize(n, 0.0);
+        self.seq_len = n;
+        self.o1_mirror = mirror;
+        true
     }
 
     pub fn append(&mut self, k_new: &[f32], v_new: &[f32], alive: &[bool]) {
@@ -1896,6 +1927,9 @@ impl LayerKvCache {
         self.o1 = None;
         self.o1_error = None;
         self.o1_transitioned = false;
+        self.o1_mirror = None;
+        self.o1_keep_trace = false;
+        self.o1_trace = Vec::new();
         // The bounded ring is zeroed in place: its size is a property of
         // the file, not of the conversation.
         if let Some(b) = self.bounded.as_mut() {
@@ -2590,6 +2624,28 @@ impl KvCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rows handed over whole are the rows `append` leaves, and only an empty f32 cache takes them.
+    #[test]
+    fn adopted_rows_are_the_appended_ones() {
+        let (heads, hd, n) = (2usize, 4usize, 5usize);
+        let at = |r: usize, h: usize, d: usize| (r * 100 + h * 10 + d) as f32;
+        let mut one = LayerKvCache::new(heads, hd);
+        one.mode = KvMode::F32;
+        let mut whole = one.clone();
+        for r in 0..n {
+            let row: Vec<f32> = (0..heads * hd).map(|i| at(r, i / hd, i % hd)).collect();
+            let neg: Vec<f32> = row.iter().map(|x| -x).collect();
+            one.append(&row, &neg, &[]);
+        }
+        let k: Vec<Vec<f32>> = (0..heads).map(|h| (0..n * hd).map(|i| at(i / hd, h, i % hd)).collect()).collect();
+        let v: Vec<Vec<f32>> = k.iter().map(|h| h.iter().map(|x| -x).collect()).collect();
+        assert!(!whole.adopt_rows(k.clone(), v[..1].to_vec(), n, None), "a head is missing");
+        assert!(whole.adopt_rows(k.clone(), v.clone(), n, None));
+        assert_eq!((&whole.k, &whole.v, &whole.imp, whole.seq_len), (&one.k, &one.v, &one.imp, one.seq_len));
+        assert_eq!(whole.kv_abs_max(), one.kv_abs_max());
+        assert!(!whole.adopt_rows(k, v, n, None), "the cache holds rows already");
+    }
 
     /// The lazy K/V maximum the wgpu prefill's f16 guard reads: rows a
     /// truncation drops and later appends rewrite are scanned again, an

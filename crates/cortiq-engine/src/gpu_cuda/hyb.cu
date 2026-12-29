@@ -4171,6 +4171,65 @@ extern "C" __global__ void hy_attn_out_f(const float* __restrict__ aog, const fl
     stf(ao, i, v, half);
 }
 
+// Rows `idx` of a layer's K/V rows (`words` u32 each) into a tile, a block a row: what a seal's far sums read, in the
+// order of the replay, without the way over the host.
+extern "C" __global__ void hy_far_gather(const u32* __restrict__ K, const u32* __restrict__ V, const u32* __restrict__ idx,
+                                         u32* __restrict__ OK, u32* __restrict__ OV, int words)
+{
+    const size_t s = (size_t)idx[blockIdx.x] * words, d = (size_t)blockIdx.x * words;
+    for (int i = threadIdx.x; i < words; i += blockDim.x) {
+        OK[d + i] = K[s + i];
+        OV[d + i] = V[s + i];
+    }
+}
+
+// What a prompt's last rows look at (`look_rows`), a KV head at a time: S is [query][t] scores over a tile of keys.
+extern "C" __global__ void hy_look_q(const float* __restrict__ q, u16* __restrict__ out, int n)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = f2h(q[i]);
+}
+
+// The first pass: a query's largest score so far and the sum of e^(score - largest), over the tiles.
+extern "C" __global__ void hy_look_sum(const float* __restrict__ S, float* __restrict__ MZ, int t, int first)
+{
+    __shared__ float sm[256], sz[256];
+    const int tid = threadIdx.x;
+    const float* s = S + (size_t)blockIdx.x * t;
+    float mm = -INF, z = 0.0f;
+    for (int i = tid; i < t; i += blockDim.x) {
+        const float l = s[i];
+        if (l > mm) {
+            z *= expf(mm - l);
+            mm = l;
+        }
+        z += expf(l - mm);
+    }
+    sm[tid] = mm;
+    sz[tid] = z;
+    __syncthreads();
+    if (tid == 0) {
+        float* mz = MZ + 2 * (size_t)blockIdx.x;
+        float M = first ? -INF : mz[0], Z = 0.0f;
+        for (int i = 0; i < blockDim.x; i++) M = fmaxf(M, sm[i]);
+        if (!first) Z = mz[1] * expf(mz[0] - M);
+        for (int i = 0; i < blockDim.x; i++) Z += sz[i] * expf(sm[i] - M);
+        mz[0] = M;
+        mz[1] = Z;
+    }
+}
+
+// The second: every key a query gives `cut` of its attention or more takes that share.
+extern "C" __global__ void hy_look_add(const float* __restrict__ S, const float* __restrict__ MZ, float* __restrict__ L, int t, float cut)
+{
+    const float* s = S + (size_t)blockIdx.x * t;
+    const float mm = MZ[2 * (size_t)blockIdx.x], z = MZ[2 * (size_t)blockIdx.x + 1];
+    for (int i = threadIdx.x; i < t; i += blockDim.x) {
+        const float p = expf(s[i] - mm) / z;
+        if (p >= cut) atomicAdd(L + i, p);
+    }
+}
+
 // The chunk's commit: E ring rows, the oldest first (slots ns + (head0 + t) % w),
 // into each head's far accumulators, row after row as `hy_far_insert` takes
 // one. A warp per (KV head, its head, landmark), the landmark and its

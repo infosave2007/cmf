@@ -365,6 +365,10 @@ pub(super) struct HFuncs {
     softmax_hf: cs::CUfunction,
     attn_out_f: cs::CUfunction,
     far_insert_n: cs::CUfunction,
+    far_gather: cs::CUfunction,
+    look_q: cs::CUfunction,
+    look_sum: cs::CUfunction,
+    look_add: cs::CUfunction,
     moe_router: cs::CUfunction,
     moe_select: cs::CUfunction,
     moe_route1: cs::CUfunction,
@@ -621,6 +625,10 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
         softmax_hf: func(module, "hy_softmax_hf")?,
         attn_out_f: func(module, "hy_attn_out_f")?,
         far_insert_n: func(module, "hy_far_insert_n")?,
+        far_gather: func(module, "hy_far_gather")?,
+        look_q: func(module, "hy_look_q")?,
+        look_sum: func(module, "hy_look_sum")?,
+        look_add: func(module, "hy_look_add")?,
         moe_router: func(module, "hy_moe_router")?,
         moe_select: func(module, "hy_moe_select")?,
         moe_route1: func(module, "hy_moe_route1")?,
@@ -6175,6 +6183,8 @@ pub(super) struct HState {
     f32q_bytes: HashMap<(usize, usize), Vec<u8>>,
     /// The far fields of sealed layers (turbo files), by sequence and layer.
     o1: HashMap<(u64, usize), HO1>,
+    /// The exact rows of sealed layers, kept for the conversation's next turn (`mirror_out`).
+    pub(super) aside: HashMap<(u64, usize), KvMirror>,
     /// K/V mirrors this arm keeps in f16 (by sequence and layer): a mirror's
     /// `row` counts f32 slots, half its f16 values.
     pub(super) half: std::collections::HashSet<(u64, usize)>,
@@ -8851,6 +8861,9 @@ fn admit(
                 // of an L4 for rows no query reads). `CMF_HY4_MIRROR_WIN=0`: the
                 // whole history kept, the window applied by the attention alone.
                 let win = if a.win_mirror && std::env::var("CMF_HY4_MIRROR_WIN").as_deref() != Ok("0") { a.window.unwrap_or(0) } else { 0 };
+                if !st.hyb.aside.is_empty() && st.kv.get(&key).is_none_or(|m| pos0 + n > m.base + m.cap) {
+                    super::aside_make_room(c, st, ((pos0 + n).max(hint) * row * 9) as u64);
+                }
                 let m = st.kv.entry(key).or_insert_with(|| KvMirror::new(row, win));
                 if m.row != row || m.window != win || fresh_half {
                     let _ = c.sync();
@@ -11257,10 +11270,7 @@ pub(super) fn token(
     }
     // a sealed layer reads no mirror again: its room is the plan's, which may be placed anew
     for li in (0..layers.len()).filter(|&li| sealed[li]) {
-        if let Some(m) = st.kv.remove(&(kv_id, layer_base + li)) {
-            let _ = c.sync();
-            c.kv_bytes.fetch_sub((m.cap * m.row * 8) as u64, Ordering::Relaxed);
-        }
+        super::mirror_out(c, &mut st, (kv_id, layer_base + li));
     }
     let plan = match plan_for(c, &mut st, model, layers, layer_base, lm_head, final_norm, nh, nkv, hd, rd, hidden, gemma, eps, attn_scale, invf, position, rows_kept(layers, &sealed, position + 1), loop_norm_at) {
         Ok(p) => p,
@@ -11711,10 +11721,7 @@ pub(super) fn batch(
                 decline("hybrid batch", &e);
                 return if moved { BatchGraphOutcome::Failed } else { BatchGraphOutcome::Declined };
             }
-            if let Some(m) = st.kv.remove(&key) {
-                let _ = c.sync();
-                c.kv_bytes.fetch_sub((m.cap * m.row * 8) as u64, Ordering::Relaxed);
-            }
+            super::mirror_out(c, &mut st, key);
         }
     } else if any_sealed {
         for (li, &s) in sealed.iter().enumerate() {
@@ -12020,9 +12027,10 @@ pub(super) fn batch(
 /// running maxima, masses and numerators staying on the card between tiles.
 /// Row r of group g is `ks[g][r * stride..][..hd]`: `stride` is `hd` for a
 /// group's own rows, the whole row's width for rows that hold every KV head
-/// (Dory's, `ks[g]` then starting at the group's first value).
+/// (Dory's, `ks[g]` then starting at the group's first value). `mir` (sequence, layer): the card still holds those very
+/// rows, f16 from row 0, and gathers them itself.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn far_sums(c: &Ctx, nkv: usize, hpk: usize, hd: usize, m: usize, scale: f32, qt: &[f32], idx: &[u32], ks: &[&[f32]], vs: &[&[f32]], stride: usize) -> Res<(Vec<f32>, Vec<f32>)> {
+pub(super) fn far_sums(c: &Ctx, nkv: usize, hpk: usize, hd: usize, m: usize, scale: f32, qt: &[f32], idx: &[u32], ks: &[&[f32]], vs: &[&[f32]], stride: usize, mir: Option<(u64, usize)>) -> Res<(Vec<f32>, Vec<f32>)> {
     let nh = nkv * hpk;
     let n = idx.len();
     let top = idx.iter().max().map_or(0, |&r| r as usize + 1);
@@ -12054,15 +12062,33 @@ pub(super) fn far_sums(c: &Ctx, nkv: usize, hpk: usize, hd: usize, m: usize, sca
     let row = nkv * hd;
     let kb = st.scr(c, "fs_k", tile * row * 2)?;
     let vb = st.scr(c, "fs_v", tile * row * 2)?;
+    let held = mir.and_then(|at| {
+        let m = st.kv.get(&at)?;
+        let fits = m.window == 0 && m.base == 0 && m.stored >= top && m.row * 2 == row && st.hyb.half.contains(&at);
+        fits.then(|| (m.kptr(), m.vptr()))
+    });
+    let idxb = if held.is_some() { Some(Buf::from_slice(idx)?) } else { None };
     // two host tiles: one fills on the threads while the card sums the other
-    let mut hk = [vec![0u16; tile * row], vec![0u16; tile * row]];
-    let mut hv = [vec![0u16; tile * row], vec![0u16; tile * row]];
+    let host = if held.is_some() { 0 } else { tile * row };
+    let mut hk = [vec![0u16; host], vec![0u16; host]];
+    let mut hv = [vec![0u16; host], vec![0u16; host]];
     let h16 = cortiq_core::quant::f32_to_f16;
     let threads = std::thread::available_parallelism().map_or(4, |p| p.get()).clamp(1, 16);
     let mut r0 = 0usize;
     let mut slot = 0usize;
     while r0 < n {
         let nr = tile.min(n - r0);
+        let (m_i, nkv_i, zero_i, w_i, e_i) = (m as i32, nkv as i32, 0i32, nr as i32, nr as i32);
+        let warps = nh * m;
+        if let (Some((kp, vp)), Some(ib)) = (held, &idxb) {
+            let (at, words) = (ib.ptr + (r0 * 4) as u64, (row / 2) as i32);
+            unsafe {
+                c.launch(fx.far_gather, (nr as u32, 1), 256, 0, kargs!(kp, vp, at, kb, vb, words))?;
+                c.launch(fx.far_insert_n, ((warps * 32).div_ceil(256) as u32, 1), 256, 0, kargs!(kb, vb, qtb.ptr, mzb.ptr, thb.ptr, m_i, nkv_i, scale, zero_i, w_i, zero_i, e_i))?;
+            }
+            r0 += nr;
+            continue;
+        }
         let (kh, vh) = (&mut hk[slot], &mut hv[slot]);
         let per = nr.div_ceil(threads).max(1);
         std::thread::scope(|sc| {
@@ -12081,8 +12107,6 @@ pub(super) fn far_sums(c: &Ctx, nkv: usize, hpk: usize, hd: usize, m: usize, sca
                 });
             }
         });
-        let (m_i, nkv_i, zero_i, w_i, e_i) = (m as i32, nkv as i32, 0i32, nr as i32, nr as i32);
-        let warps = nh * m;
         unsafe {
             // stream order: this tile's copy waits for the last tile's sums
             cu::memcpy_htod_async(kb, &kh[..nr * row], c.stream).map_err(derr)?;
@@ -12107,6 +12131,40 @@ pub(super) fn far_sums(c: &Ctx, nkv: usize, hpk: usize, hd: usize, m: usize, sca
         eprintln!("cuda hybrid: far sums of {n} rows x {nkv} groups on the card in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
     }
     Ok((mz, th))
+}
+
+/// The attention a sealed layer's last prompt rows give the rows before them, added to `look`: the seal keeps exact what the
+/// question looks at (SnapKV's observation, arXiv 2404.14469, for one set of rows over every layer). `qg` holds the call's
+/// rotated queries by KV head, `kp` the mirror's f16 keys. Two passes, a tile of keys at a time: the sums, then the shares.
+unsafe fn look_rows(c: &Ctx, st: &mut State, fx: &HFuncs, look: &super::Look, (qg, kp): (u64, u64), (nh, nkv, hd): (usize, usize, usize), pos0: usize, b: usize, scale: f32) -> Res<()> {
+    const TILE: usize = 16384;
+    const CUT: f32 = 0.01;
+    let (b0, keys, hpk) = (look.from.saturating_sub(pos0), look.from, nh / nkv);
+    let (nq, tile) = ((b - b0) * hpk, TILE.min(keys));
+    let q16 = st.scr(c, "look_q", nq * hd * 2)?;
+    let s = st.scr(c, "look_s", nq * tile * 4)?;
+    let mz = st.scr(c, "look_mz", nq * 8)?;
+    let floats = (nq * hd) as i32;
+    for g in 0..nkv {
+        unsafe { c.launch(fx.look_q, ((nq * hd).div_ceil(256) as u32, 1), 256, 0, kargs!(qg + (((g * b + b0) * hpk * hd) * 4) as u64, q16, floats))? };
+        for add in [false, true] {
+            for r0 in (0..keys).step_by(tile) {
+                let t = tile.min(keys - r0);
+                let (t_i, first_i) = (t as i32, (r0 == 0) as i32);
+                unsafe {
+                    if !add || keys > tile {
+                        c.gemm(true, false, t, nq, hd, scale, kp + ((r0 * nkv + g) * hd * 2) as u64, nkv * hd, q16, hd, 0.0, s, t, Gemm::Half)?;
+                    }
+                    if add {
+                        c.launch(fx.look_add, (nq as u32, 1), 256, 0, kargs!(s, mz, look.buf.ptr + (r0 * 4) as u64, t_i, CUT))?;
+                    } else {
+                        c.launch(fx.look_sum, (nq as u32, 1), 256, 0, kargs!(s, mz, t_i, first_i))?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `CMF_CUDA_MEM=1`: what the card holds, on stderr, after `what`.
@@ -13067,7 +13125,7 @@ unsafe fn big(
                     let kept = if first < b { (b - first).div_ceil(stride) } else { 0 };
                     if kept > 0 {
                         let floats = kept * nh * hd;
-                        let buf = Buf::new(floats * 4)?;
+                        let buf = super::qcap_buf(floats * 4)?;
                         let (first_i, stride_i, hd_i) = (first as i32, stride as i32, hd as i32);
                         unsafe {
                             c.launch(c.f.q_rows_strided, (kept as u32, 1), 256, 0, kargs!(qg, buf.ptr, nh_i, nkv_i, hd_i, b_i, first_i, stride_i))?;
@@ -13077,6 +13135,12 @@ unsafe fn big(
                                 q.bufs.push((layer_base + li, floats, buf));
                             }
                         });
+                    }
+                    if m_base == 0 {
+                        super::LOOK.with(|l| match l.borrow().as_ref() {
+                            Some(l) if pos0 + b > l.from => unsafe { look_rows(c, st, fx, l, (qg, kp), (nh, nkv, hd), pos0, b, plan.scale) },
+                            _ => Ok(()),
+                        })?;
                     }
                 }
                 if let (Some(dl), Some(db)) = (&a.dash, &plan.dash) {
@@ -13554,6 +13618,16 @@ pub(super) fn gdn_state_read(c: &Ctx, st: &State, kv_id: u64, layer: usize) -> O
     Some(out)
 }
 
+/// The far fields of a sequence's sealed layers leave the card.
+pub(super) fn drop_far(c: &Ctx, st: &mut State, kv_id: u64) {
+    st.hyb.o1.retain(|&(id, _), d| {
+        if id == kv_id {
+            c.kv_bytes.fetch_sub(d.bytes, Ordering::Relaxed);
+        }
+        id != kv_id
+    });
+}
+
 /// Every sequence's index caches, a layer at a time, in bytes.
 pub(super) fn index_bytes(st: &State) -> Vec<(u64, usize)> {
     st.hyb.dsa.iter().map(|(k, d)| (k.0, d.bytes as usize)).collect()
@@ -13597,12 +13671,7 @@ pub(super) fn reset(c: &Ctx, st: &mut State, kv_id: u64) {
         }
         id != kv_id
     });
-    st.hyb.o1.retain(|&(id, _), d| {
-        if id == kv_id {
-            c.kv_bytes.fetch_sub(d.bytes, Ordering::Relaxed);
-        }
-        id != kv_id
-    });
+    drop_far(c, st, kv_id);
     st.hyb.gdn.retain(|&(id, _), g| {
         if id == kv_id {
             let (nv, nk, dk, dv, kk) = g.dims;
@@ -14032,6 +14101,50 @@ mod tests {
         v
     }
 
+    /// What a call's last rows look at (`look_rows`, two tiles of keys): each query's softmax over the rows before them, the
+    /// shares of a hundredth and more, summed a row.
+    #[test]
+    fn looked_at_rows_are_the_softmax_shares() {
+        let Some(c) = super::super::ctx() else { return };
+        let (nkv, hpk, hd, keys, b, b0) = (2usize, 2usize, 64usize, 20_000usize, 24usize, 5usize);
+        let (nh, pos0) = (nkv * hpk, keys - b0);
+        let mut seed = 11u64;
+        let mut f = |m: f32| cortiq_core::quant::f16_to_f32(cortiq_core::quant::f32_to_f16(((lcg(&mut seed) % 2000) as f32 / 1000.0 - 1.0) * m));
+        let k: Vec<f32> = (0..keys * nkv * hd).map(|_| f(1.0)).collect();
+        // by KV head: [g][row][head of it][hd]
+        let q: Vec<f32> = (0..nkv * b * hpk * hd).map(|_| f(8.0)).collect();
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut want = vec![0f64; keys];
+        for g in 0..nkv {
+            for r in b0..b {
+                for j in 0..hpk {
+                    let q = &q[((g * b + r) * hpk + j) * hd..][..hd];
+                    let s: Vec<f64> = (0..keys).map(|i| k[(i * nkv + g) * hd..][..hd].iter().zip(q).map(|(a, b)| (a * b) as f64).sum::<f64>() * scale as f64).collect();
+                    let m = s.iter().copied().fold(f64::MIN, f64::max);
+                    let z: f64 = s.iter().map(|x| (x - m).exp()).sum();
+                    for (w, x) in want.iter_mut().zip(&s) {
+                        let p = (x - m).exp() / z;
+                        // (a share at the cut itself falls either way)
+                        *w += if p >= 0.01 { p } else { 0.0 };
+                    }
+                }
+            }
+        }
+        super::super::o1_look_begin(77, keys);
+        let kb = Buf::from_slice(&k.iter().map(|&x| cortiq_core::quant::f32_to_f16(x)).collect::<Vec<u16>>()).unwrap();
+        let qb = Buf::from_slice(&q).unwrap();
+        {
+            let mut st = c.st.lock().unwrap();
+            c.current().unwrap();
+            let fx = Arc::new(load_funcs(c, hpk, hd).unwrap());
+            super::super::LOOK.with(|l| unsafe { look_rows(c, &mut st, &fx, l.borrow().as_ref().unwrap(), (qb.ptr, kb.ptr), (nh, nkv, hd), pos0, b, scale) }).unwrap();
+        }
+        let got = super::super::o1_look_take().unwrap();
+        assert!(want.iter().any(|&w| w > 0.0), "no key holds a hundredth of any query");
+        let off = got.iter().zip(&want).filter(|(a, b)| (**a as f64 - **b).abs() > 0.004).count();
+        assert!(off <= 4, "{off} rows of {keys} differ");
+    }
+
     /// A seal's far sums on the card (`far_sums`, several tiles of rows) are
     /// the host's replay of the same rows: the keys and values exact in f16,
     /// so only the dot products' order differs.
@@ -14061,7 +14174,7 @@ mod tests {
         }
         let (kr, vr): (Vec<&[f32]>, Vec<&[f32]>) = (ks.iter().map(|k| &k[..]).collect(), vs.iter().map(|v| &v[..]).collect());
         let scale = 1.0 / (hd as f32).sqrt();
-        let (mz, th) = far_sums(c, nkv, hpk, hd, m, scale, &qt, &order[range], &kr, &vr, hd).unwrap();
+        let (mz, th) = far_sums(c, nkv, hpk, hd, m, scale, &qt, &order[range], &kr, &vr, hd, None).unwrap();
         let mut worst = 0f32;
         for (g, st) in host.iter().enumerate() {
             let view = st.device_view();

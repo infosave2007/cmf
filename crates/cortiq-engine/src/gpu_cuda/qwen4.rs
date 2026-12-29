@@ -2957,9 +2957,9 @@ struct Scratch {
 
 /// Page-locked host memory the expert uploads are staged in: a copy from it
 /// is a plain DMA transfer, and the staging itself runs on several threads.
-struct Pinned {
-    ptr: *mut u8,
-    len: usize,
+pub(super) struct Pinned {
+    pub(super) ptr: *mut u8,
+    pub(super) len: usize,
 }
 
 // SAFETY: the block is owned by one `Arena` and reached through `&mut` only.
@@ -2967,7 +2967,7 @@ unsafe impl Send for Pinned {}
 unsafe impl Sync for Pinned {}
 
 impl Pinned {
-    fn new(len: usize) -> Option<Self> {
+    pub(super) fn new(len: usize) -> Option<Self> {
         let ptr = unsafe { cu::malloc_host(len, 0) }.ok()? as *mut u8;
         (!ptr.is_null()).then_some(Self { ptr, len })
     }

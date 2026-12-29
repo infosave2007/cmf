@@ -972,9 +972,29 @@ struct QCap {
     stride: usize,
     /// (layer, floats, the kept rows [row][head][hd])
     bufs: Vec<(usize, usize, Buf)>,
+    /// Buffers the puller is through with (`o1_pull_push`).
+    free: Vec<Buf>,
+}
+
+/// A buffer for a chunk's kept queries: one the puller gave back, else a new one.
+fn qcap_buf(bytes: usize) -> Res<Buf> {
+    let used = QCAP.with(|q| {
+        let mut q = q.borrow_mut();
+        let q = q.as_mut()?;
+        let i = q.free.iter().position(|b| b.bytes >= bytes)?;
+        Some(q.free.swap_remove(i))
+    });
+    used.map_or_else(|| Buf::direct(bytes), Ok)
+}
+
+/// What the rows from `from` on look at among those before (`o1_look_begin` … `o1_look_take`): a sum of attention a row.
+struct Look {
+    from: usize,
+    buf: Buf,
 }
 
 thread_local! {
+    static LOOK: std::cell::RefCell<Option<Look>> = const { std::cell::RefCell::new(None) };
     static QCAP: std::cell::RefCell<Option<QCap>> = const { std::cell::RefCell::new(None) };
     static ACAP: std::cell::RefCell<Option<ACap>> = const { std::cell::RefCell::new(None) };
 }
@@ -4041,7 +4061,7 @@ fn forward_batch_graph_one(
                 let kept = if first < b { (b - first).div_ceil(stride) } else { 0 };
                 if kept > 0 {
                     let floats = kept * nh * pl.hd;
-                    let buf = Buf::new(floats * 4)?;
+                    let buf = qcap_buf(floats * 4)?;
                     let (first_i, stride_i) = (first as i32, stride as i32);
                     unsafe {
                         c.launch(
@@ -4219,6 +4239,7 @@ pub fn kv_reset(kv_id: u64) {
         return;
     }
     hyb::reset(c, &mut st, kv_id);
+    aside_drop(c, &mut st, Some(kv_id));
     st.hyb.half.retain(|k| k.0 != kv_id);
     st.kv.retain(|&(id, _), m| {
         if id == kv_id {
@@ -4243,7 +4264,7 @@ pub fn o1_qcap_begin(layers: &[usize]) -> bool {
         return false;
     }
     let _ = o1_qcap_take();
-    QCAP.with(|q| *q.borrow_mut() = Some(QCap { layers: layers.to_vec(), stride: 1, bufs: Vec::new() }));
+    QCAP.with(|q| *q.borrow_mut() = Some(QCap { layers: layers.to_vec(), stride: 1, bufs: Vec::new(), free: Vec::new() }));
     true
 }
 
@@ -4272,8 +4293,36 @@ pub fn o1_qcap_drain() -> Option<Vec<(usize, Vec<f32>)>> {
 
 /// End the capture and read what is left.
 pub fn o1_qcap_take() -> Option<Vec<(usize, Vec<f32>)>> {
+    // (a pull nobody ended: its thread is waited for before the rows it reads may go)
+    drop(PULL.with(|p| p.borrow_mut().take()));
+    let _ = o1_look_take();
     let q = QCAP.with(|q| q.borrow_mut().take())?;
     qcap_read(q.layers, q.bufs)
+}
+
+/// Sum what the captured layers' rows from `from` on attend to, over the calls this thread makes until `o1_look_take`.
+pub fn o1_look_begin(kv_id: u64, from: usize) {
+    if from == 0 || cards_of(kv_id).len() > 1 {
+        return;
+    }
+    let Some(c) = ctx() else { return };
+    let _st = c.st.lock().unwrap();
+    let buf = c.current().and_then(|()| Buf::direct(from * 4));
+    let Ok(buf) = buf else { return };
+    if unsafe { cu::memset_d8_async(buf.ptr, 0, from * 4, c.stream) }.is_ok() {
+        LOOK.with(|l| *l.borrow_mut() = Some(Look { from, buf }));
+    }
+}
+
+/// The sums, a row each; None: nothing was begun, or the card failed.
+pub fn o1_look_take() -> Option<Vec<f32>> {
+    let l = LOOK.with(|l| l.borrow_mut().take())?;
+    let c = ctx()?;
+    let _st = c.st.lock().unwrap();
+    c.current().ok()?;
+    let mut out = vec![0f32; l.from];
+    let ok = unsafe { cu::memcpy_dtoh_async(out.as_mut_slice(), l.buf.ptr, c.stream) }.is_ok();
+    (c.sync().is_ok() && ok).then_some(out)
 }
 
 fn qcap_read(layers: Vec<usize>, bufs: Vec<(usize, usize, Buf)>) -> Option<Vec<(usize, Vec<f32>)>> {
@@ -4296,6 +4345,209 @@ fn qcap_read(layers: Vec<usize>, bufs: Vec<(usize, usize, Buf)>) -> Option<Vec<(
     let _ = c.sync();
     drop(bufs);
     ok.then_some(out)
+}
+
+/// A long prompt's rows leaving the card while its next chunks are computed (`o1_pull_begin` … `o1_pull_end`): the
+/// far field's seal wants every K/V row and the kept queries on the host. One thread, a stream of its own, a page-locked
+/// stage. Read after the last chunk they took seconds in which the card stood idle.
+struct RowPull {
+    layers: Vec<usize>,
+    /// Bounded: a prompt that runs ahead of its rows would fill the card with queries.
+    tx: Option<std::sync::mpsc::SyncSender<PullJob>>,
+    back: std::sync::mpsc::Receiver<Buf>,
+    th: Option<std::thread::JoinHandle<Option<Vec<crate::gpu::PulledRows>>>>,
+}
+
+/// Rows `[from, to)` of every layer, there once the card reaches `ev`, and their kept queries (index of the layer, floats).
+struct PullJob {
+    from: usize,
+    to: usize,
+    ev: PullEvent,
+    q: Vec<(usize, usize, Buf)>,
+}
+
+struct PullEvent(cs::CUevent);
+// SAFETY: a plain driver handle, recorded by one thread and then waited for and destroyed by the other.
+unsafe impl Send for PullEvent {}
+
+impl RowPull {
+    fn end(&mut self) -> Option<Vec<crate::gpu::PulledRows>> {
+        self.tx = None;
+        self.th.take()?.join().ok()?
+    }
+}
+
+impl Drop for RowPull {
+    fn drop(&mut self) {
+        let _ = self.end();
+    }
+}
+
+thread_local! {
+    static PULL: std::cell::RefCell<Option<RowPull>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What the pulling thread reads: the mirrors' (K, V) addresses, which stay where they are for all `n` rows.
+struct PullPlan {
+    at: Vec<(u64, u64)>,
+    n: usize,
+    nkv: usize,
+    hd: usize,
+    /// Query values a layer will have at the end.
+    q_all: usize,
+}
+
+/// Start pulling the rows of `layers` (after the first chunk of an `n`-row prompt, whose mirrors then hold all of it), behind
+/// the queries `q0` a layer has from the turn before.
+/// False: a mirror is not one of f16 rows from 0 with room for the prompt; the rows are read at the end, as before.
+pub fn o1_pull_begin(kv_id: u64, layers: &[usize], n: usize, nkv: usize, hd: usize, q_all: usize, q0: &mut Vec<Vec<f32>>) -> bool {
+    let Some(c) = ctx() else { return false };
+    let at: Option<Vec<(u64, u64)>> = {
+        let st = c.st.lock().unwrap();
+        layers
+            .iter()
+            .map(|&l| {
+                let m = st.kv.get(&(kv_id, l))?;
+                let fits = m.window == 0 && m.base == 0 && m.cap >= n && m.row * 2 == nkv * hd && st.hyb.half.contains(&(kv_id, l));
+                fits.then(|| (m.kptr(), m.vptr()))
+            })
+            .collect()
+    };
+    let Some(at) = at.filter(|at| at.len() == q0.len()) else { return false };
+    let plan = PullPlan { at, n, nkv, hd, q_all };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<PullJob>(1);
+    let (used, back) = std::sync::mpsc::channel::<Buf>();
+    let q0 = std::mem::take(q0);
+    let Ok(th) = std::thread::Builder::new().name("cmf-o1-rows".into()).spawn(move || pull_loop(c, &plan, q0, rx, used)) else { return false };
+    PULL.with(|p| *p.borrow_mut() = Some(RowPull { layers: layers.to_vec(), tx: Some(tx), back, th: Some(th) }));
+    true
+}
+
+/// Rows `[from, to)`, computed or queued, may go; so may the queries captured for them.
+pub fn o1_pull_push(from: usize, to: usize) -> bool {
+    let Some(c) = ctx() else { return false };
+    let bufs = QCAP.with(|q| q.borrow_mut().as_mut().map(|q| std::mem::take(&mut q.bufs))).unwrap_or_default();
+    let ev = {
+        let _st = c.st.lock().unwrap();
+        if c.current().is_err() {
+            return false;
+        }
+        let Ok(ev) = cu::event::create(cs::CUevent_flags::CU_EVENT_DEFAULT) else { return false };
+        if c.record_event(ev).is_err() {
+            let _ = unsafe { cu::event::destroy(ev) };
+            return false;
+        }
+        PullEvent(ev)
+    };
+    PULL.with(|p| {
+        let p = p.borrow();
+        let Some(p) = p.as_ref() else { return false };
+        let q: Vec<_> = bufs.into_iter().filter_map(|(l, floats, b)| Some((p.layers.iter().position(|&x| x == l)?, floats, b))).collect();
+        let sent = p.tx.as_ref().is_some_and(|tx| tx.send(PullJob { from, to, ev, q }).is_ok());
+        QCAP.with(|q| {
+            if let Some(q) = q.borrow_mut().as_mut() {
+                q.free.extend(p.back.try_iter());
+            }
+        });
+        sent
+    })
+}
+
+/// Every row pushed, on the host; None: a read failed.
+pub fn o1_pull_end() -> Option<Vec<crate::gpu::PulledRows>> {
+    PULL.with(|p| p.borrow_mut().take())?.end()
+}
+
+fn pull_loop(c: &'static Ctx, plan: &PullPlan, q0: Vec<Vec<f32>>, rx: std::sync::mpsc::Receiver<PullJob>, used: std::sync::mpsc::Sender<Buf>) -> Option<Vec<crate::gpu::PulledRows>> {
+    let (n, nkv, hd) = (plan.n, plan.nkv, plan.hd);
+    let ready = c.current().is_ok();
+    let stream = if ready { cu::stream::create(cu::stream::StreamKind::NonBlocking).ok() } else { None };
+    let stage = if ready { qwen4::Pinned::new(PULL_STAGE) } else { None };
+    let zeros = || (0..nkv).map(|_| vec![0f32; n * hd]).collect::<Vec<_>>();
+    let rows = |mut q: Vec<f32>| {
+        q.reserve_exact(plan.q_all.saturating_sub(q.len()));
+        crate::gpu::PulledRows { k: zeros(), v: zeros(), q }
+    };
+    let mut out: Vec<_> = q0.into_iter().map(rows).collect();
+    let mut ok = stream.is_some() && stage.is_some();
+    // (after a failure the jobs are still taken, so that nobody waits for this thread)
+    while let Ok(job) = rx.recv() {
+        if let (true, Some(s), Some(stage)) = (ok, stream, &stage) {
+            let r = pull_rows(plan, &job, s, stage, &mut out);
+            // whatever failed, nothing may still be on its way into the stage or out of the buffers
+            ok = unsafe { cu::stream::synchronize(s) }.is_ok() && r.is_ok();
+        }
+        for (_, _, b) in job.q {
+            let _ = used.send(b);
+        }
+        let _ = unsafe { cu::event::destroy(job.ev.0) };
+    }
+    if let Some(s) = stream {
+        let _ = unsafe { cu::stream::destroy(s) };
+    }
+    ok.then_some(out)
+}
+
+const PULL_STAGE: usize = 16 << 20;
+
+fn pull_rows(plan: &PullPlan, job: &PullJob, stream: cs::CUstream, stage: &qwen4::Pinned, out: &mut [crate::gpu::PulledRows]) -> Res<()> {
+    let (nkv, hd) = (plan.nkv, plan.hd);
+    let row = nkv * hd;
+    // SAFETY: the event was recorded by `o1_pull_push` and is destroyed after this job.
+    unsafe { cs::cuStreamWaitEvent(stream, job.ev.0, 0) }.result().map_err(derr)?;
+    // `bytes` from `src`, in pieces of whole `unit`s
+    let staged = |src: u64, bytes: usize, unit: usize, take: &mut dyn FnMut(usize, &[u8])| -> Res<()> {
+        let per = (stage.len / unit).max(1) * unit;
+        if per > stage.len {
+            return Err("a row longer than the stage".into());
+        }
+        let mut o = 0;
+        while o < bytes {
+            let len = per.min(bytes - o);
+            // SAFETY: the stage is this thread's alone, and the copy is over before the piece is read.
+            let piece = unsafe { std::slice::from_raw_parts_mut(stage.ptr, len) };
+            unsafe { cu::memcpy_dtoh_async(piece, src + o as u64, stream) }.map_err(derr)?;
+            unsafe { cu::stream::synchronize(stream) }.map_err(derr)?;
+            take(o, piece);
+            o += len;
+        }
+        Ok(())
+    };
+    // a turn's old rows come all at once (6.5 GB at 124 000): each thread widens its share of the KV heads
+    let threads = std::thread::available_parallelism().map_or(1, |p| p.get() / 2).clamp(1, nkv);
+    let widen = |dst: &mut [Vec<f32>], first: usize, piece: &[u8]| {
+        let heads = |part: &mut [Vec<f32>], g0: usize| {
+            for (r, src) in piece.chunks_exact(row * 2).enumerate() {
+                let at = (first + r) * hd;
+                for (g, d) in part.iter_mut().enumerate() {
+                    let s = &src[(g0 + g) * hd * 2..(g0 + g + 1) * hd * 2];
+                    for (x, h) in d[at..at + hd].iter_mut().zip(s.chunks_exact(2)) {
+                        *x = cortiq_core::quant::f16_to_f32(u16::from_le_bytes([h[0], h[1]]));
+                    }
+                }
+            }
+        };
+        if threads == 1 || piece.len() < 4 << 20 {
+            return heads(dst, 0);
+        }
+        let per = nkv.div_ceil(threads);
+        std::thread::scope(|sc| {
+            for (i, part) in dst.chunks_mut(per).enumerate() {
+                let heads = &heads;
+                sc.spawn(move || heads(part, i * per));
+            }
+        });
+    };
+    let (off, bytes) = ((job.from * row * 2) as u64, (job.to - job.from) * row * 2);
+    for (o, &(k, v)) in out.iter_mut().zip(&plan.at) {
+        staged(k + off, bytes, row * 2, &mut |at, p| widen(&mut o.k, job.from + at / (row * 2), p))?;
+        staged(v + off, bytes, row * 2, &mut |at, p| widen(&mut o.v, job.from + at / (row * 2), p))?;
+    }
+    for (i, floats, b) in &job.q {
+        let q = &mut out[*i].q;
+        staged(b.ptr, floats * 4, 4, &mut |_, p| q.extend(p.chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]]))))?;
+    }
+    Ok(())
 }
 
 /// A sealed chunk's rows into the armed archive capture (nothing when none is):
@@ -4897,6 +5149,85 @@ pub fn kv_rewind(kv_id: u64, layers: usize, n: usize) -> bool {
         })
 }
 
+/// What the card must have free beside rows put aside.
+const ASIDE_ROOM: u64 = 2 << 30;
+
+/// A sealed layer reads its exact rows no more. Where its prompt's end is marked (`kv_mark`) and the card has room to spare,
+/// they are put aside for the conversation's next turn (`far_rewind`), which would read the whole text again without them;
+/// else they leave the card.
+fn mirror_out(c: &Ctx, st: &mut State, key: (u64, usize)) {
+    let Some(m) = st.kv.remove(&key) else { return };
+    if m.mark > 0 && m.window == 0 && m.base == 0 && st.hyb.half.contains(&key) && !crate::gpu::tight_card() && mem_free().is_some_and(|f| f >= ASIDE_ROOM) {
+        st.hyb.aside.insert(key, m);
+        return;
+    }
+    let _ = c.sync();
+    c.kv_bytes.fetch_sub((m.cap * m.row * 8) as u64, Ordering::Relaxed);
+}
+
+/// Rows put aside leave the card: one sequence's, or all.
+fn aside_drop(c: &Ctx, st: &mut State, kv_id: Option<u64>) {
+    if st.hyb.aside.keys().any(|k| kv_id.is_none_or(|id| k.0 == id)) {
+        let _ = c.sync();
+        st.hyb.aside.retain(|k, m| {
+            let gone = kv_id.is_none_or(|id| k.0 == id);
+            if gone {
+                c.kv_bytes.fetch_sub((m.cap * m.row * 8) as u64, Ordering::Relaxed);
+            }
+            !gone
+        });
+    }
+}
+
+/// Rows about to be read come before rows put aside.
+fn aside_make_room(c: &Ctx, st: &mut State, bytes: u64) {
+    if mem_free().is_none_or(|f| f < ASIDE_ROOM / 2 + bytes) {
+        aside_drop(c, st, None);
+    }
+}
+
+/// `kv_rewindable` for a sequence whose `far` layers are sealed: they go back to the rows put aside.
+pub fn far_rewindable(kv_id: u64, layers: usize, far: &[usize], n: usize) -> usize {
+    if cards_of(kv_id).len() > 1 {
+        return 0;
+    }
+    let Some(c) = ctx() else { return 0 };
+    let st = c.st.lock().unwrap();
+    let to = |n: usize| {
+        let of = |li: usize| {
+            let k = (kv_id, li);
+            let aside = if far.contains(&li) { st.hyb.aside.get(&k) } else { None };
+            aside.or_else(|| st.kv.get(&k)).map_or(0, |m| m.rewindable(n))
+        };
+        (0..layers).map(of).min().unwrap_or(0)
+    };
+    let near = to(n);
+    if near == n || to(near) == near { near } else { 0 }
+}
+
+/// They do, and the far fields built over them go. False: the sequence starts anew.
+pub fn far_rewind(kv_id: u64, layers: usize, far: &[usize], n: usize) -> bool {
+    if n == 0 || far_rewindable(kv_id, layers, far, n) != n {
+        return false;
+    }
+    let Some(c) = ctx() else { return false };
+    let mut st = c.st.lock().unwrap();
+    if c.current().is_err() || c.sync().is_err() {
+        return false;
+    }
+    hyb::drop_far(c, &mut st, kv_id);
+    for &li in far {
+        if let Some(m) = st.hyb.aside.remove(&(kv_id, li)) {
+            st.hyb.half.insert((kv_id, li));
+            st.kv.insert((kv_id, li), m);
+        }
+    }
+    (0..layers).all(|li| {
+        hyb::route_set_stored(&mut st, kv_id, li, n);
+        st.kv.get_mut(&(kv_id, li)).is_some_and(|m| m.rewind(c, n).unwrap_or(false))
+    })
+}
+
 /// This sequence's prompt ended at row `pos` (0: a prompt is about to be read): what `KvMirror::mark` says.
 pub fn kv_mark(kv_id: u64, layers: usize, pos: usize) {
     for li in 0..layers {
@@ -5129,9 +5460,9 @@ pub fn ctx_built() -> bool {
 
 /// A seal's far sums on the card (`gpu::o1_far_sums`).
 #[allow(clippy::too_many_arguments)]
-pub fn o1_far_sums(nkv: usize, hpk: usize, hd: usize, m: usize, scale: f32, qt: &[f32], idx: &[u32], ks: &[&[f32]], vs: &[&[f32]]) -> Option<(Vec<f32>, Vec<f32>)> {
+pub fn o1_far_sums(nkv: usize, hpk: usize, hd: usize, m: usize, scale: f32, qt: &[f32], idx: &[u32], ks: &[&[f32]], vs: &[&[f32]], mir: Option<(u64, usize)>) -> Option<(Vec<f32>, Vec<f32>)> {
     let c = ctx()?;
-    match hyb::far_sums(c, nkv, hpk, hd, m, scale, qt, idx, ks, vs, hd) {
+    match hyb::far_sums(c, nkv, hpk, hd, m, scale, qt, idx, ks, vs, hd, mir) {
         Ok(r) => Some(r),
         Err(e) => {
             decline("far sums", &e);
