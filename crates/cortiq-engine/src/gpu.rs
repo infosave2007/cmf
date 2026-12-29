@@ -7590,6 +7590,27 @@ pub fn gigaam_encode_feats(a: &GigaamArgs, feats: &[f32], frames: usize, out: &m
     }
 }
 
+/// The encoder of a TinyASR pack over the segments `mels` (log-mel,
+/// `[frames, 80]` each) in the languages `langs`, everything on the device:
+/// the output rows of the segments back to back. `None` = declined (no
+/// device for it, or `CMF_TINYASR_DEV=0`): the caller runs its own path.
+#[allow(unused_variables)]
+pub(crate) fn tinyasr_encode(p: &crate::tinyasr::net::Program, mels: &[&[f32]], langs: &[usize]) -> Option<Vec<f32>> {
+    if std::env::var("CMF_TINYASR_DEV").as_deref() == Ok("0") {
+        return None;
+    }
+    match backend() {
+        #[cfg(target_os = "macos")]
+        Backend::Metal => crate::gpu_metal::tinyasr::encode(p, mels, langs),
+        #[cfg(feature = "cuda")]
+        Backend::Cuda => crate::gpu_cuda::tinyasr_encode(p, mels, langs),
+        #[cfg(feature = "gpu")]
+        Backend::Wgpu => crate::gpu_wgpu::tinyasr::encode(p, mels, langs),
+        #[allow(unreachable_patterns)]
+        _ => None,
+    }
+}
+
 /// The GigaAM encoder stacks over one segment `x` (`[t, width]`) in place,
 /// the activations on the device from the first stack to the output norm:
 /// one upload, one readback. `false` = declined; the caller runs its own

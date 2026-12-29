@@ -27,6 +27,7 @@ mod hotmix;
 mod edge0;
 mod flint_hybrid;
 mod gigaampack;
+mod tinyasrpack;
 mod gguf;
 mod gguf_iq;
 mod gguf_qwen4;
@@ -861,16 +862,18 @@ enum Commands {
     /// LFM3-Audio CMF checkpoint (WAV, PCM or float; GigaAM reads other containers
     /// through ffmpeg).
     Transcribe {
-        /// Path to a Whisper, Nemotron 3.5 Transcribe, GigaAM or LFM3-Audio
-        /// .cmf model
+        /// Path to a Whisper, Nemotron 3.5 Transcribe, GigaAM, TinyASR or
+        /// LFM3-Audio .cmf model
         model: String,
-        /// Input audio (Nemotron, GigaAM: several files are transcribed in
-        /// one load, one `<file>: <text>` line each)
+        /// Input audio (Nemotron, GigaAM, TinyASR: several files are
+        /// transcribed in one load, one `<file>: <text>` line each)
         #[arg(required = true, num_args = 1..)]
         audio: Vec<String>,
-        /// Whisper, LFM3-Audio: language code, e.g. en, ru, de (default: en)
-        #[arg(long, default_value = "en")]
-        language: String,
+        /// Whisper, LFM3-Audio: language code, e.g. en, ru, de (default: en).
+        /// TinyASR: a language of the file, or several to choose from
+        /// (ru,en,kk); without it every phrase is told apart on its own
+        #[arg(long)]
+        language: Option<String>,
         /// transcribe | translate (Whisper)
         #[arg(long, default_value = "transcribe")]
         task: String,
@@ -893,10 +896,13 @@ enum Commands {
         /// default), raw (lower-case words) or both
         #[arg(long, default_value = "e2e")]
         head: String,
-        /// GigaAM: one JSON object a file (text, segments, word times, timings)
+        /// TinyASR: hypotheses kept while decoding; 1 is the fastest
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=16))]
+        beam: u8,
+        /// GigaAM, TinyASR: one JSON object a file (text, segments, word times, timings)
         #[arg(long)]
         json: bool,
-        /// GigaAM: cut by voice activity even when the clip fits one
+        /// GigaAM, TinyASR: cut by voice activity even when the clip fits one
         /// 30-second segment (a longer recording is always cut)
         #[arg(long)]
         vad: bool,
@@ -5585,11 +5591,17 @@ async fn cortiq_main() -> anyhow::Result<()> {
             stats,
             timestamps,
             head,
+            beam,
             json,
             vad,
             files,
         } => {
             let model = Arc::new(CmfModel::open(&model)?);
+            if cortiq_engine::tinyasr::is_tinyasr(&model) {
+                let how = transcribe::Tiny { language: language.unwrap_or_default(), beam, stats, timestamps, json, vad };
+                return transcribe::run_tinyasr(&model, &audio, &how, &files);
+            }
+            let language = language.unwrap_or_else(|| "en".into());
             if cortiq_engine::gigaam::is_gigaam(&model) {
                 return transcribe::run_gigaam(&model, &audio, &head, stats, timestamps, json, vad, &files);
             }
@@ -9897,8 +9909,8 @@ async fn serve_generator(
     use cortiq_server::media::alone;
     println!("    Architecture: {}", model.arch().arch_name);
     let (listener, bound) = open_port(host, port).await?;
-    // GigaAM answers /v1/audio/transcriptions as well, from this process.
-    let speech = if cortiq_engine::gigaam::is_gigaam(&model) {
+    // GigaAM and TinyASR answer /v1/audio/transcriptions as well, from this process.
+    let speech = if cortiq_engine::gigaam::is_gigaam(&model) || cortiq_engine::tinyasr::is_tinyasr(&model) {
         Some(cortiq_server::transcriptions::load(model.clone(), model_path, bound.ip().is_loopback()).await?)
     } else {
         None
@@ -13388,7 +13400,7 @@ async fn cmd_info(model_path: &str, tensors: Option<&str>) -> anyhow::Result<()>
         "  Tokenizer:   {}",
         if model.vocab.is_some() {
             "embedded"
-        } else if cortiq_engine::gigaam::is_gigaam(&model) {
+        } else if cortiq_engine::gigaam::is_gigaam(&model) || cortiq_engine::tinyasr::is_tinyasr(&model) {
             // the heads' units (characters or SentencePiece pieces) ride in the header
             "embedded (recognition units in the header)"
         } else {

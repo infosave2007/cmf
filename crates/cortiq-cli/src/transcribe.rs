@@ -336,6 +336,103 @@ pub fn run_gigaam(
     Ok(())
 }
 
+/// How to run a TinyASR file.
+pub struct Tiny {
+    /// one language, several to choose from, or nothing
+    pub language: String,
+    pub beam: u8,
+    pub stats: bool,
+    pub timestamps: bool,
+    pub json: bool,
+    pub vad: bool,
+}
+
+/// TinyASR: transcribe every file, one load for all of them.
+pub fn run_tinyasr(model: &std::sync::Arc<cortiq_core::CmfModel>, audio: &[String], how: &Tiny, files: &Files) -> Result<()> {
+    use cortiq_engine::tinyasr;
+    files.check(audio.len(), true)?;
+    let t0 = std::time::Instant::now();
+    crate::serve_settings::tell_the_stage("loading");
+    let tr = tinyasr::Transcriber::load(model).map_err(anyhow::Error::msg)?;
+    if how.stats {
+        eprintln!("load {:.3}s ({} languages, device {})", t0.elapsed().as_secs_f64(), tr.languages().len(), cortiq_engine::gpu::backend_name());
+    }
+    let pool = cortiq_engine::pool::Pool::from_env();
+    let mut opts = tinyasr::Options { beam: how.beam as usize, words: how.timestamps, force_vad: how.vad, ..Default::default() };
+    opts.choose(&how.language);
+    let many = audio.len() > 1;
+    for path in audio {
+        let t1 = std::time::Instant::now();
+        let samples = tinyasr::read_audio(Path::new(path)).map_err(anyhow::Error::msg)?;
+        let read_s = t1.elapsed().as_secs_f64();
+        // Parity tooling: CMF_TINYASR_TRACE_DIR=<dir> writes the intermediate
+        // tensors of a clip of at most 30 s as .npy instead of transcribing.
+        if let Ok(dir) = std::env::var("CMF_TINYASR_TRACE_DIR") {
+            std::fs::create_dir_all(&dir)?;
+            for (name, data, width) in tr.trace(&samples, &how.language, pool.as_deref()).map_err(anyhow::Error::msg)? {
+                write_npy(&Path::new(&dir).join(format!("{name}.npy")), &data, width)?;
+            }
+            eprintln!("trace written to {dir}");
+            continue;
+        }
+        crate::serve_settings::tell_the_stage("transcribing");
+        let out = tr.transcribe(&samples, &opts, pool.as_deref()).map_err(anyhow::Error::msg).with_context(|| format!("transcribing {path}"))?;
+        let several = out.languages.len() > 1;
+        if !files.is_empty() {
+            crate::serve_settings::tell_the_stage("saving");
+            files.write(&out.transcript())?;
+        } else if how.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "file": path, "duration": out.audio_s, "text": out.text,
+                    "languages": out.languages.iter().map(|(l, s)| serde_json::json!({"language": l, "seconds": s})).collect::<Vec<_>>(),
+                    "segments": out.segments.iter().map(|s| serde_json::json!({
+                        "start": s.start, "end": s.end, "language": s.language, "text": s.text,
+                        "words": s.words.iter().map(|w| serde_json::json!({"word": w.text, "start": w.start, "end": w.end})).collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>(),
+                    "seconds": {"unpack": out.unpack_s, "vad": out.vad_s, "language": out.language_s, "features": out.features_s, "encoder": out.encoder_s, "decode": out.decode_s, "total": out.total_s()},
+                })
+            );
+        } else {
+            let name = if many { format!("{}: ", Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or(path)) } else { String::new() };
+            if several {
+                // a line for every change of language
+                for run in out.segments.chunk_by(|a, b| a.language == b.language) {
+                    println!("{name}[{}] {}", run[0].language, run.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" "));
+                }
+            } else {
+                println!("{name}{}", out.text);
+            }
+            if how.timestamps {
+                for w in out.segments.iter().flat_map(|s| &s.words) {
+                    println!("  {:9.3} {:9.3}  {}", w.start, w.end, w.text);
+                }
+            }
+        }
+        if how.stats {
+            let total = out.total_s();
+            eprintln!(
+                "{path}: audio {:.2}s (speech {:.2}s, {} segments, {}) | read {:.3}s | unpack {:.3}s | vad {:.3}s | language {:.3}s | features {:.3}s | encoder {:.3}s | decode {:.3}s | total {:.3}s = {:.1}x real time",
+                out.audio_s,
+                out.speech_s,
+                out.segments.len(),
+                out.languages.iter().map(|l| l.0.as_str()).collect::<Vec<_>>().join("+"),
+                read_s,
+                out.unpack_s,
+                out.vad_s,
+                out.language_s,
+                out.features_s,
+                out.encoder_s,
+                out.decode_s,
+                total,
+                out.audio_s / total.max(1e-9),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A `[rows, width]` float32 array as a NumPy `.npy` file.
 fn write_npy(path: &std::path::Path, data: &[f32], width: usize) -> Result<()> {
     use std::io::Write;

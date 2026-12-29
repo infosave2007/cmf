@@ -333,6 +333,11 @@ pub fn recipes(m: &CmfModel) -> Vec<Recipe> {
         "whisper" => vec![hears(false).with([Field::choice("language", &TONGUES, Some("en")), Field::choice("task", &["transcribe", "translate"], Some("transcribe"))])],
         a if a == e::nemotron_asr::ARCH_NAME => vec![hears(has("ctc_timestamp.head."))],
         a if a == e::gigaam::ARCH_NAME => vec![hears(true)],
+        a if a == e::tinyasr::ARCH_NAME => {
+            // left empty, the file finds the language of every phrase, when it can
+            let own = e::tinyasr::tells_languages(m).then(String::new);
+            vec![hears(true).with([Field::choices("language", e::tinyasr::languages_in(m), own)])]
+        }
         a if a == e::s2v::ARCH_NAME => vec![
             Recipe::new(Kind::Video, Words::Optional, Command::TalkingPicture)
                 .takes(image(1, 1))

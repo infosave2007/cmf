@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.81] — 2026-12-29
+
+### Added
+- **TinyASR** ([infosave/TinyASR-cmf](https://huggingface.co/infosave/TinyASR-cmf)): Telegram's speech recognition for 75 languages, all 38 packs with voice
+  activity and the detection of the language in one file of 1011 MB, or a pack a file. `cortiq transcribe` finds the language of every phrase by itself; `--language ru`
+  names it, `--language ru,en,kk` gives a choice. `--beam`, `--json`, `--timestamps`, `--out x.srt`, `cortiq serve` with the page and `/v1/audio/transcriptions`.
+  - Half an hour of speech, `--beam 1`: 2.1 s on a MacBook Air M4 (Metal, with a part of every batch on the processor), 4.6 s on its processor alone, 0.99 s on an
+    RTX 3060 through CUDA, 1.10 s through Vulkan. The authors' runtime takes 9.0 s on the M4.
+  - Mean error over 94 pairs of pack and language, 5 640 FLEURS clips: 16.23 % against 16.37 % of the original with a beam of 4, 16.79 against 16.78 with 1.
+  - The language: the original's detector and the router of patent 1 over the same vector, a subspace a language, 55 µs for 73 languages. 93.4 % of 1 609
+    YouTube clips (the detector alone 93.2), 94.4 % of the FLEURS test (88.0; 91.4 against 90.7 with a router that has heard YouTube only).
+  - `cortiq convert --model <folder>` keeps the authors' 4-bit weights to the bit and codes every pack against its nearest relative: 26 % less than the
+    gzipped packs.
+
 ## [0.9.80] — 2026-12-29
 
 ### Changed

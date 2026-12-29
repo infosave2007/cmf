@@ -238,6 +238,27 @@ NVIDIA RTX PRO 6000 Blackwell 上每张图片的用时（模型已在显卡上�
 7680×4320 走 CUDA 23 秒、走 Vulkan 22 秒，整图则为 46 秒和 123 秒。图块会改变细节（参考实现自身的图块结果与整图结果相差
 27.5 dB），因此默认关闭。`--check DIR` 用 `scripts/seedvr2/ref_run.py` 的转储逐阶段比较，并使用其中保存的噪声。
 
+## TinyASR：75 种语言，自动识别语言（0.9.81）
+
+`cortiq` 可运行 [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR)，即 Telegram 面向 75 种语言的小型语音识别模型：带大小写、标点和词时间。
+38 个语言包、语音活动检测网络和语言识别合为一个 1011 MB 的文件，每个语言包也有单独的 32–39 MB 文件：
+[Hugging Face](https://huggingface.co/infosave/TinyASR-cmf)。
+
+```sh
+cortiq transcribe TinyASR-all.cmf meeting.wav                       # 自动识别每句话的语言
+cortiq transcribe TinyASR-all.cmf meeting.mp3 --language zh,en,yue  # 从中选择
+cortiq transcribe TinyASR-all.cmf talk.mp4 --language en --beam 1 --out talk.srt
+cortiq serve TinyASR-all.cmf --port 8080   # 网页，POST /v1/audio/transcriptions
+```
+
+半小时的语音在 MacBook Air M4 上（Metal 与处理器共同计算）用时 2.1 秒，在 RTX 3060 上走 CUDA 用时 0.99 秒，走 Vulkan 用时 1.10 秒，只用 M4 的处理器用时 4.6 秒
+（`--beam 1`，已指定语言）；作者的程序在 M4 上需要 9.0 秒。在 94 种语言及变体（5 640 个 FLEURS 片段）上，平均错误率为 16.23 %，原模型为 16.37 %。语言由同一向量的两种读法
+判断：原模型的识别器，以及本引擎的路由器——每种语言都有自己的小子空间，重建误差最小的语言胜出。两者结合，在 32 种语言 1 609 段 YouTube 片段上正确率为 93.4 %
+（仅识别器为 93.2 %），在 FLEURS test 上为 94.4 %（88.0 %；若路由器只听过 YouTube，则为 91.4 %，仅识别器为 90.7 %）。识别器从不给出的吉尔吉斯语，60 段中找到 50 段。
+
+`cortiq convert --model <原仓库目录> --output TinyASR.cmf` 生成文件；权重与作者的逐位一致，只是压缩得更紧。`CMF_TINYASR_ONLY=en-ru-uk,fr-de` 只取部分语言包，
+`CMF_TINYASR_VOICES=<目录>/<语言>/*.wav` 构建路由器：新增一种语言只需几十个片段，且不影响其他语言。权重采用 GPL-3.0-or-later。
+
 ## GigaAM-v4：俄语和英语语音识别（0.9.21）
 
 `cortiq` 完全用 Rust 运行 [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4)——面向俄语和英语的语音识别模型

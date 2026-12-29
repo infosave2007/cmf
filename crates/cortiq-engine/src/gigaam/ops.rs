@@ -12,12 +12,12 @@ use crate::qtensor::sgemm_public;
 
 /// A raw pointer that may cross to pool workers writing disjoint ranges.
 #[derive(Clone, Copy)]
-pub(super) struct Shared<T>(pub *mut T);
+pub(crate) struct Shared<T>(pub *mut T);
 unsafe impl<T> Send for Shared<T> {}
 unsafe impl<T> Sync for Shared<T> {}
 impl<T> Shared<T> {
     /// The pointer (a method, so a closure captures the `Sync` wrapper, not the raw field).
-    pub(super) fn ptr(&self) -> *mut T {
+    pub(crate) fn ptr(&self) -> *mut T {
         self.0
     }
 
@@ -25,17 +25,14 @@ impl<T> Shared<T> {
     /// The caller guarantees `[at, at + len)` is in bounds and that no other
     /// thread touches it for the life of the slice.
     #[allow(clippy::mut_from_ref)]
-    pub(super) unsafe fn slice(&self, at: usize, len: usize) -> &mut [f32]
-    where
-        T: Sized,
-    {
-        unsafe { std::slice::from_raw_parts_mut(self.0.cast::<f32>().add(at), len) }
+    pub(crate) unsafe fn slice(&self, at: usize, len: usize) -> &mut [T] {
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(at), len) }
     }
 }
 
 /// Run `f(start, end)` over `0..n` on the pool (or inline without one, or
 /// when the job is small).
-pub(super) fn par(pool: Option<&Pool>, n: usize, min: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+pub(crate) fn par(pool: Option<&Pool>, n: usize, min: usize, f: &(dyn Fn(usize, usize) + Sync)) {
     match pool {
         Some(p) if n >= min.max(2) => p.run_rows(n, f),
         _ => f(0, n),
@@ -49,7 +46,7 @@ pub(super) fn par(pool: Option<&Pool>, n: usize, min: usize, f: &(dyn Fn(usize, 
 /// `exp(x)` to float precision (relative error under 2e-7), written so the
 /// compiler vectorizes the loop it sits in: no branches, no library call.
 #[inline(always)]
-fn exp_f(x: f32) -> f32 {
+pub(crate) fn exp_f(x: f32) -> f32 {
     const LOG2E: f32 = std::f32::consts::LOG2_E;
     const LN2_HI: f32 = 0.693_145_75;
     const LN2_LO: f32 = 1.428_606_8e-6;
@@ -87,6 +84,7 @@ macro_rules! simd_fn {
         }
     };
 }
+pub(crate) use simd_fn;
 
 #[inline(always)]
 fn silu_body(x: &mut [f32]) {
@@ -262,7 +260,7 @@ fn sum_body(x: &[f32], out: &mut f32) {
 simd_fn!(sum_into, sum_body, (x: &[f32], out: &mut f32));
 
 /// Σ x
-pub(super) fn sum(x: &[f32]) -> f32 {
+pub(crate) fn sum(x: &[f32]) -> f32 {
     let mut s = 0.0;
     sum_into(x, &mut s);
     s
@@ -291,14 +289,14 @@ fn sumsq_about_body(x: &[f32], mean: f32, out: &mut f32) {
 simd_fn!(sumsq_about_into, sumsq_about_body, (x: &[f32], mean: f32, out: &mut f32));
 
 /// Σ (x − mean)²
-pub(super) fn sumsq_about(x: &[f32], mean: f32) -> f32 {
+pub(crate) fn sumsq_about(x: &[f32], mean: f32) -> f32 {
     let mut s = 0.0;
     sumsq_about_into(x, mean, &mut s);
     s
 }
 
 /// Σ x²
-pub(super) fn sumsq(x: &[f32]) -> f32 {
+pub(crate) fn sumsq(x: &[f32]) -> f32 {
     let mut s = 0.0;
     sumsq_into(x, &mut s);
     s
@@ -472,7 +470,7 @@ unsafe fn dot_rows_q8_avx2(codes: &[u8], row_scale: &[f32], cols: usize, x: &[f3
 /// `y[n, rows] = x[n, cols] · w[rows, cols]ᵀ` for a handful of input rows:
 /// plain dot products, no packing (a GEMM would spend its time packing the
 /// weight for so few rows).
-pub(super) fn dot_rows(w: &[f32], cols: usize, x: &[f32], n: usize, y: &mut [f32], rows: usize) {
+pub(crate) fn dot_rows(w: &[f32], cols: usize, x: &[f32], n: usize, y: &mut [f32], rows: usize) {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
         // SAFETY: the features were just detected.
@@ -483,7 +481,7 @@ pub(super) fn dot_rows(w: &[f32], cols: usize, x: &[f32], n: usize, y: &mut [f32
 
 /// [`dot_rows`] with the weight rows spread over the pool (the output is
 /// written a column range a worker).
-pub(super) fn dot_rows_par(w: &[f32], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32], pool: Option<&Pool>) {
+pub(crate) fn dot_rows_par(w: &[f32], rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32], pool: Option<&Pool>) {
     if pool.is_none() || rows * cols * n < 1 << 17 {
         return dot_rows(w, cols, x, n, y, rows);
     }
@@ -507,7 +505,7 @@ const SMALL_BATCH: usize = 16;
 // ---------------------------------------------------------------------
 
 /// A weight the host multiplies by.
-pub(super) enum Weight<'a> {
+pub(crate) enum Weight<'a> {
     /// `[rows, cols]` floats
     Dense(&'a [f32]),
     /// int8 codes by row, a scale per row and a field per column
@@ -526,7 +524,7 @@ const TILE_FLOATS: usize = 1 << 19;
 /// Off macOS the tiles are spread over the pool (one single-threaded GEMM
 /// each); on macOS Accelerate threads the GEMM itself, so the tiles go one
 /// after another and only the widening is spread.
-pub(super) fn matmul(w: &Weight, rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32], pool: Option<&Pool>) {
+pub(crate) fn matmul(w: &Weight, rows: usize, cols: usize, x: &[f32], n: usize, y: &mut [f32], pool: Option<&Pool>) {
     debug_assert_eq!(x.len(), n * cols);
     debug_assert_eq!(y.len(), n * rows);
     if n == 0 || rows == 0 {
@@ -675,7 +673,7 @@ pub(super) fn matmul(w: &Weight, rows: usize, cols: usize, x: &[f32], n: usize, 
 
 /// `c[m, n] = a[m, k] · b[n, k]ᵀ` on floats, rows of `c` spread over the
 /// pool where the GEMM is single-threaded.
-pub(super) fn gemm_nt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: usize, pool: Option<&Pool>) {
+pub(crate) fn gemm_nt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: usize, pool: Option<&Pool>) {
     if m == 0 || n == 0 {
         return;
     }
@@ -692,7 +690,7 @@ pub(super) fn gemm_nt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k
 }
 
 /// `c[m, n] = a[m, k] · b[k, n]` on floats.
-pub(super) fn gemm_nn(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: usize, pool: Option<&Pool>) {
+pub(crate) fn gemm_nn(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k: usize, pool: Option<&Pool>) {
     if m == 0 || n == 0 {
         return;
     }
@@ -713,7 +711,7 @@ pub(super) fn gemm_nn(a: &[f32], b: &[f32], c: &mut [f32], m: usize, n: usize, k
 // ---------------------------------------------------------------------
 
 /// A `[c, t, f]` volume (channel, time, frequency), row-major.
-pub(super) struct Vol {
+pub(crate) struct Vol {
     pub c: usize,
     pub t: usize,
     pub f: usize,
@@ -725,7 +723,7 @@ pub(super) struct Vol {
 /// causal in time or pads the stride itself), `pad_f` zero bins on both
 /// sides, stride `s` on both axes. `w` is `[co, ci, 3, 3]`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn conv3x3(
+pub(crate) fn conv3x3(
     x: &Vol,
     w: &[f32],
     bias: &[f32],
@@ -789,7 +787,7 @@ pub(super) fn conv3x3(
 
 /// Depthwise 3×3 over `[c, t, f]`: two zero frames before the first, one
 /// zero bin on both sides (the causal ConvNeXt block). `w` is `[c, 1, 3, 3]`.
-pub(super) fn depthwise3x3_causal(x: &Vol, w: &[f32], bias: &[f32], pool: Option<&Pool>) -> Vol {
+pub(crate) fn depthwise3x3_causal(x: &Vol, w: &[f32], bias: &[f32], pool: Option<&Pool>) -> Vol {
     let (c, t, f) = (x.c, x.t, x.f);
     let mut out = vec![0f32; c * t * f];
     let op = Shared(out.as_mut_ptr());
@@ -824,7 +822,7 @@ pub(super) fn depthwise3x3_causal(x: &Vol, w: &[f32], bias: &[f32], pool: Option
 
 /// Depthwise 1-D convolution over time on `[n, c]` rows with `(k−1)/2` zero
 /// frames on both sides. `w` is `[c, 1, k]`, the result replaces `x`.
-pub(super) fn depthwise1d(x: &[f32], n: usize, c: usize, w: &[f32], bias: &[f32], k: usize, out: &mut [f32], pool: Option<&Pool>) {
+pub(crate) fn depthwise1d(x: &[f32], n: usize, c: usize, w: &[f32], bias: &[f32], k: usize, out: &mut [f32], pool: Option<&Pool>) {
     debug_assert_eq!(x.len(), n * c);
     debug_assert_eq!(out.len(), n * c);
     // taps by offset: wt[j][c]

@@ -1,5 +1,6 @@
-//! Speech-to-text API over `cortiq_engine::gigaam`, in the shape of
-//! OpenAI's `POST /v1/audio/transcriptions`.
+//! Speech-to-text API over `cortiq_engine::gigaam` and
+//! `cortiq_engine::tinyasr`, in the shape of OpenAI's
+//! `POST /v1/audio/transcriptions`.
 //!
 //! ## Request
 //!
@@ -14,8 +15,10 @@
 //!   `verbose_json`);
 //! * `head` — `e2e` (default: case, punctuation, digits) or `raw`
 //!   (lower-case words): the model carries both recognition heads;
-//! * `model`, `language`, `prompt`, `temperature` are accepted and ignored
-//!   (the model detects Russian and English itself and takes no prompt).
+//! * `language` — TinyASR: a language of the file, or several to choose from
+//!   (`ru,en,kk`); without it every phrase is told apart on its own. GigaAM
+//!   tells Russian from English itself and ignores it;
+//! * `model`, `prompt`, `temperature` are accepted and ignored.
 //!
 //! Or `application/json` with the same fields, where `file` is a `data:`
 //! URL, an `http(s)://` URL, an object `{"data": <base64>}`, or — on a
@@ -24,7 +27,8 @@
 //! A recording longer than 30 s is cut by the file's voice-activity model;
 //! segments carry their times in the recording.
 //!
-//! `GET /v1/models` lists the one model; `GET /healthz` reports it.
+//! `GET /v1/models` lists the one model; `GET /healthz` reports it, with the
+//! languages of a TinyASR file.
 
 use axum::{
     Router,
@@ -36,8 +40,9 @@ use axum::{
 };
 use base64::Engine as _;
 use cortiq_core::CmfModel;
-use cortiq_engine::gigaam::{self, Heads, Transcriber, Transcript};
+use cortiq_engine::gigaam::{self, Heads, Transcript};
 use cortiq_engine::pool::Pool;
+use cortiq_engine::tinyasr;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -46,8 +51,75 @@ use tower_http::cors::CorsLayer;
 /// The largest upload taken (a multi-hour recording in a compressed container).
 const MAX_BODY: usize = 1 << 30;
 
+/// The recogniser behind the API.
+pub enum Speech {
+    Gigaam(gigaam::Transcriber),
+    Tiny(tinyasr::Transcriber),
+}
+
+/// A transcript with the languages of its segments, when the model names them.
+struct Heard {
+    transcript: Transcript,
+    languages: Vec<String>,
+    main: String,
+    duration: f64,
+}
+
+impl Speech {
+    fn load(model: &Arc<CmfModel>) -> Result<Self, String> {
+        if tinyasr::is_tinyasr(model) { tinyasr::Transcriber::load(model).map(Self::Tiny) } else { gigaam::Transcriber::load(model).map(Self::Gigaam) }
+    }
+
+    fn has_vad(&self) -> bool {
+        match self {
+            Self::Gigaam(t) => t.has_vad(),
+            Self::Tiny(t) => t.has_vad(),
+        }
+    }
+
+    fn revision(&self) -> &str {
+        match self {
+            Self::Gigaam(t) => &t.revision,
+            Self::Tiny(_) => "",
+        }
+    }
+
+    fn languages(&self) -> Vec<&str> {
+        match self {
+            Self::Gigaam(_) => vec!["ru", "en"],
+            Self::Tiny(t) => {
+                let mut all: Vec<&str> = t.languages().iter().map(|l| l.tag.as_str()).collect();
+                all.dedup();
+                all
+            }
+        }
+    }
+
+    fn hear(&self, samples: &[f32], req: &Request, pool: Option<&Pool>) -> Result<Heard, String> {
+        match self {
+            Self::Gigaam(t) => {
+                let opts = gigaam::Options { heads: if req.raw { Heads::Raw } else { Heads::E2e }, words: req.words, ..Default::default() };
+                let out = t.transcribe(samples, &opts, pool)?;
+                let transcript = out.e2e.as_ref().or(out.raw.as_ref()).cloned().unwrap_or_default();
+                Ok(Heard { transcript, languages: Vec::new(), main: String::new(), duration: out.audio_s })
+            }
+            Self::Tiny(t) => {
+                let mut opts = tinyasr::Options { words: req.words, ..Default::default() };
+                opts.choose(&req.language);
+                let out = t.transcribe(samples, &opts, pool)?;
+                Ok(Heard {
+                    transcript: out.transcript(),
+                    languages: out.segments.iter().map(|s| s.language.clone()).collect(),
+                    main: out.languages.first().map(|l| l.0.clone()).unwrap_or_default(),
+                    duration: out.audio_s,
+                })
+            }
+        }
+    }
+}
+
 pub struct AsrState {
-    pub tr: Arc<Transcriber>,
+    pub tr: Arc<Speech>,
     pub model_id: String,
     /// local paths are accepted as the `file` of a JSON request
     pub local_media: bool,
@@ -58,7 +130,7 @@ pub struct AsrState {
 }
 
 impl AsrState {
-    pub fn new(tr: Transcriber, model_id: String, local_media: bool, pool: Option<Arc<Pool>>) -> Self {
+    pub fn new(tr: Speech, model_id: String, local_media: bool, pool: Option<Arc<Pool>>) -> Self {
         Self { tr: Arc::new(tr), model_id, local_media, pool, gate: Arc::new(Mutex::new(())) }
     }
 }
@@ -80,6 +152,7 @@ pub struct Request {
     pub format: Format,
     pub words: bool,
     pub raw: bool,
+    pub language: String,
 }
 
 /// An OpenAI-shaped 400.
@@ -189,6 +262,7 @@ pub fn parse_request(content_type: &str, body: &[u8], local: bool) -> Result<Req
             format: parse_format(&text("response_format").unwrap_or_default())?,
             words,
             raw: parse_head(&text("head").unwrap_or_default())?,
+            language: text("language").unwrap_or_default(),
         });
     }
     if !content_type.to_ascii_lowercase().contains("json") {
@@ -221,7 +295,7 @@ pub fn parse_request(content_type: &str, body: &[u8], local: bool) -> Result<Req
         .get("timestamp_granularities")
         .and_then(Value::as_array)
         .is_some_and(|a| a.iter().any(|g| g.as_str() == Some("word")));
-    Ok(Request { audio, format: parse_format(&str_of("response_format"))?, words, raw: parse_head(&str_of("head"))? })
+    Ok(Request { audio, format: parse_format(&str_of("response_format"))?, words, raw: parse_head(&str_of("head"))?, language: str_of("language") })
 }
 
 fn clock(t: f64, sep: char) -> String {
@@ -245,7 +319,8 @@ pub fn subtitles(t: &Transcript, vtt: bool) -> String {
     s
 }
 
-fn render(t: &Transcript, duration: f64, format: Format, words: bool) -> Response {
+fn render(h: &Heard, format: Format, words: bool) -> Response {
+    let t = &h.transcript;
     match format {
         Format::Json => Json(json!({ "text": t.text })).into_response(),
         Format::Text => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], format!("{}\n", t.text)).into_response(),
@@ -256,9 +331,18 @@ fn render(t: &Transcript, duration: f64, format: Format, words: bool) -> Respons
                 .segments
                 .iter()
                 .enumerate()
-                .map(|(i, s)| json!({"id": i, "start": s.start, "end": s.end, "text": s.text}))
+                .map(|(i, s)| {
+                    let mut v = json!({"id": i, "start": s.start, "end": s.end, "text": s.text});
+                    if let Some(l) = h.languages.get(i) {
+                        v["language"] = json!(l);
+                    }
+                    v
+                })
                 .collect();
-            let mut body = json!({"task": "transcribe", "duration": duration, "text": t.text, "segments": segments});
+            let mut body = json!({"task": "transcribe", "duration": h.duration, "text": t.text, "segments": segments});
+            if !h.main.is_empty() {
+                body["language"] = json!(h.main);
+            }
             if words {
                 body["words"] = t
                     .segments
@@ -292,10 +376,8 @@ async fn transcriptions(State(st): State<Arc<AsrState>>, headers: HeaderMap, bod
         let req = parse_request(&content_type, &body, local).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         drop(body);
         let samples = gigaam::decode_audio(&req.audio).map_err(|e| (StatusCode::BAD_REQUEST, bad(format!("cannot decode the audio: {e}"), Some("file"))))?;
-        let opts = gigaam::Options { heads: if req.raw { Heads::Raw } else { Heads::E2e }, words: req.words, ..Default::default() };
-        let out = tr.transcribe(&samples, &opts, pool.as_deref()).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, bad(e, Some("file"))))?;
-        let t = out.e2e.as_ref().or(out.raw.as_ref()).cloned().unwrap_or_default();
-        Ok(render(&t, out.audio_s, req.format, req.words))
+        let heard = tr.hear(&samples, &req, pool.as_deref()).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, bad(e, Some("file"))))?;
+        Ok(render(&heard, req.format, req.words))
     })
     .await;
     match work {
@@ -318,7 +400,8 @@ async fn healthz(State(st): State<Arc<AsrState>>) -> Json<Value> {
         "model": st.model_id,
         "capabilities": {
             "transcriptions": true,
-            "revision": st.tr.revision,
+            "revision": st.tr.revision(),
+            "languages": st.tr.languages(),
             "long_recordings": st.tr.has_vad(),
             "sample_rate": gigaam::SR,
             "response_formats": ["json", "text", "verbose_json", "srt", "vtt"],
@@ -342,11 +425,14 @@ pub fn router(state: Arc<AsrState>) -> Router {
 /// server, so a request may name a file of it.
 pub async fn load(model: Arc<CmfModel>, model_path: &str, near: bool) -> anyhow::Result<Arc<AsrState>> {
     let pool = Pool::from_env();
-    let tr = tokio::task::spawn_blocking(move || Transcriber::load(&model)).await?.map_err(anyhow::Error::msg)?;
+    let tr = tokio::task::spawn_blocking(move || Speech::load(&model)).await?.map_err(anyhow::Error::msg)?;
     let local_media = near || std::env::var("CMF_ASR_LOCAL_MEDIA").is_ok_and(|v| v == "1");
     println!(
-        "    GigaAM-v4 ({}), device {}, recordings over 30 s: {}",
-        tr.revision,
+        "    {}, device {}, recordings over 30 s: {}",
+        match &tr {
+            Speech::Gigaam(t) => format!("GigaAM-v4 ({})", t.revision),
+            Speech::Tiny(_) => format!("TinyASR, {} languages", tr.languages().len()),
+        },
         cortiq_engine::gpu::backend_name(),
         if tr.has_vad() { "cut by voice activity" } else { "not supported by this file" }
     );
@@ -393,7 +479,7 @@ mod tests {
     fn requests_parse_in_both_shapes() {
         let body = form(&[("file", b"abc"), ("timestamp_granularities[]", b"word"), ("head", b"raw"), ("response_format", b"srt")], "B");
         let r = parse_request("multipart/form-data; boundary=B", &body, false).unwrap();
-        assert_eq!(r, Request { audio: b"abc".to_vec(), format: Format::Srt, words: true, raw: true });
+        assert_eq!(r, Request { audio: b"abc".to_vec(), format: Format::Srt, words: true, raw: true, language: String::new() });
         let r = parse_request("multipart/form-data; boundary=B", &form(&[("file", b"abc")], "B"), false).unwrap();
         assert_eq!((r.format, r.words, r.raw), (Format::Json, false, false));
         assert_eq!(parse_request("multipart/form-data; boundary=B", &form(&[("model", b"x")], "B"), false).unwrap_err().param, Some("file"));
@@ -404,7 +490,7 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD.encode(b"abc");
         let json_body = serde_json::to_vec(&json!({"file": {"data": b64}, "response_format": "text", "timestamp_granularities": ["segment", "word"]})).unwrap();
         let r = parse_request("application/json", &json_body, false).unwrap();
-        assert_eq!(r, Request { audio: b"abc".to_vec(), format: Format::Text, words: true, raw: false });
+        assert_eq!(r, Request { audio: b"abc".to_vec(), format: Format::Text, words: true, raw: false, language: String::new() });
         // a local path is refused off loopback
         let local = serde_json::to_vec(&json!({"file": "/tmp/a.wav"})).unwrap();
         assert_eq!(parse_request("application/json", &local, false).unwrap_err().param, Some("file"));

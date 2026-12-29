@@ -65,7 +65,7 @@ HARNESS / ZCODE SETTINGS:
 | 音乐 | 风格和情绪，可加歌词（用 `[verse]`、`[chorus]` 标出段落，未标注的歌词按主歌处理） | WAV | MiniMax-Music |
 | 视频 | 文字描述，部分模型可加起始图片或录音 | `PATH` 中有 `ffmpeg` 时为 MP4，否则为 AVI；页面都能播放 | LTX-2.5、MiniMax-H3、Kandinsky |
 | 放大 | 小图或模糊的图片 | 更大的 PNG，可对比前后 | Kandinsky-ImageSR、SeedVR2 |
-| 语音转文字 | 录音、视频或麦克风 | 文字和带时间的 SRT | Whisper、GigaAM、Nemotron Transcribe、LFM3-Audio |
+| 语音转文字 | 录音、视频或麦克风 | 文字和带时间的 SRT | Whisper、GigaAM、TinyASR、Nemotron Transcribe、LFM3-Audio |
 
 - 每个模式只显示该文件真正支持的选项，不常用的收在 *更多选项* 中。留空表示使用模型的默认值。
 - 生成 3D 时，页面会自动把物体从背景中抠出，并在开始前给您看结果：可以画框，再涂抹要保留或去除的部分。背景透明的图片直接使用。
@@ -246,5 +246,5 @@ until curl -sf http://127.0.0.1:8080/health > /dev/null; do sleep 2; done; echo 
 ## 其他类型的模型
 
 生成模型文件（图片、3D、语音、音乐、视频、放大、转写）会[单独为它打开页面](#聊天中的图片3d语音音乐和视频)。
-GigaAM 还响应 `POST /v1/audio/transcriptions`。嵌入或决策文件会启动各自类型的服务器。它们打印同样的方框，列出自己的地址和请求格式，但没有聊天页面。
+GigaAM 和 TinyASR 还响应 `POST /v1/audio/transcriptions`。嵌入或决策文件会启动各自类型的服务器。它们打印同样的方框，列出自己的地址和请求格式，但没有聊天页面。
 启用密钥的决策服务器只列出无需密钥即可打开的地址。

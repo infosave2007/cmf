@@ -10523,6 +10523,21 @@ pub fn run_convert_multi_excluding(
         progress(1.0);
         return Ok(());
     }
+    // TinyASR: language packs with a grid of their own, stored against each other.
+    if crate::tinyasrpack::detect(Path::new(model)) {
+        anyhow::ensure!(
+            defrag.is_none()
+                && o1_hint.is_none()
+                && !resume
+                && towers == MimoTowers::TextOnly
+                && exclusion.is_empty(),
+            "tinyasr: --defrag, --o1, --resume, --mimo-towers and --exclude-tensors do not apply"
+        );
+        anyhow::ensure!(outputs.len() == 1, "tinyasr: one file — the packs keep the grid they were trained on, --quant changes nothing");
+        crate::tinyasrpack::convert(Path::new(model), &outputs[0].1)?;
+        progress(1.0);
+        return Ok(());
+    }
     // GigaAM-v4: a speech encoder with RNN-T or CTC heads and its own packer.
     if let Some(dir) = Some(Path::new(model)).filter(|d| {
         fs::read(d.join("config.json"))
