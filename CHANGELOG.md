@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Qwen4-35B-A3B on two 24 GB cards (CUDA).** `cortiq serve --gpus 2` puts a whole copy of the `q4tp` file on each card: the n-gram table, which stays in
+  RAM, no longer counts as weights for a card. Two RTX 4090, DFlash 2 drafts, 3 393 tokens in and 256 out, one, two and four requests at once:
+  **198 / 391 / 529** tok/s together against 164 / 201 / 270 with 0.9.79.
+  - The drafts of all conversations of a common pass come out of one pass of the drafter (`CMF_QWEN_DFLASH_JOINT=0`: one after another).
+  - The card puts the repetition and presence penalties on the rows and sends the likeliest tokens, not whole rows.
+  - RTX 40 runs the matvecs, the hyper-connections and the routing of a decode step on the tensor-core kernels by default. The matvecs take each input as
+    two TF32 numbers (`CMF_QWEN_MV_LO`): the error of a product falls from 3e-4 to 3e-6 in the same time.
+  - A card of 24 GB makes a prompt chunk's rows ahead of it, and on RTX 40 the prompt's experts read their weights 64 bytes at a time.
+
+### Fixed
+- `cortiq serve` with thinking off and no tools puts "Answer directly and concisely..." into the system prompt. A model whose template says by itself that
+  thinking is off (Qwen4) no longer gets it: with that line Qwen4-35B-A3B `q4tp` dated the French Revolution 1789 in 38 of 60 answers, without it in 60 of 60.
+
 ## [0.9.79] — 2026-12-29
 
 ### Added

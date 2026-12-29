@@ -10204,7 +10204,12 @@ impl Pipeline {
                         b.3.set_draft_budget(if q4_drafts { max_tokens - generated - 1 } else { 0 });
                         b.3.set_draft_draw(q4_pick.then_some(scfg.temperature), scfg.seed.is_some());
                         #[cfg(feature = "cuda")]
-                        b.3.set_top_ask((q4_pick && sampler::cuts_rows(scfg)).then_some(scfg.temperature), &scfg.suppress_tokens);
+                        {
+                            // (over a stretch of the text the penalties of a row leave out a token for every draft before it)
+                            let cuts = q4_pick && sampler::cuts_rows(scfg) && (!pen || scfg.penalty_window == 0 && !bounded_native);
+                            let on = pen.then_some((scfg.repetition_penalty, scfg.presence_penalty, committed));
+                            b.3.set_top_ask(&b.0, cuts.then_some(scfg.temperature), &scfg.suppress_tokens, on);
+                        }
                         let barred = &scfg.suppress_tokens;
                         let is_stop = |id: u32| (!ignore_eos && tok.is_eos(id)) || barred.contains(&id);
                         crate::qwen4_exp::spec_round(

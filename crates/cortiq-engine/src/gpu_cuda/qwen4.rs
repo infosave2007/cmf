@@ -115,6 +115,12 @@ fn elastic_reserve() -> u64 {
 }
 const ELASTIC_MARGIN: u64 = 256 << 20;
 
+/// The arena lacks no slot and the card has room left: the attention caches of a sequence that starts anew stay as large as
+/// they are, or every prompt would grow them again, a wait for the card a buffer.
+fn roomy(arena: &mut Arena) -> bool {
+    arena.whole() && super::mem_free().unwrap_or(0) >= 4 * ELASTIC_MARGIN
+}
+
 /// An address range of the card backed by chunks of physical memory from its start: `map_to` / `unmap_to` move
 /// its end (CUDA's virtual memory management). Kernels see one allocation at `ptr`.
 pub(in crate::gpu_cuda) struct VmMem {
@@ -361,6 +367,7 @@ macro_rules! qfuncs {
                     defs.push("-DGDN_COAL=1".to_string());
                 }
                 defs.push(format!("-DMH_D={}", mh_d_value()));
+                defs.push(format!("-DMV_LO={}", mv_lo() as u32));
                 if !nv_tc_xs() {
                     defs.push("-DNV_TC_XS=0".to_string());
                 }
@@ -408,8 +415,8 @@ macro_rules! qfuncs {
 qfuncs!(
     tile, grms, grms_inj, grms_inj4, grms_late, hc_low, hc_fold, inject, loop_entry, loop_mix, hist, hist_batch, gdn_conv, gdn_prep, gdn_gb, gdn_pre, gdn_conv_prep4, gdn_scan, gdn_scan_c, gdn_settle_p, gdn_ctl, gdn_blk, gdn_tc, gdn_out, gdn_out4, norm_rope, idx_reduce,
     idx_topk, qsa_softmax, qsa_merge, qsa_vis, qsa_sp_score, qsa_sp_soft, qsa_sp_vals, qsa_sp_valp, qsa_sp_vsum, qsa_dec_part_g, qsa_dec_sum, qsa_half, qsa_uni, qsa_uatt, qsa_scatter_g, norm_rope_g, qsa_bkey_g, idx_score_g, idx_bits8, idx_bits32, idx_score2, idx_sel, idx_score2_c, idx_sel_c, idx_union_g, qsa_wsum, hc_uf, exp_sumh, ple_gate, ple_conv, route, route_w8, route_w16, route_w32, route_units, router_f16, expand_exp, expand_exp_q8, expand_q8, expand_tubes, expand_q4t, h16_f32, h17_f32, to_wt, zero, gather, act,
-    scatter, shared_add, argmax, argmax_p, argmax_m, rows_top, score, mtp_fuse, embed_q8, units, zc_note, tier_plan, tier_copy, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, xg_gu8, xg_dn8, xg_count, xg_plan, xg_put, expand_nv, xg_gu5, xg_dn5, xg2_gu2, xg2_gu4, xg2_gu5, xg2_dn4, xg2_dn5, xg2_dn8, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge, df_tk_part, df_tk_merge,
-    df_tap, df_tap_scatter, df_norm, df_norm4, df_conv, df_conv4, df_qk, df_qk_g, df_ctx, df_ctx_g, df_attn, df_attn4, df_attn4_g, df_glu, df_walk, df_walk_g, df_ctx16, df_ctx16_g, df_gate, df_spread,
+    scatter, shared_add, argmax, argmax_p, argmax_m, rows_top, rows_pen, score, mtp_fuse, embed_q8, units, zc_note, tier_plan, tier_copy, lat_gu, lat_dn, lat_gu2, lat_dn2, lat_ggu, lat_gdn, gdn_scan_p, lat_mv2, lat_mv2i, lat_units, lat_gu3, lat_dn3, lat_sum, lat_expand, lat_act, lat_gmask, lat_mv, lat_put, lat_red, xg_gu2, xg_gu4, xg_dn, xg_gu8, xg_dn8, xg_count, xg_plan, xg_put, expand_nv, xg_gu5, xg_dn5, xg2_gu2, xg2_gu4, xg2_gu5, xg2_dn4, xg2_dn5, xg2_dn8, xf_quant, xf_gu1, xf_gu2, xf_dn1, xf_dn2, tk_part, tk_merge, df_tk_part, df_tk_merge,
+    df_tap, df_tap_scatter, df_norm, df_norm4, df_conv, df_conv4, df_qk, df_qk_g, df_ctx, df_ctx_g, df_attn, df_attn4, df_attn4_g, df_glu, df_walk, df_walk_g, df_ctx16, df_ctx16_g, df_gate, df_spread, df_fill_j, df_conv4_j, df_qk_j, df_norm4_j, df_walk_j, df_taps_j, df_ctx16_j,
 );
 unsafe impl Send for QFuncs {}
 unsafe impl Sync for QFuncs {}
@@ -467,6 +474,8 @@ struct QSmall {
     df_win: Option<cs::CUfunction>,
     /// The plain block's attention on tensor cores, and the kernel that joins its slices (`Flash::parts`).
     df_att: Option<[cs::CUfunction; 2]>,
+    /// The same for the blocks of several conversations (`Flash::joint`).
+    df_att_j: Option<[cs::CUfunction; 2]>,
     /// The two-step vocabulary head of the drafts (`qwen4/head.rs`).
     scan: Option<head::ScanFuncs>,
     exp_gu: cs::CUfunction,
@@ -620,6 +629,7 @@ impl QSmall {
         };
         let df_win = Some(roomy("q4_df_win")?).filter(|f| f.1).map(|f| f.0);
         let df_att = if arch_num(c) >= 80 { Some([func(module, "q4_df_att")?, func(module, "q4_df_att_sum")?]) } else { None };
+        let df_att_j = if arch_num(c) >= 80 { Some([func(module, "q4_df_att_j")?, func(module, "q4_df_att_sum_j")?]) } else { None };
         let scan = head::ScanFuncs::load(c, |name| func(module, name))?;
         let qsa_win = if qsa_win_on() {
             let mut v = [std::ptr::null_mut(); 4];
@@ -671,6 +681,7 @@ impl QSmall {
             qsa_win,
             df_win,
             df_att,
+            df_att_j,
             scan,
             exp_gu,
             exp_gu2,
@@ -917,7 +928,7 @@ impl Forks {
     }
 }
 
-mod dflash;
+pub(crate) mod dflash;
 mod head;
 pub(crate) mod talks;
 
@@ -943,9 +954,21 @@ fn mv_tc() -> bool {
                 Some("0") => false,
                 _ => {
                     let arch = TC_ARCH.load(Ordering::Relaxed);
-                    crate::qwen4_exp::measured_default() && (arch / 10 == 12 || matches!(arch, 70 | 80 | 86))
+                    crate::qwen4_exp::measured_default() && (arch / 10 == 12 || matches!(arch, 70 | 80 | 86 | 89))
                 }
             }
+    })
+}
+
+/// `CMF_QWEN_MV_LO`: the inputs of those matvecs as two TF32 numbers each, the rounded value and what the rounding left, in
+/// two products: 22 bits of an input and not 11. By default where it was measured, an RTX 4090 (8.9): one, two and four
+/// requests at once at 208 / 391 / 541 tok/s with it and 200 / 388 / 531 without, the same within the scatter.
+fn mv_lo() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| match std::env::var("CMF_QWEN_MV_LO").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => TC_ARCH.load(Ordering::Relaxed) == 89,
     })
 }
 
@@ -965,7 +988,7 @@ const ASK_ROWS: usize = 4;
 
 /// `CMF_QWEN_ASK`: the small path's q8_2f matvecs and the experts with every weight of a thread asked for before it
 /// prepares its inputs (`qwen4_ask.cu`), and a prompt chunk's experts of `qwen4_xg2.cu`; compute capability 8.0 and up in the fast precision. By default where they were
-/// measured: an A100 (8.0).
+/// measured: an A100 (8.0) and an RTX 4090 (8.9).
 fn ask() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| {
@@ -975,7 +998,7 @@ fn ask() -> bool {
             && match std::env::var("CMF_QWEN_ASK").ok().as_deref().map(str::trim) {
                 Some("1") => true,
                 Some("0") => false,
-                _ => crate::qwen4_exp::measured_default() && arch == 80,
+                _ => crate::qwen4_exp::measured_default() && matches!(arch, 80 | 89),
             }
     })
 }
@@ -999,13 +1022,15 @@ fn tc_switch(env: &str) -> bool {
 /// [`tc_switch`] for what an RTX 3060 (compute capability 8.6) ran faster too, on by default there as well: the `q4tp` file
 /// with 12 GB, greedy, the mean of code, JSON, prose, Russian and an answer after 1,778 tokens at 100 tok/s with `mv_tc`,
 /// `hc_tc`, `hc2` and `route2` against 83 without. An A100 (8.0) as well: the same four texts with drafts at 234 tok/s
-/// against 181, perplexity 8.791 against 8.771.
+/// against 181, perplexity 8.791 against 8.771. An RTX 4090 (8.9) with `ask`: two conversations at once with drafts at
+/// 348 tok/s against 259, four at 482 against 368; the loss of a token over 40,920 of them with `mv_tc` (and [`mv_lo`])
+/// against without it: +0.0006 +- 0.0012.
 fn tc_switch_86(env: &str) -> bool {
     tc_switch(env)
         || prec().0 == Gemm::Half
             && std::env::var_os(env).is_none()
             && crate::qwen4_exp::measured_default()
-            && matches!(TC_ARCH.load(Ordering::Relaxed), 80 | 86)
+            && matches!(TC_ARCH.load(Ordering::Relaxed), 80 | 86 | 89)
 }
 
 /// `CMF_QWEN_HC_TC=1` (with the q8 mix): the small path's hyper-connection mix on the TF32 tensor cores
@@ -1517,6 +1542,8 @@ const XF_WR: usize = 256;
 /// take less.
 const XG2_NW: usize = 8;
 const XG2_SHARED: usize = 3 * (64 * 80 + 256 * 16 + 256 * 4) + 256 * (33 * 4 + 40);
+/// The same where a copy takes four groups of a row's weights (`XG2_WG`, an RTX 4090): two buffers of those for three of one.
+const XG2_SHARED_WIDE: usize = XG2_SHARED + (2 * 4 - 3) * 256 * 16;
 
 /// Experts a layer has at most where the card groups a chunk's rows (`q4_xg_plan`).
 const XG_NE: usize = 1024;
@@ -1795,6 +1822,7 @@ fn cpu_expert_rows(moe: &MoeFfn, miss: &[usize], by_expert: &[Vec<usize>], kk: u
 /// the chance min(1, p / q) where the model's own are `p`, and what is drawn in its place comes from what `p` has over
 /// `q` (`sampler::sample_beside`): the answer is distributed as the model's, and more drafts stand than when the best
 /// one has to be the model's own draw.
+#[derive(Clone, Copy)]
 pub(crate) struct DraftDraw {
     pub sharp: f32,
     pub at: [f32; SMALL_ROWS],
@@ -3195,14 +3223,14 @@ pub(crate) fn pin_host_for_good(name: &'static str, spans: Vec<(usize, usize)>) 
         }
         let t0 = Instant::now();
         let (mut pinned, mut failed) = (0usize, 0usize);
-        let portable: u32 = u32::from(super::spread_ords().0.len() > 1);
+        let portable: u32 = u32::from(super::device_count() > 1);
         for (a, len) in spans {
             let mut at = a;
             let end = a + len;
             while at < end {
                 let n = (end - at).min(1 << 30);
                 // flag 8: the pages are read-only to the card; flag 1 (portable): pinned for every card's context,
-                // when the layers that read them lie on several
+                // when the layers or the copies of the model that read them lie on several
                 let rc = unsafe { cs::cuMemHostRegister_v2(at as *mut c_void, n, 8 | portable) };
                 if rc == cs::cudaError_enum::CUDA_SUCCESS {
                     pinned += n;
@@ -6192,7 +6220,7 @@ enum Land {
 /// A prompt chunk's host rows on their way to the card while it runs the chunk before (`Dev::forward_parts` on one card):
 /// the embedding rows, then every n-gram layer's. Two places on the card in turn, one stream of copies, and page-locked
 /// pieces the rows are made in. Made in fresh memory and uploaded where they were used, they took the card's time and the
-/// host's: 60 ms of 1,120 for a prompt of 27,000 tokens on a PRO 6000. Made where memory is ample (`Seg::ample_room`).
+/// host's: 60 ms of 1,120 for a prompt of 27,000 tokens on a PRO 6000. Made where the card holds every expert (`Seg::ample_room`).
 struct Ahead {
     stream: cs::CUstream,
     at: [Buf; 2],
@@ -6531,6 +6559,17 @@ pub(crate) struct TopAsk {
     pub bar: [i32; 4],
 }
 
+/// The penalties a request's draws put on a row, for the rows cut on the card (`q4_rows_pen`).
+#[derive(Clone, Debug)]
+pub(crate) struct Penalty {
+    pub repetition: f32,
+    pub presence: f32,
+    /// A bit a token of the vocabulary: those of the text so far.
+    pub marks: Arc<Vec<u32>>,
+    /// The window's drafts: the text before a row has those ahead of it too.
+    pub held: Vec<u32>,
+}
+
 /// A row's end of `q4_rows_top` (`RowTopOut` there).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -6556,6 +6595,16 @@ struct RowsTop {
     tag: u32,
     /// How far below its largest a row's values are taken, in temperatures.
     deep: f32,
+    pen: Option<RowsPen>,
+}
+
+/// The rows with their penalties on, the most likely token of each, and what `q4_rows_pen` reads: a line a row, the marks of
+/// the conversations.
+struct RowsPen {
+    rows: Buf,
+    ids: Buf,
+    tab: Buf,
+    marks: Buf,
 }
 
 impl RowsTop {
@@ -6563,7 +6612,7 @@ impl RowsTop {
         let bytes = ROWS_KEPT * std::mem::size_of::<TopRow>();
         let dev = Buf::direct(bytes).ok()?;
         unsafe { cu::memset_d8_sync(dev.ptr, 0, bytes) }.ok()?;
-        Some(Self { dev, pin: Pinned::new(bytes)?, n: 0, asks: [None; ROWS_KEPT], tag: 0, deep: 8.0 })
+        Some(Self { dev, pin: Pinned::new(bytes)?, n: 0, asks: [None; ROWS_KEPT], tag: 0, deep: 8.0, pen: None })
     }
 }
 
@@ -6825,6 +6874,7 @@ struct Seg {
     /// The same rows cut to what a draw needs, and what the next window's draws ask for (`None`: whole rows).
     rows_top: Option<RowsTop>,
     want_top: Option<TopAsk>,
+    want_pen: Option<Penalty>,
     /// The attention caches have their size for the whole context window (`ample_room`): they are never given back.
     ample: bool,
     ahead: Option<Ahead>,
@@ -7169,7 +7219,9 @@ impl Seg {
         let (xr, xb, sbuf_b, ds_b) = if lean_nv {
             (XR / 4, XB / 4, 96 << 20, DS_BUDGET / 4)
         } else if lean {
-            (XR / 4, XB / 4, SBUF / 4, DS_BUDGET / 4)
+            // (a whole chunk's places, so that the card lays its units out itself: `moe_grouped_dev`)
+            let places = if group_dev_on() && prompt_grouped(c) && matches!(d.gbits, 2 | 4 | GB_Q8) { n_cap * (topk + 1) * d.h * 4 } else { 0 };
+            (XR / 4, XB / 4, (SBUF / 4).max(places.min(SBUF)), DS_BUDGET / 4)
         } else {
             (XR, XB, SBUF, DS_BUDGET)
         };
@@ -7775,6 +7827,7 @@ impl Seg {
             rows_pin: None,
             want_rows: false,
             rows_top: None,
+            want_pen: None,
             want_top: None,
             ample: false,
             ahead: None,
@@ -8720,7 +8773,8 @@ impl Seg {
     /// On a card with memory to spare the attention caches and the index masks take their size for the whole context
     /// window before the first token: a cache that grows in the middle of a prompt makes the card wait for the host (50 ms
     /// of a first prompt of 27,000 tokens), and the captured windows are of no use after it. `CMF_QWEN_QSA_AMPLE=0`: off.
-    fn ample_room(&mut self) -> Res<()> {
+    /// `alone`: no other card holds a part of the stack, and a prompt's rows can go ahead of it (`Dev::forward_ahead`).
+    fn ample_room(&mut self, alone: bool) -> Res<()> {
         if !env_default_on("CMF_QWEN_QSA_AMPLE") || !self.arena.holds_main() {
             return Ok(());
         }
@@ -8732,7 +8786,17 @@ impl Seg {
             let masks = k.n_cap * (ctx / d.cr).next_multiple_of(512) / 8;
             let ple: usize = self.layers.iter().filter_map(|l| l.ple.as_ref()).map(|p| p.pin).sum();
             let many = self.talks.count();
-            let need = kv_need(&self.layers, self.mtp.as_ref(), d, ctx, 0) + (masks + 2 * k.n_cap * (d.h + ple) * 4) as u64;
+            let rows = (2 * k.n_cap * (d.h + ple) * 4) as u64;
+            // (the places of a prompt's rows are a few dozen MiB: a card of 24 GB has those to spare as well. Without them it
+            // stood 5 ms before every chunk and grew its caches in the middle of the prompt)
+            if alone && ahead_on() && super::mem_free().unwrap_or(0) >= rows + (1 << 30) {
+                let list = self.layers.iter().enumerate().filter_map(|(i, l)| l.ple.as_ref().map(|p| (i, p.pin))).collect();
+                self.ahead = Ahead::new(k.n_cap, d.h, list).map_err(|e| eprintln!("qwen4 cuda: a prompt's rows are not sent ahead: {e}")).ok();
+                let held = self.ahead.as_ref().map_or(0, |a| (a.at[0].bytes + a.at[1].bytes) as u64);
+                self.held += held;
+                k.c.resident.fetch_add(held, Ordering::Relaxed);
+            }
+            let need = kv_need(&self.layers, self.mtp.as_ref(), d, ctx, 0) + masks as u64 + rows;
             if super::mem_free().unwrap_or(0) < (2 * many as u64 + 1) * need + (4 << 30) {
                 return Ok(());
             }
@@ -8749,13 +8813,6 @@ impl Seg {
             self.held += grown;
             k.c.resident.fetch_add(grown, Ordering::Relaxed);
             self.ample = true;
-            if ahead_on() {
-                let list = self.layers.iter().enumerate().filter_map(|(i, l)| l.ple.as_ref().map(|p| (i, p.pin))).collect();
-                self.ahead = Ahead::new(k.n_cap, d.h, list).map_err(|e| eprintln!("qwen4 cuda: a prompt's rows are not sent ahead: {e}")).ok();
-                let held = self.ahead.as_ref().map_or(0, |a| (a.at[0].bytes + a.at[1].bytes) as u64);
-                self.held += held;
-                k.c.resident.fetch_add(held, Ordering::Relaxed);
-            }
             Ok(())
         })
     }
@@ -8988,8 +9045,9 @@ impl Dev {
             None
         };
         super::set_active_spread(ords.clone(), cut.clone(), direct, drafter);
+        let alone = segs.len() == 1;
         for seg in &mut segs {
-            seg.ample_room()?;
+            seg.ample_room(alone)?;
             if seg.ample {
                 // the other conversations' caches as well
                 super::on_card(seg.k.c, || (1..seg.talks.count()).rev().chain([0]).try_for_each(|t| seg.room(t, ctx_cap()).map(|_| seg.select(t))))?;
@@ -9707,10 +9765,11 @@ impl Dev {
 
     /// Whether the next window's rows are drawn from on the host (`window_row`): they then start their way down
     /// with the window.
-    pub(crate) fn rows_ahead(&mut self, on: bool, top: Option<TopAsk>) {
+    pub(crate) fn rows_ahead(&mut self, on: bool, top: Option<TopAsk>, pen: Option<Penalty>) {
         if let Some(seg) = self.segs.last_mut() {
             seg.want_rows = on && rows_ahead_on();
             seg.want_top = top.filter(|t| on && cuts_top(t, seg.k.d.vocab));
+            seg.want_pen = pen;
         }
     }
 
@@ -10079,7 +10138,7 @@ impl Core {
                 // the inputs staged: blocks of 256 threads and 16 rows for one or two inputs, of 512 threads and more rows for three or four
                 let wide = nb > 2;
                 let threads = if wide { 512usize } else { 256 };
-                let sh = nb * cols * 4 + threads * 16;
+                let sh = nb * cols * if mv_lo() { 8 } else { 4 } + threads * 16;
                 let staged = ask() && nb <= ASK_ROWS && sh <= sm.mvs_max && ops.iter().any(|o| o.kind == 7);
                 let mut blk = 0u32;
                 for (j, o) in jobs.iter_mut().zip(ops) {
@@ -13104,7 +13163,8 @@ impl Core {
             _ if two => (q.xg2_dn4, XG2_NW),
             _ => (dn, 4),
         };
-        let sh = |w: usize| if w == XG2_NW { XG2_SHARED } else { 0 };
+        let wide = TC_ARCH.load(Ordering::Relaxed) == 89;
+        let sh = |w: usize| if w != XG2_NW { 0 } else if wide { XG2_SHARED_WIDE } else { XG2_SHARED };
         unsafe {
             c.launch(gu, (nu as u32, (d.inter / (16 * gw)) as u32), 32 * gw as u32, sh(gw), kargs!(up, maps.0, x, s.wu.ptr, d.inter as i32, d.h as i32, f.0))?;
             c.launch(dn, (nu as u32, (d.h / (32 * dw)) as u32), 32 * dw as u32, sh(dw), kargs!(up, maps.1, s.wu.ptr, s.sbuf.ptr, d.inter as i32, d.h as i32, d.gbits as i32, f.1))
@@ -13780,6 +13840,39 @@ impl Core {
         Ok(())
     }
 
+    /// The window's first `n` rows of logits as their draws see them, and the most likely token of each: `s.out` and `s.ids`,
+    /// or the copies with the penalties of `of` on (a conversation's first row, its rows, its penalties).
+    fn rows_drawn(&self, rt: &mut RowsTop, n: usize, of: &[(usize, usize, Option<&Penalty>)]) -> Res<(u64, u64)> {
+        let (s, c, v) = (&self.s, self.c, self.d.vocab);
+        if of.iter().all(|o| o.2.is_none()) {
+            return Ok((s.out.ptr, s.ids.ptr));
+        }
+        let (words, line) = (v.div_ceil(32), 12);
+        if rt.pen.is_none() {
+            let b = |bytes: usize| Buf::direct(bytes);
+            rt.pen = Some(RowsPen { rows: b(ROWS_KEPT * v * 4)?, ids: b(ROWS_KEPT * 4)?, tab: b(ROWS_KEPT * line * 4)?, marks: b(ROWS_KEPT * words * 4)? });
+        }
+        let p = rt.pen.as_ref().ok_or("qwen4 cuda: no room for the rows' penalties")?;
+        let mut tab = vec![0u32; n * line];
+        for (t, (row0, rows, pen)) in of.iter().enumerate() {
+            let Some(pen) = pen else { continue };
+            if pen.marks.len() != words || row0 + rows > n || pen.held.len() + 1 < *rows || *rows > 8 {
+                return Err(format!("qwen4 cuda: penalties of {} words and {} drafts for {rows} rows", pen.marks.len(), pen.held.len()));
+            }
+            let at = p.marks.ptr + (t * words * 4) as u64;
+            self.put_u32_pin(at, &pen.marks)?;
+            for r in 0..*rows {
+                let w = &mut tab[(row0 + r) * line..][..line];
+                w[..5].copy_from_slice(&[at as u32, (at >> 32) as u32, pen.repetition.to_bits(), pen.presence.to_bits(), r as u32]);
+                w[5..5 + r].copy_from_slice(&pen.held[..r]);
+            }
+        }
+        self.put_u32_pin(p.tab.ptr, &tab)?;
+        go!(c, self.q.rows_pen, (blocks(v / 4), n as u32), 256; s.out.ptr, p.rows.ptr, p.tab.ptr, (v / 4) as i32);
+        self.argmax_into(p.rows.ptr, p.ids.ptr, n, v)?;
+        Ok((p.rows.ptr, p.ids.ptr))
+    }
+
     /// The most likely token of every row of the chunk, `n` of them: the
     /// logits of eight rows at a time go through `s.out` and a block-wide argmax.
     fn head_rows(&self, head: &Hc, lm: &DevMat, n: usize, ids: &mut Vec<u32>) -> Res<()> {
@@ -14443,7 +14536,7 @@ impl Seg {
         }
         let kv_n = n + 64;
         if arena.buf.vm.is_some() {
-            if pos0 == 0 {
+            if pos0 == 0 && !roomy(arena) {
                 let mut back = 0u64;
                 for lw in lws.iter_mut() {
                     if let Mix::Qsa(a) = &mut lw.mix {
@@ -14781,7 +14874,7 @@ impl Seg {
     /// then go on with its next part.
     #[allow(clippy::too_many_arguments)]
     fn run(&mut self, layers: &[Layer], input: In, ple: &dyn Fn(usize) -> Vec<Vec<f32>>, pos0: usize, hold: bool, out: Out, taken: Option<&dyn Fn()>, tap_slot: usize) -> Res<()> {
-        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, l0, flash, tap_tx, tap_rx, launch_ms, lat, done_ev, head_ev, logits_pin, ids_pin, rows_pin, want_rows, rows_top, want_top, ample, ple_slot, ple_stride, graphs, lean_rows, teacher, sched, lp, .. } =
+        let Self { k, layers: lws, head, lm, arena, maskb, held, pos, pending, want_trace, trace, mtp, l0, flash, tap_tx, tap_rx, launch_ms, lat, done_ev, head_ev, logits_pin, ids_pin, rows_pin, want_rows, rows_top, want_top, want_pen, ample, ple_slot, ple_stride, graphs, lean_rows, teacher, sched, lp, .. } =
             self;
         let t_run = Instant::now();
         let k = &*k;
@@ -14838,7 +14931,7 @@ impl Seg {
         // position 0 gives the caches' cells back and the arena its slots, and a pass whose caches will not fit
         // beside `ELASTIC_MARGIN` takes the arena's last slots
         if arena.buf.vm.is_some() {
-            if pos0 == 0 && !hold {
+            if pos0 == 0 && !hold && !roomy(arena) {
                 let mut back = 0u64;
                 // caches of the whole window's size stay as they are (`ample_room`)
                 for lw in lws.iter_mut().chain(mtp.as_mut().map(|m| &mut m.lw)) {
@@ -15317,8 +15410,9 @@ impl Seg {
                         if let Some(rt) = rows_top.as_mut() {
                             rt.tag += 1;
                             let (t, [b0, b1, b2, b3]) = (ask.temperature, ask.bar);
+                            let (rows, best) = k.rows_drawn(rt, n, &[(0, n, want_pen.as_ref())])?;
                             go!(c, k.q.rows_top, (TOP_PARTS as u32, n as u32), 256;
-                                s.out.ptr, s.ids.ptr, rt.dev.ptr, d.vocab as i32, 1.0f32 / t, rt.deep * t, 30.0f32 * t, rt.tag, b0, b1, b2, b3);
+                                rows, best, rt.dev.ptr, d.vocab as i32, 1.0f32 / t, rt.deep * t, 30.0f32 * t, rt.tag, b0, b1, b2, b3);
                             let bytes = n * std::mem::size_of::<TopRow>();
                             // SAFETY: the block holds `ROWS_KEPT` rows; `head_ev` below is waited for before they are read
                             let to = unsafe { std::slice::from_raw_parts_mut(rt.pin.ptr as *mut u8, bytes) };

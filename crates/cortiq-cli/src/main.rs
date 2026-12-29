@@ -9552,7 +9552,11 @@ async fn cmd_serve(
         // tensors inside their lane — NF-7); other files the whole mapping.
         let weights = cortiq_engine::gpu::placement_weight_bytes(&model);
         if budget != u64::MAX && weights > budget {
-            slots = 1;
+            // the stacks whose conversations share the passes do so over a cut as well (`clamp_serve_slots`)
+            let shared = ["mistral_large5", "qwen4_moe"].contains(&model.arch().arch_name.as_str()) || cortiq_engine::glm_loop::runs(&model.arch().arch_name);
+            if !(shared && cortiq_engine::gpu::cuda_active()) {
+                slots = 1;
+            }
             devices.clear();
             split_devices = Some((0..n).collect());
             println!(
@@ -9580,6 +9584,7 @@ async fn cmd_serve(
             };
             slots = n * per_gpu;
             devices = (0..slots).map(|i| i % n).collect();
+            cortiq_engine::gpu::set_copies(true);
             println!(
                 "    Replicas: {n} cards × the full model, {slots} slot(s) —                  {per_gpu} per card"
             );

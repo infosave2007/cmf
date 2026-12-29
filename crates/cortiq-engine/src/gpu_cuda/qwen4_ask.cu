@@ -22,7 +22,7 @@ __device__ __forceinline__ void mvs_q8(const MvJob& jb, int bx, const float* __r
 {
     extern __shared__ u32 xs[];
     const int tid = threadIdx.x, T = blockDim.x, lane = tid & 31, warp = tid >> 5;
-    float* red = (float*)(xs + NB * cols);
+    float* red = (float*)(xs + (MV_LO ? 2 : 1) * NB * cols);
     const int row0 = (bx - jb.blk0) * jb.rpb, rg = jb.rpb >> 4, ks = (T >> 5) / rg, grp = warp / ks, kw = warp - grp * ks;
     const int g = lane >> 2, t = lane & 3, nstep = cols >> 6;
     const int s0 = nstep * kw / ks, s1 = nstep * (kw + 1) / ks;
@@ -52,12 +52,16 @@ __device__ __forceinline__ void mvs_q8(const MvJob& jb, int bx, const float* __r
 #pragma unroll
         for (int k = 0; k < 4; k++) {
             const int m = i + k * T;
-            if (m < NB * c4)
-                ((uint4*)xs)[m] = make_uint4(tf32_rna(a[k].x * c[k].x), tf32_rna(a[k].y * c[k].y), tf32_rna(a[k].z * c[k].z), tf32_rna(a[k].w * c[k].w));
+            if (m < NB * c4) {
+                const float4 v = make_float4(a[k].x * c[k].x, a[k].y * c[k].y, a[k].z * c[k].z, a[k].w * c[k].w);
+                const uint4 h = make_uint4(tf32_rna(v.x), tf32_rna(v.y), tf32_rna(v.z), tf32_rna(v.w));
+                ((uint4*)xs)[m] = h;
+                if (MV_LO) ((uint4*)xs)[NB * c4 + m] = make_uint4(tf32_lo(v.x, h.x), tf32_lo(v.y, h.y), tf32_lo(v.z, h.z), tf32_lo(v.w, h.w));
+            }
         }
     }
     __syncthreads();
-    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f}, cl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const uint4* xw = (const uint4*)(xs + min(g, NB - 1) * cols + 16 * t);
     for (int sb = s0; sb < s1; sb += 2) {
 #pragma unroll
@@ -73,12 +77,17 @@ __device__ __forceinline__ void mvs_q8(const MvJob& jb, int bx, const float* __r
                     const uint4 v = g < NB ? xw[16 * s + q] : make_uint4(0u, 0u, 0u, 0u);
                     mma_tf32(c, __float_as_uint(fa[4 * q]), __float_as_uint(fb[4 * q]), __float_as_uint(fa[4 * q + 1]), __float_as_uint(fb[4 * q + 1]), v.x, v.y);
                     mma_tf32(c, __float_as_uint(fa[4 * q + 2]), __float_as_uint(fb[4 * q + 2]), __float_as_uint(fa[4 * q + 3]), __float_as_uint(fb[4 * q + 3]), v.z, v.w);
+                    if (MV_LO) {
+                        const uint4 o = g < NB ? xw[NB * c4 + 16 * s + q] : make_uint4(0u, 0u, 0u, 0u);
+                        mma_tf32(cl, __float_as_uint(fa[4 * q]), __float_as_uint(fb[4 * q]), __float_as_uint(fa[4 * q + 1]), __float_as_uint(fb[4 * q + 1]), o.x, o.y);
+                        mma_tf32(cl, __float_as_uint(fa[4 * q + 2]), __float_as_uint(fb[4 * q + 2]), __float_as_uint(fa[4 * q + 3]), __float_as_uint(fb[4 * q + 3]), o.z, o.w);
+                    }
                 }
             }
         }
     }
 #pragma unroll
-    for (int i = 0; i < 4; i++) red[(warp * 4 + i) * 32 + lane] = c[i];
+    for (int i = 0; i < 4; i++) red[(warp * 4 + i) * 32 + lane] = MV_LO ? c[i] + cl[i] : c[i];
     __syncthreads();
     float* y = (float*)jb.y;
     for (int o = tid; o < rg * 16 * NB; o += T) {

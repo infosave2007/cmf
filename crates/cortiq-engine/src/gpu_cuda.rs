@@ -1804,8 +1804,11 @@ pub fn force_spread(n: usize) {
 }
 
 /// The cards a stack may lie over, the first the primary one, and whether their number is an order
-/// (`--gpus N`) and not a ceiling.
+/// (`--gpus N`) and not a ceiling. Where every card holds a copy of the model (`gpu::set_copies`): the thread's card alone.
 pub(crate) fn spread_ords() -> (Vec<i32>, bool) {
+    if let Some(d) = crate::gpu::copy_device() {
+        return (vec![pinned_ordinal(d)], false);
+    }
     let list = device_list();
     match SPREAD_FORCE.load(Ordering::SeqCst) {
         0 => (list, false),

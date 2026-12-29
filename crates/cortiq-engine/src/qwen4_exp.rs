@@ -496,6 +496,11 @@ pub struct State {
     /// What the request's draws ask of a row, where a card may cut it (`set_top_ask`).
     #[cfg(feature = "cuda")]
     top_ask: Option<crate::gpu_cuda::qwen4::TopAsk>,
+    /// Its penalties, for the rows a card cuts, and the text whose tokens `marks` holds.
+    #[cfg(feature = "cuda")]
+    top_pen: Option<crate::gpu_cuda::qwen4::Penalty>,
+    #[cfg(feature = "cuda")]
+    top_text: Vec<u32>,
     #[cfg(feature = "cuda")]
     draft_rng: crate::sampler::SplitMix64,
     /// The caller samples the next forward greedily and reads nothing else of its row
@@ -862,6 +867,10 @@ impl State {
             #[cfg(feature = "cuda")]
             top_ask: None,
             #[cfg(feature = "cuda")]
+            top_pen: None,
+            #[cfg(feature = "cuda")]
+            top_text: Vec::new(),
+            #[cfg(feature = "cuda")]
             draft_rng: crate::sampler::SplitMix64::from_entropy(),
             #[cfg(feature = "gpu")]
             greedy_argmax: false,
@@ -928,12 +937,40 @@ impl State {
 
     /// The request's draws need no more of a row than its largest values and the row's sum (`sampler::cuts_rows`), at
     /// `temperature`, with the tokens of `barred` left out: a CUDA card then sends those down instead of the rows.
+    /// `penalties`: the repetition and the presence penalty and the text they go by, put on the rows before the cut.
     #[cfg(feature = "cuda")]
-    pub fn set_top_ask(&mut self, temperature: Option<f32>, barred: &[u32]) {
+    pub fn set_top_ask(&mut self, globals: &Globals, temperature: Option<f32>, barred: &[u32], penalties: Option<(f32, f32, &[u32])>) {
+        self.follow_text(globals.lm_head.rows(), penalties.filter(|_| temperature.is_some()));
         self.top_ask = temperature.filter(|_| barred.len() <= 4).map(|temperature| crate::gpu_cuda::qwen4::TopAsk {
             temperature,
             bar: std::array::from_fn(|i| barred.get(i).map_or(-1, |&t| t as i32)),
         });
+    }
+
+    /// The marks of the text's tokens in `top_pen`: those since the last call, all of them for another text.
+    #[cfg(feature = "cuda")]
+    fn follow_text(&mut self, vocab: usize, penalties: Option<(f32, f32, &[u32])>) {
+        let Some((repetition, presence, text)) = penalties else {
+            self.top_pen = None;
+            return;
+        };
+        let words = vocab.div_ceil(32);
+        let pen = match &mut self.top_pen {
+            Some(p) if p.marks.len() == words && text.starts_with(&self.top_text) => p,
+            old => {
+                self.top_text.clear();
+                old.insert(crate::gpu_cuda::qwen4::Penalty { repetition, presence, marks: Arc::new(vec![0; words]), held: Vec::new() })
+            }
+        };
+        (pen.repetition, pen.presence) = (repetition, presence);
+        let new = &text[self.top_text.len()..];
+        if !new.is_empty() {
+            let marks = Arc::make_mut(&mut pen.marks);
+            for &t in new.iter().filter(|&&t| (t as usize) < vocab) {
+                marks[t as usize / 32] |= 1 << (t % 32);
+            }
+            self.top_text.extend_from_slice(new);
+        }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -6118,7 +6155,8 @@ fn cuda_round_held(
         let rows_of = |li: usize| {
             if no_ple { Vec::new() } else { ple_rows_of(layers, cfg, history, &ids, pool, Some(li)).into_iter().nth(li).unwrap_or_default() }
         };
-        dev.rows_ahead(pick.is_some(), state.top_ask);
+        let pen = state.top_pen.clone().filter(|_| state.top_ask.is_some()).map(|p| crate::gpu_cuda::qwen4::Penalty { held: ids[1..].to_vec(), ..p });
+        dev.rows_ahead(pick.is_some(), state.top_ask, pen);
         dev.spec(layers, &emb, &rows_of, next_pos, &mut row_ids)?;
         let t_spec = t_spec.elapsed();
         let t_settle = std::time::Instant::now();
@@ -7132,6 +7170,7 @@ fn cuda_round_beside(
         recent: all_ids[all_ids.len().saturating_sub(256)..].to_vec(),
         tail: state.token_history[state.token_history.len().saturating_sub(cfg.ngram_size)..].to_vec(),
         ask,
+        pen: state.top_pen.clone().filter(|_| ask.is_some()),
         whole: pick.is_some() && ask.is_none(),
     };
     let seat = state.seat.take()?;
@@ -7218,7 +7257,7 @@ fn cuda_token_beside(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut
         return None;
     }
     let tail = state.token_history[state.token_history.len().saturating_sub(cfg.ngram_size)..].to_vec();
-    let step = talks::Step { pos: state.pos, anchor: id, drafts: Vec::new(), kmax: 0, draw: None, budget: 0, recent: Vec::new(), tail, ask: None, whole: want };
+    let step = talks::Step { pos: state.pos, anchor: id, drafts: Vec::new(), kmax: 0, draw: None, budget: 0, recent: Vec::new(), tail, ask: None, pen: None, whole: want };
     let seat = state.seat.take()?;
     let said = seat.step(step, &talks::Model { globals, layers, cfg, head: state.mtp.as_ref(), pool });
     let r = match said {

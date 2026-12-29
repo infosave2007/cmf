@@ -50,14 +50,14 @@ extern "C" __global__ void q4_df_norm(const float* __restrict__ x, const float* 
 }
 
 // `q4_df_norm` of rows of at most 4 x 1024 values, a multiple of four: one float4 a thread.
-extern "C" __global__ void q4_df_norm4(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
-                                       u16* __restrict__ yh, int h, float eps)
+__device__ __forceinline__ void df_norm4_body(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
+                                              u16* __restrict__ yh, int h, float eps, int from)
 { PDL_PRO();
     __shared__ float red[32];
     const int NW = blockDim.x >> 5, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, i = threadIdx.x, h4 = h >> 2;
     float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f), wv = v;
     if (i < h4) {
-        v = ((const float4*)(x + (u64)blockIdx.x * h))[i];
+        v = ((const float4*)(x + (u64)from * h))[i];
         wv = ((const float4*)w)[i];
     }
     float s = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
@@ -74,6 +74,12 @@ extern "C" __global__ void q4_df_norm4(const float* __restrict__ x, const float*
         u16* o = yh + (u64)blockIdx.x * h + (u64)i * 4;
         o[0] = f2h_sat(v.x); o[1] = f2h_sat(v.y); o[2] = f2h_sat(v.z); o[3] = f2h_sat(v.w);
     }
+}
+
+extern "C" __global__ void q4_df_norm4(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
+                                       u16* __restrict__ yh, int h, float eps)
+{
+    df_norm4_body(x, w, y, yh, h, eps, blockIdx.x);
 }
 
 // y[r][i] (+)= sum over o < min(kn, r + 1) of (base[stage][o][i] + d[r][stage][o][i / gs]) * x[r - o][i]; `add`: onto
@@ -95,14 +101,15 @@ extern "C" __global__ void q4_df_conv(const float* __restrict__ x, const float* 
 }
 
 // Vectorized float4 `q4_df_conv` (`hs % 4 == 0`, `gs % 4 == 0`, `kn <= 8`): prefetches base filter before PDL_PRO().
-extern "C" __global__ void __launch_bounds__(64) q4_df_conv4(const float* __restrict__ x, const float* __restrict__ d,
-                                                             const float* __restrict__ base, float* __restrict__ y,
-                                                             int hs, int kn, int gs, int stage, int rows, int add, float clip)
+// `first`: the first of the rows that row r's window may reach.
+__device__ __forceinline__ void df_conv4_body(const float* __restrict__ x, const float* __restrict__ d,
+                                              const float* __restrict__ base, float* __restrict__ y,
+                                              int hs, int kn, int gs, int stage, int rows, int add, float clip, int first)
 {
     const int i4 = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
     const int hs4 = hs >> 2;
     if (i4 >= hs4 || r >= rows) return;
-    const int omax = min(kn, r + 1);
+    const int omax = min(kn, r - first + 1);
     float4 bv[8];
     for (int o = 0; o < omax; o++) {
         bv[o] = ((const float4*)(base + (u64)(stage * kn + o) * hs))[i4];
@@ -128,6 +135,13 @@ extern "C" __global__ void __launch_bounds__(64) q4_df_conv4(const float* __rest
         acc.z = fminf(fmaxf(acc.z, -clip), clip); acc.w = fminf(fmaxf(acc.w, -clip), clip);
     }
     ((float4*)(y + (u64)r * hs))[i4] = acc;
+}
+
+extern "C" __global__ void __launch_bounds__(64) q4_df_conv4(const float* __restrict__ x, const float* __restrict__ d,
+                                                             const float* __restrict__ base, float* __restrict__ y,
+                                                             int hs, int kn, int gs, int stage, int rows, int add, float clip)
+{
+    df_conv4_body(x, d, base, y, hs, kn, gs, stage, rows, add, clip, 0);
 }
 
 // v[0..hd) in shared memory: the RMS norm with weight w, then the NeoX rotation of position `pos` of the first `rotary`
@@ -579,16 +593,16 @@ __device__ __forceinline__ u32 df_pair(float a, float b) { return (u32)f2h_sat(a
 #define DF_AP 64
 #endif
 #define DF_AS (2048 / DF_AP + 1)
-extern "C" __global__ void __launch_bounds__(128) q4_df_att(const float* __restrict__ qx, const float* __restrict__ kb,
+__device__ __forceinline__ void df_att_body(const float* __restrict__ qx, const float* __restrict__ kb,
     const float* __restrict__ vb, const u16* __restrict__ ck, const u16* __restrict__ cv, float* __restrict__ part_ml,
-    float* __restrict__ part_o, const int* __restrict__ meta, int li, int rows, int ks, int cap, int window, int causal, float scale)
+    float* __restrict__ part_o, int pos, int lo, int kh, int slice, int rows, int ks, int cap, int window, int causal, float scale)
 {
     // (rows a few words longer than their values: the lanes of a read then meet 32 different banks, not four or eight)
     __shared__ __align__(16) u32 sk[32][64 + 4];     // keys: a position's 128 values in pairs
     __shared__ __align__(16) u32 sv[16][128 + 8];    // values: positions 2 p and 2 p + 1 of a dimension
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
-    const int kh = blockIdx.x, slice = blockIdx.y, r0 = 2 * warp;
-    const int pos = meta[0], lo = meta[2 + li], p0 = slice == 0 ? 0 : lo + DF_AP * (slice - 1), np = slice == 0 ? rows : min(DF_AP, pos - p0);
+    const int r0 = 2 * warp;
+    const int p0 = slice == 0 ? 0 : lo + DF_AP * (slice - 1), np = slice == 0 ? rows : min(DF_AP, pos - p0);
     if (np <= 0) return;
     const uint4 none = make_uint4(0u, 0u, 0u, 0u);
     const float unit = scale * 1.44269504f;     // the scores in powers of two
@@ -714,13 +728,20 @@ extern "C" __global__ void __launch_bounds__(128) q4_df_att(const float* __restr
     }
 }
 
+extern "C" __global__ void __launch_bounds__(128) q4_df_att(const float* __restrict__ qx, const float* __restrict__ kb,
+    const float* __restrict__ vb, const u16* __restrict__ ck, const u16* __restrict__ cv, float* __restrict__ part_ml,
+    float* __restrict__ part_o, const int* __restrict__ meta, int li, int rows, int ks, int cap, int window, int causal, float scale)
+{
+    df_att_body(qx, kb, vb, ck, cv, part_ml, part_o, meta[0], meta[2 + li], blockIdx.x, blockIdx.y, rows, ks, cap, window, causal, scale);
+}
+
 // The slices of a query joined, y [rows * heads][128]: a block of 32 threads a query, a lane a float4 of it. `ks` slices were made room
 // for, those of the positions lo .. pos - 1 ran.
-extern "C" __global__ void __launch_bounds__(32) q4_df_att_sum(const float* __restrict__ part_ml, const float* __restrict__ part_o,
-                                                               float* __restrict__ y, const int* __restrict__ meta, int li, int n, int ks)
+__device__ __forceinline__ void df_att_sum_body(const float* __restrict__ part_ml, const float* __restrict__ part_o,
+                                                float* __restrict__ y, int seen, int n, int ks)
 {
     const int lane = threadIdx.x, i = blockIdx.x;
-    const int used = 1 + (meta[0] - meta[2 + li] + DF_AP - 1) / DF_AP;
+    const int used = 1 + (seen + DF_AP - 1) / DF_AP;
     PDL_PRO();
     if (i >= n) return;
     const u64 base = (u64)i * ks;
@@ -741,5 +762,109 @@ extern "C" __global__ void __launch_bounds__(32) q4_df_att_sum(const float* __re
         }
     const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
     ((float4*)y)[(u64)i * 32 + lane] = make_float4(a.x * inv, a.y * inv, a.z * inv, a.w * inv);
+}
+
+extern "C" __global__ void __launch_bounds__(32) q4_df_att_sum(const float* __restrict__ part_ml, const float* __restrict__ part_o,
+                                                               float* __restrict__ y, const int* __restrict__ meta, int li, int n, int ks)
+{
+    df_att_sum_body(part_ml, part_o, y, meta[0] - meta[2 + li], n, ks);
+}
+#endif
+
+// ---------------------------------------------------------------- the blocks of several conversations in one pass
+// (`Core::flash_joint`): the rows of all of them one after another, eight at most. What differs from one conversation to the
+// next, its rings among it, lies in tables, so the launches are the same whoever takes part.
+struct DfRowJ { int r0, pos, talk, out; };                          // a row's first one, its position; `out`: the row the head reads r-th
+struct DfWalkJ { int from, n, anchor; float draw[1 + 8]; };         // a conversation's rows of the head, and its draws (`df_walk_body`)
+struct DfPartJ { const u16* ck; const u16* cv; int pos, lo, r0, rows; };
+struct DfKeepJ { int src, pos, talk, none; };                       // a row of the taps, and whose rings it goes into
+struct DfLayJ { const float* k; const float* v; const float* w; int turn, none; };
+struct DfRingJ { u16* ck; u16* cv; };
+#define DF_TALKS 8
+
+// The blocks' rows x [rows][h]: a conversation's anchor, then the mask tokens.
+extern "C" __global__ void q4_df_fill_j(const float4* __restrict__ anchors, const float4* __restrict__ mask, float4* __restrict__ x,
+                                        const DfRowJ* __restrict__ at, int rows, int h4)
+{ PDL_PRO();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * h4) return;
+    const int r = i / h4, c = i - r * h4;
+    const DfRowJ a = at[r];
+    x[i] = a.r0 == r ? anchors[(u64)a.talk * h4 + c] : mask[(u64)(r - a.r0 - 1) * h4 + c];
+}
+
+extern "C" __global__ void __launch_bounds__(64) q4_df_conv4_j(const float* __restrict__ x, const float* __restrict__ d,
+    const float* __restrict__ base, float* __restrict__ y, int hs, int kn, int gs, int stage, int rows, int add, const DfRowJ* __restrict__ at)
+{
+    df_conv4_body(x, d, base, y, hs, kn, gs, stage, rows, add, 0.0f, at[blockIdx.y].r0);
+}
+
+extern "C" __global__ void q4_df_qk_j(float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ inv,
+                                      int heads, int hd, const DfRowJ* __restrict__ at, int rotary, float eps)
+{
+    df_qk_body(x, w, inv, heads, hd, at[blockIdx.y].pos - (int)blockIdx.y, rotary, eps);
+}
+
+// The rows the head reads, one after another.
+extern "C" __global__ void q4_df_norm4_j(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
+                                         const DfRowJ* __restrict__ at, int h, float eps)
+{
+    df_norm4_body(x, w, y, (u16*)0, h, eps, at[blockIdx.x].out);
+}
+
+// A block a conversation: the walk over its rows (`q4_df_walk_g`).
+extern "C" __global__ void q4_df_walk_j(const u32* __restrict__ rec, const float* __restrict__ hp, const u16* __restrict__ pred,
+                                        const u16* __restrict__ succ, int* __restrict__ ids, float* __restrict__ conf, u32* __restrict__ dist,
+                                        const DfWalkJ* __restrict__ walks, int k, int rank, int vocab)
+{
+    const DfWalkJ* w = walks + blockIdx.x;
+    const u64 from = w->from;
+    df_walk_body(rec + from * (2 * k + 1), hp + from * rank, pred, succ, ids + from, conf + from, w->anchor, w->n, k, rank, vocab, w->draw, dist + from * 2 * k);
+}
+
+// The taps of the rows that go into the rings, as f32: out [m][tw].
+extern "C" __global__ void q4_df_taps_j(const uint2* __restrict__ taps, float4* __restrict__ out, const DfKeepJ* __restrict__ at, int m, int tw4)
+{ PDL_PRO();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m * tw4) return;
+    const int r = i / tw4;
+    const uint2 a = taps[(u64)at[r].src * tw4 + (i - r * tw4)];
+    out[i] = make_float4(h2f((u16)a.x), h2f((u16)(a.x >> 16)), h2f((u16)a.y), h2f((u16)(a.y >> 16)));
+}
+
+// `q4_df_ctx16` of every layer and of rows of several conversations: a block a (layer, key head) and row.
+extern "C" __global__ void q4_df_ctx16_j(const DfLayJ* __restrict__ lays, const DfRingJ* __restrict__ rings, const DfKeepJ* __restrict__ at,
+                                         const float* __restrict__ inv, int kv, int hd, int cap, float eps)
+{
+    const int li = blockIdx.x / kv, g = blockIdx.x - li * kv, r = blockIdx.y;
+    const DfLayJ l = lays[li];
+    const DfKeepJ a = at[r];
+    const DfRingJ o = rings[li * DF_TALKS + a.talk];
+    PDL_PRO();
+    __shared__ float red[8];
+    __shared__ float buf[256];
+    const u64 src = ((u64)r * kv + g) * hd, dst = ((u64)g * cap + a.pos % cap) * hd;
+    const float q = df_rot(l.k + src, l.w, inv, buf, red, hd, a.pos, l.turn, eps);
+    if ((int)threadIdx.x >= hd) return;
+    o.ck[dst + threadIdx.x] = f2h_sat(q);
+    o.cv[dst + threadIdx.x] = f2h_sat(l.v[src + threadIdx.x]);
+}
+
+#if __CUDA_ARCH__ >= 800
+extern "C" __global__ void __launch_bounds__(128) q4_df_att_j(const float* __restrict__ qx, const float* __restrict__ kb,
+    const float* __restrict__ vb, float* __restrict__ part_ml, float* __restrict__ part_o, const DfPartJ* __restrict__ parts,
+    int ks, int cap, int window, float scale)
+{
+    const DfPartJ p = parts[blockIdx.x >> 1];
+    const u64 r0 = p.r0;
+    df_att_body(qx + r0 * 16 * 128, kb + r0 * 2 * 128, vb + r0 * 2 * 128, p.ck, p.cv, part_ml + r0 * 16 * ks * 2, part_o + r0 * 16 * ks * 128,
+                p.pos, p.lo, blockIdx.x & 1, blockIdx.y, p.rows, ks, cap, window, 1, scale);
+}
+
+extern "C" __global__ void __launch_bounds__(32) q4_df_att_sum_j(const float* __restrict__ part_ml, const float* __restrict__ part_o,
+    float* __restrict__ y, const DfPartJ* __restrict__ parts, const DfRowJ* __restrict__ at, int n, int ks)
+{
+    const DfPartJ p = parts[at[min((int)blockIdx.x, n - 1) >> 4].talk];
+    df_att_sum_body(part_ml, part_o, y, p.pos - p.lo, n, ks);
 }
 #endif

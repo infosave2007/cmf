@@ -9,8 +9,9 @@
 //! settles them first.
 
 use super::*;
-use crate::gpu_cuda::qwen4::talks::{MOST, NO_GRAPH, Rows, talks_asked};
-use crate::gpu_cuda::qwen4::{Dev, DraftDraw, Read, TopAsk};
+use crate::gpu_cuda::qwen4::talks::{MOST, NO_GRAPH, Rows, Want, talks_asked};
+use crate::gpu_cuda::qwen4::dflash::Drafted;
+use crate::gpu_cuda::qwen4::{Dev, DraftDraw, Penalty, Read, TopAsk};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -30,6 +31,8 @@ pub(super) struct Step {
     /// The tokens before `anchor` the n-gram tables hash.
     pub tail: Vec<u32>,
     pub ask: Option<TopAsk>,
+    /// Its penalties, where the card cuts the rows for `ask`; the drafts are the window's to add.
+    pub pen: Option<Penalty>,
     /// It draws from whole rows.
     pub whole: bool,
 }
@@ -95,10 +98,10 @@ struct Inner {
 }
 
 /// Tokens that stood and milliseconds of the common windows of one number of conversations, without the drafters' drafts
-/// `[0]` and with them `[1]`. A drafted window is longer: the drafts of its conversations are made one after another, and
-/// it has more rows. Whether the tokens that stand make up for it goes by the text and by how many share the window (an
-/// A100, essays, `q4tp`: two together 195 tok/s with drafts and 226 without, four 260 and 292), so both ways are timed, the
-/// faster one is kept, and the other tried again now and then.
+/// `[0]` and with them `[1]`. A drafted window is longer: its conversations' drafts take a pass of the drafter (one for all
+/// of them where it can, `drafts_together`), and it has more rows. Whether the tokens that stand make up for it goes by the
+/// text and by how many share the window (an A100, essays, `q4tp`: two together 195 tok/s with drafts and 226 without, four
+/// 260 and 292), so both ways are timed, the faster one is kept, and the other tried again now and then.
 #[derive(Clone, Copy, Default)]
 struct Pace {
     tokens: [f64; 2],
@@ -234,6 +237,8 @@ struct Told {
     replays: usize,
     drafted: usize,
     parts: [f64; 3],
+    /// Tokens the windows gave.
+    stood: usize,
 }
 
 static TOLD: Mutex<Option<Told>> = Mutex::new(None);
@@ -248,8 +253,8 @@ fn tell(f: impl FnOnce(&mut Told)) {
     if t.windows == 64 {
         let n = 64.0;
         eprintln!(
-            "qwen4 cuda: 64 common windows ({} with drafts): {:.1} rows of {:.1} conversations; {:.2} ms between, {:.2} inside ({:.2} before the launch, {:.2} launching, {} as a graph again: inputs {:.2}, n-gram rows {:.2}, the graph {:.2}); rows out {:.2}, draw and stream {:.2} a conversation",
-            t.drafted, t.rows as f64 / n, t.talks as f64 / n, t.gap / n, t.inside / n, t.before / n, t.launch / n, t.replays, t.parts[0] / n, t.parts[1] / n, t.parts[2] / n, t.peek / n, t.draw.1 / t.draw.0.max(1) as f64
+            "qwen4 cuda: 64 common windows ({} with drafts): {:.1} rows of {:.1} conversations, {:.2} tokens; {:.2} ms between, {:.2} inside ({:.2} before the launch, {:.2} launching, {} as a graph again: inputs {:.2}, n-gram rows {:.2}, the graph {:.2}); rows out {:.2}, draw and stream {:.2} a conversation",
+            t.drafted, t.rows as f64 / n, t.talks as f64 / n, t.stood as f64 / n, t.gap / n, t.inside / n, t.before / n, t.launch / n, t.replays, t.parts[0] / n, t.parts[1] / n, t.parts[2] / n, t.peek / n, t.draw.1 / t.draw.0.max(1) as f64
         );
         *t = Told::default();
     }
@@ -342,6 +347,7 @@ impl Card {
         let r = window(&mut dev, &marks, steps, rest, m);
         tell(|t| {
             t.windows += 1;
+            t.stood += marks.iter().map(|m| m.1).sum::<usize>();
             t.talks += talks.len();
             t.gap += gap;
             t.inside += t0.elapsed().as_secs_f64() * 1e3;
@@ -386,6 +392,52 @@ impl Card {
     }
 }
 
+/// The block drafter's drafts for all of `steps` that want them, out of one pass, where the card has one (`Dev::flash_joins`):
+/// whose they are, and what `Dev::flash_draft` gives. The others are drafted for one after another.
+fn drafts_together(dev: &mut Dev, steps: &[(usize, Step)], h: usize, embed: &dyn Fn(u32, &mut [f32])) -> Vec<(usize, Drafted)> {
+    if !dev.flash_joins() || dev.flash_behind() {
+        return Vec::new();
+    }
+    // every conversation's share of the rows as `window` counts it, were each to fill its own
+    let (mut rows, mut rest, mut wants) = (MOST, steps.len(), Vec::new());
+    for (t, s) in steps {
+        let most = (rows / rest).max(1);
+        rest -= 1;
+        if dev.pos_of(*t) != s.pos || !dev.reaches(s.pos + most, most) {
+            continue;
+        }
+        let k = if s.drafts.is_empty() { dev.flash_len().min(most - 1).min(s.budget) } else { 0 };
+        rows -= 1 + if k > 0 { k } else { s.drafts.len().min(most - 1) };
+        if k > 0 {
+            let mut emb = vec![0f32; h];
+            embed(s.anchor, &mut emb);
+            wants.push(Want { talk: *t, anchor: s.anchor, pos: s.pos, kmax: k, recent: &s.recent, draw: s.draw.as_ref(), emb });
+        }
+    }
+    if wants.len() < 2 {
+        return Vec::new();
+    }
+    let made = match dev.flash_joint(&wants) {
+        Ok(made) => made,
+        Err(e) => {
+            eprintln!("qwen4 cuda: the DFlash drafter failed ({e}); it stays off");
+            dev.flash_off();
+            return Vec::new();
+        }
+    };
+    if check_mode() == 1 {
+        // the same blocks one after another
+        for (w, j) in wants.iter().zip(&made) {
+            let (mut out, mut conf, mut dist) = (Vec::new(), Vec::new(), Vec::new());
+            let one = dev.select(w.talk).and_then(|()| dev.flash_draft(w.anchor, &w.emb, w.pos, w.kmax, w.recent, w.draw, &mut out, &mut conf, &mut dist));
+            let far = j.iter().flat_map(|j| j.1.iter().zip(&conf)).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            let ids = j.as_ref().map(|j| &j.0);
+            eprintln!("talks check: {} drafts of conversation {} at {}: alone {one:?} {out:?}, together {ids:?}, shares {far:.4} apart at most", w.kmax, w.talk, w.pos);
+        }
+    }
+    wants.iter().map(|w| w.talk).zip(made).filter_map(|(t, d)| Some((t, d?))).collect()
+}
+
 /// The marks of the window before, then one window of `steps`. `rest`: the block drafter has no part in it.
 fn window(dev: &mut Dev, marks: &[(usize, usize)], steps: Vec<(usize, Step)>, rest: bool, m: &Model) -> Result<Vec<(usize, Said)>, String> {
     let t0 = Instant::now();
@@ -403,6 +455,7 @@ fn window(dev: &mut Dev, marks: &[(usize, usize)], steps: Vec<(usize, Step)>, re
     };
     let (mut said, mut go): (Vec<(usize, Said)>, Vec<(usize, Step, Vec<u32>)>) = (Vec::new(), Vec::new());
     let (mut rows, mut rest, mut from) = (MOST, steps.len(), Vec::new());
+    let mut ready = drafts_together(dev, &steps, h, &embed);
     for (t, mut s) in steps {
         let most = (rows / rest).max(1);
         rest -= 1;
@@ -413,7 +466,11 @@ fn window(dev: &mut Dev, marks: &[(usize, usize)], steps: Vec<(usize, Step)>, re
         s.drafts.truncate(most - 1);
         let (mut drawn, mut by_head) = (Vec::new(), false);
         let kflash = dev.flash_len().min(most - 1).min(s.budget);
-        if s.drafts.is_empty() && kflash > 0 && !dev.flash_behind() {
+        if let Some(i) = ready.iter().position(|r| r.0 == t) {
+            let (mut out, conf, dist) = ready.swap_remove(i).1;
+            out.truncate(flash_keep(&conf));
+            (s.drafts, drawn) = (out, dist);
+        } else if s.drafts.is_empty() && kflash > 0 && !dev.flash_behind() {
             dev.select(t)?;
             let (mut row, mut conf, mut out) = (vec![0f32; h], Vec::new(), Vec::new());
             embed(s.anchor, &mut row);
@@ -451,6 +508,9 @@ fn window(dev: &mut Dev, marks: &[(usize, usize)], steps: Vec<(usize, Step)>, re
             continue;
         }
         let ids: Vec<u32> = std::iter::once(s.anchor).chain(s.drafts.iter().copied()).collect();
+        if let Some(p) = &mut s.pen {
+            p.held.clone_from(&s.drafts);
+        }
         rows -= ids.len();
         go.push((t, s, ids));
         from.push((drawn, by_head));
@@ -469,7 +529,7 @@ fn window(dev: &mut Dev, marks: &[(usize, usize)], steps: Vec<(usize, Step)>, re
     for (row, &id) in emb.chunks_exact_mut(h).zip(go.iter().flat_map(|g| &g.2)) {
         embed(id, row);
     }
-    let parts: Vec<Rows> = go.iter().map(|(t, s, ids)| Rows { talk: *t, pos0: s.pos, n: ids.len(), ask: s.ask, whole: s.whole }).collect();
+    let parts: Vec<Rows> = go.iter().map(|(t, s, ids)| Rows { talk: *t, pos0: s.pos, n: ids.len(), ask: s.ask, pen: s.pen.as_ref(), whole: s.whole }).collect();
     let ple = |li: usize| -> Vec<Vec<f32>> {
         if no_ple {
             return Vec::new();
@@ -542,7 +602,7 @@ fn check(dev: &mut Dev, m: &Model, go: &[(usize, Step, Vec<u32>)], emb: &[f32], 
         dev.select(*t)?;
         let ple = |li: usize| ple_rows_of(m.layers, m.cfg, &s.tail, own, m.pool, Some(li)).into_iter().nth(li).unwrap_or_default();
         let mut alone = Vec::new();
-        dev.rows_ahead(false, None);
+        dev.rows_ahead(false, None, None);
         let mut ids = ids[row0..row0 + own.len()].to_vec();
         if check_mode() == 2 {
             let off: Vec<f32> = emb[row0 * h..(row0 + own.len()) * h].iter().enumerate().map(|(i, v)| if i % 3 == 0 { v * (1.0 + 2.4e-7) } else { *v }).collect();
@@ -551,7 +611,7 @@ fn check(dev: &mut Dev, m: &Model, go: &[(usize, Step, Vec<u32>)], emb: &[f32], 
                 rows[row0 + r] = dev.window_row(r, &mut buf)?.to_vec();
             }
             dev.drop_window();
-            dev.rows_ahead(false, None);
+            dev.rows_ahead(false, None, None);
         }
         dev.spec(m.layers, &emb[row0 * h..(row0 + own.len()) * h], &ple, s.pos, &mut alone)?;
         for r in 0..own.len() {

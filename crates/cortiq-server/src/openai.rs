@@ -2220,9 +2220,11 @@ pub(crate) async fn prepare_chat(
             // 6 without it). Nor in place of a system prompt the template
             // writes itself when there is none: CherryPit-1.2's identity
             // prompt went, and "Who are you?" came back as "a MiniCPM
-            // series model".
+            // series model". Nor where the template says it itself: under
+            // the directive Qwen4-35B-A3B dated the French Revolution to
+            // 1989, and without it to 1789.
             eprintln!("[serve] thinking={:?}", req.thinking());
-            if !minimax_m3 && req.thinking() == Some(false) && req.effective_tools().is_none() {
+            if !minimax_m3 && req.thinking() == Some(false) && req.effective_tools().is_none() && !state.tokenizer.template_says_thinking_off() {
                 let has_system = msgs.iter().any(|m| m["role"] == "system");
                 let directive = "Answer directly and concisely. Do NOT reason, think step-by-step, or explain your process. Output ONLY the final answer.";
                 if has_system {

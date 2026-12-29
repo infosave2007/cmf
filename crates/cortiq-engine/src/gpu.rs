@@ -427,10 +427,12 @@ pub fn counts_as_placement_weight(model: &CmfModel, name: &str) -> bool {
 
 /// Weight bytes the placement heuristics budget for `model`: the trunk's
 /// payload on a genome file ([`counts_as_placement_weight`]), the whole
-/// mapped file otherwise (the historical measure).
+/// mapped file otherwise (the historical measure) but for the tables no card takes.
 pub fn placement_weight_bytes(model: &CmfModel) -> u64 {
     if model.header.genome.is_none() {
-        return model.primary_bytes().len() as u64;
+        // the n-gram tables of a Qwen4 stack stay in the host's memory: a card holds the rest
+        let host: u64 = model.tensors.iter().filter(|t| t.name.contains(".ngram_embedding.shard_")).map(|t| t.nbytes).sum();
+        return (model.primary_bytes().len() as u64).saturating_sub(host);
     }
     model
         .tensors
@@ -1754,6 +1756,20 @@ pub fn pinned_device() -> Option<usize> {
 /// on card 1 does not finish on card 0.
 pub fn set_current_device(i: usize) {
     CUR_DEV.with(|c| c.set(Some(i)));
+}
+
+/// Every card holds a whole copy of the model (`serve --gpus N`).
+static COPIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Say so, before the first pipeline runs: from then on a thread's stack lies on the card the thread is pinned to and on no
+/// other (a server pins its threads without copies too, all of them to the default card, whatever cards the stack lies on).
+pub fn set_copies(on: bool) {
+    COPIES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The card this thread's copy of the model lies on; None where the cards hold no copies.
+pub fn copy_device() -> Option<usize> {
+    pinned_device().filter(|_| COPIES.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Run `f` with this thread pinned to `dev`, restoring the previous pin.

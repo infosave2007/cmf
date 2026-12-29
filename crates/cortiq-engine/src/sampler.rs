@@ -1292,16 +1292,13 @@ pub enum Row<'a> {
 }
 
 /// Whether the draws of `config` need of a row only what [`Row::Top`] holds: a real temperature with a top-k or a
-/// nucleus, and no penalty that changes the values with the text.
+/// nucleus. Its penalties change the values with the text: they have to be on the row before it is cut.
 pub fn cuts_rows(config: &SamplerConfig) -> bool {
-    config.repetition_penalty == 1.0
-        && config.presence_penalty == 0.0
-        && config.temperature >= 1e-2
-        && (sparse_ok(config) || nucleus_sparse_ok(config, usize::MAX))
+    config.temperature >= 1e-2 && (sparse_ok(config) || nucleus_sparse_ok(config, usize::MAX))
 }
 
 /// The draw of [`sample_with_scratch_pool`], or beside a draft that of [`sample_beside`], from a row's largest values
-/// ([`Row::Top`]). `None`, and nothing drawn: the cut of `config` lies deeper than they reach.
+/// ([`Row::Top`]), the penalties of `config` already on them. `None`, and nothing drawn: the cut of `config` lies deeper than they reach.
 pub fn sample_top(
     cand: &mut Vec<(u32, f32)>,
     lmax: f32,
@@ -1867,6 +1864,36 @@ mod tests {
             }
         }
         assert!(near > 100 && far > 0, "{near} drawn, {far} given back");
+    }
+
+    /// The same with penalties: put on the row before its largest values are taken, they need no text at the draw.
+    #[test]
+    fn a_draw_from_a_penalized_rows_values_is_the_draw_from_the_row() {
+        use super::*;
+        let mut rng = SplitMix64::new(5);
+        for round in 0..40u64 {
+            let row: Vec<f32> = (0..20_000).map(|_| (rng.next_f32().max(1e-9).ln() * -8.0).sqrt() * 2.0 - 3.0).collect();
+            let mut by_size: Vec<u32> = (0..row.len() as u32).collect();
+            by_size.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]));
+            // the text: the largest, one twice, a few others
+            let text: Vec<u32> = by_size[..3].iter().copied().chain([by_size[1], 9, 4_000, 19_999]).collect();
+            let cfg = SamplerConfig {
+                temperature: 0.7,
+                top_k: 40,
+                repetition_penalty: [1.1, 1.0, 1.3][round as usize % 3],
+                presence_penalty: [0.0, 0.8][round as usize % 2],
+                ..Default::default()
+            };
+            let mut on = row.clone();
+            apply_penalties(&mut on, &cfg, &text, &mut SamplerScratch::default());
+            let lmax = on.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum = on.iter().map(|&v| ((v - lmax) as f64 / 0.7).exp()).sum::<f64>() as f32;
+            let mut cand: Vec<(u32, f32)> = on.iter().enumerate().filter(|c| *c.1 >= lmax - 8.0 * 0.7).map(|(i, &v)| (i as u32, v)).collect();
+            let (mut a, mut b) = (SplitMix64::new(round), SplitMix64::new(round));
+            let got = sample_top(&mut cand, lmax, sum, &cfg, None, &mut a, &mut SamplerScratch::default());
+            let want = sample_with_scratch_pool(&row, &cfg, &text, &mut b, &mut SamplerScratch::default(), None);
+            assert_eq!(got, Some(want), "round {round} {cfg:?}");
+        }
     }
 
     #[test]
