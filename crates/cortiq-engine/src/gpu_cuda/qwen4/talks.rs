@@ -62,6 +62,20 @@ struct Open {
     row0: usize,
     n: usize,
     pos0: usize,
+    /// Its rows are in the block drafter's rings already (`Core::flash_keep_joint`).
+    kept: bool,
+}
+
+/// What a conversation asks of a common pass of the block drafter (`Dev::flash_joint`): up to `kmax` drafts after `anchor`,
+/// the token at `pos`, whose embedding row is `emb`; `recent` and `draw` as in `Dev::flash_draft`.
+pub(crate) struct Want<'a> {
+    pub talk: usize,
+    pub anchor: u32,
+    pub pos: usize,
+    pub kmax: usize,
+    pub recent: &'a [u32],
+    pub draw: Option<&'a DraftDraw>,
+    pub emb: Vec<f32>,
 }
 
 /// The conversations of a card's run of layers.
@@ -95,6 +109,11 @@ pub(super) struct Talks {
 /// Common windows kept as graphs: the states of four conversations trade places one by one, so the same rows come in up to
 /// sixteen arrangements. `CMF_QWEN_TALKS_GRAPH=0`: none.
 const JOINT_GRAPHS: usize = 24;
+
+fn joint_graphs_most() -> usize {
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("CMF_QWEN_TALKS_GRAPHS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(JOINT_GRAPHS).max(1))
+}
 
 /// The layers a window's graph is cut before. A graph starts only when the whole of it has been handed over, some
 /// 9 us a layer, the card idle: with all 40 in one graph it waited 330 us a window (an A100, four conversations). The first
@@ -144,7 +163,7 @@ impl Talks {
             self.seen.remove(i);
             return (None, true);
         }
-        if self.seen.len() >= 4 * JOINT_GRAPHS {
+        if self.seen.len() >= 4 * joint_graphs_most() {
             self.seen.pop_front();
         }
         self.seen.push_back(mark);
@@ -325,11 +344,13 @@ impl Talks {
 /// One conversation's rows of a joint window: `n` from position `pos0` on, and what its draws ask of them. `whole`: it draws
 /// from whole rows.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Rows {
+pub(crate) struct Rows<'a> {
     pub talk: usize,
     pub pos0: usize,
     pub n: usize,
     pub ask: Option<TopAsk>,
+    /// The penalties its draws put on the rows, where `ask` names a cut.
+    pub pen: Option<&'a Penalty>,
     pub whole: bool,
 }
 
@@ -420,7 +441,8 @@ impl Seg {
         }
         let Self { k, layers: lws, head, lm, arena, pos, mtp, l0, flash, tap_rx, rows_pin, rows_top, ids_pin, head_ev, done_ev, launch_ms, talks, ple_slot, ple_stride, .. } = self;
         // (the taps of a stack over several cards lie on all of them: the drafter's rings then have a gap here)
-        let flash = flash.as_ref().filter(|_| *l0 == 0 && tap_rx.is_empty());
+        let mut drafter = flash.as_mut().filter(|_| *l0 == 0 && tap_rx.is_empty());
+        let flash = drafter.as_deref();
         let t0 = Instant::now();
         let k = &*k;
         let (d, s, c, q) = (&k.d, &k.s, k.c, k.q);
@@ -434,7 +456,7 @@ impl Seg {
             if p.n == 0 || p.talk >= talks.count() || open.iter().any(|o| o.talk == p.talk) || talks.pos_of(p.talk, *pos) != p.pos0 {
                 return Err(format!("qwen4 cuda: {} rows of conversation {} at {} in a joint window", p.n, p.talk, p.pos0));
             }
-            open.push(Open { talk: p.talk, row0, n: p.n, pos0: p.pos0 });
+            open.push(Open { talk: p.talk, row0, n: p.n, pos0: p.pos0, kept: false });
             row0 += p.n;
         }
         let long: Vec<Option<usize>> = parts.iter().map(|p| if p.pos0 + p.n < (d.keep + 1) * d.cr { None } else { k.qsa_long(p.pos0 + p.n, p.n) }).collect();
@@ -646,7 +668,7 @@ impl Seg {
             if let Some(cap) = cap {
                 let g = cap.end()?;
                 unsafe { cs::cuGraphLaunch(g.0, c.stream) }.result().map_err(derr)?;
-                if talks.graphs.len() >= JOINT_GRAPHS {
+                if talks.graphs.len() >= joint_graphs_most() {
                     talks.graphs.remove(0);
                 }
                 made.push(g);
@@ -667,12 +689,14 @@ impl Seg {
             }
             if let Some(rt) = rows_top.as_mut() {
                 rt.tag += 1;
+                let of: Vec<_> = parts.iter().zip(&open).map(|(p, o)| (o.row0, o.n, p.pen.filter(|_| p.ask.is_some()))).collect();
+                let (rows, best) = k.rows_drawn(rt, n, &of)?;
                 let bytes = std::mem::size_of::<TopRow>();
                 for (p, o) in parts.iter().zip(&open) {
                     let Some(ask) = p.ask else { continue };
                     let (t, [b0, b1, b2, b3]) = (ask.temperature, ask.bar);
                     go!(c, q.rows_top, (TOP_PARTS as u32, o.n as u32), 256;
-                        s.out.ptr + (o.row0 * d.vocab * 4) as u64, s.ids.ptr + (o.row0 * 4) as u64, rt.dev.ptr + (o.row0 * bytes) as u64,
+                        rows + (o.row0 * d.vocab * 4) as u64, best + (o.row0 * 4) as u64, rt.dev.ptr + (o.row0 * bytes) as u64,
                         d.vocab as i32, 1.0f32 / t, rt.deep * t, 30.0f32 * t, rt.tag, b0, b1, b2, b3);
                     rt.asks[o.row0..o.row0 + o.n].fill(Some(ask));
                 }
@@ -721,6 +745,21 @@ impl Seg {
             unsafe { cu::memcpy_dtod_async(hyper.ptr, s.hyper.ptr, n * d.w * 4, c.stream) }.map_err(derr)?;
             unsafe { cu::memcpy_dtod_async(emb.ptr, s.emb.ptr, n * d.h * 4, c.stream) }.map_err(derr)?;
         }
+        // where the conversations draft, the rows' keys and values go into the drafter's rings while the host draws from the
+        // rows: those of a refused draft are written over before anything reads them (`Seg::settle_part` moves the end back)
+        if n > open.len()
+            && let (Some(f), Some(taps)) = (drafter.as_deref_mut().filter(|f| f.joins()), &talks.taps)
+        {
+            let mut rows = Vec::with_capacity(open.len());
+            for o in &mut open {
+                let rings = if o.talk == talks.cur { f.take(o.pos0, o.n) } else { talks.all[o.talk].flash.as_mut().and_then(|r| r.take(o.pos0, o.n)) };
+                if let Some(rings) = rings {
+                    o.kept = true;
+                    rows.push(dflash::Kept { row0: o.row0, pos0: o.pos0, n: o.n, rings });
+                }
+            }
+            k.flash_keep_joint(f, taps.ptr, &rows)?;
+        }
         k.lap(9)?;
         unsafe { cu::event::synchronize(*head_ev) }.map_err(derr)?;
         ids.clear();
@@ -732,11 +771,25 @@ impl Seg {
         Ok(())
     }
 
+    /// None of the rows `o` stands: the drafter's rings end where they did.
+    fn unkeep(&mut self, o: &Open) {
+        if o.talk == self.talks.cur {
+            if let Some(f) = &mut self.flash {
+                f.stand(o.pos0);
+            }
+        } else if let Some(r) = &mut self.talks.all[o.talk].flash {
+            r.stand(o.pos0);
+        }
+    }
+
     /// Keep the first `m` rows of conversation `t` in the joint window; 0: none, its state is as it was.
     pub(super) fn settle_part(&mut self, t: usize, m: usize) -> Res<()> {
         let i = self.talks.open.iter().position(|o| o.talk == t).ok_or("qwen4 cuda: no rows of this conversation to settle")?;
         let o = self.talks.open.remove(i);
         if m == 0 {
+            if o.kept {
+                self.unkeep(&o);
+            }
             return Ok(());
         }
         self.select(t);
@@ -760,7 +813,8 @@ impl Seg {
                 unsafe { cu::memcpy_dtod_async(to, from + (o.row0 * row) as u64, m * row, c.stream) }.map_err(derr)?;
             }
         }
-        if self.l0 == 0
+        if !o.kept
+            && self.l0 == 0
             && self.tap_rx.is_empty()
             && let (Some(f), Some(keep)) = (&mut self.flash, &self.talks.taps)
         {
@@ -855,6 +909,46 @@ impl Dev {
         }
         self.pos = self.last().pos;
         Ok(())
+    }
+
+    /// Whether the blocks of several conversations go in one pass of the drafter.
+    pub(crate) fn flash_joins(&self) -> bool {
+        self.last().flash.as_ref().is_some_and(|f| f.joins())
+    }
+
+    /// What `flash_draft` gives each of these conversations, out of one pass of the drafter: eight rows together at most, an
+    /// anchor's and `kmax` drafts' each. None: its rings do not reach its position.
+    pub(crate) fn flash_joint(&mut self, wants: &[Want]) -> Res<Vec<Option<dflash::Drafted>>> {
+        let (mut blocks, mut embs, mut has) = (Vec::new(), Vec::new(), Vec::new());
+        for w in wants {
+            self.select(w.talk)?;
+            let Seg { k, flash, lm, pos, .. } = self.last_mut();
+            let block = match (flash.as_mut(), lm.as_ref()) {
+                (Some(f), Some(lm)) if *pos == w.pos => super::super::on_card(k.c, || {
+                    let _st = k.c.st.lock().unwrap();
+                    k.c.current()?;
+                    k.flash_block(f, lm, w.anchor, w.pos, w.kmax, w.recent, w.draw)
+                })?,
+                _ => None,
+            };
+            has.push(block.is_some());
+            if let Some(b) = block {
+                blocks.push(b);
+                embs.extend_from_slice(&w.emb);
+            }
+        }
+        let mut made = Vec::new();
+        if !blocks.is_empty() {
+            let Seg { k, flash, lm, .. } = self.last_mut();
+            let (f, lm) = flash.as_mut().zip(lm.as_ref()).ok_or("qwen4 cuda: no drafter on the last card")?;
+            made = super::super::on_card(k.c, || {
+                let _st = k.c.st.lock().unwrap();
+                k.c.current()?;
+                k.flash_joint(f, lm, &blocks, &embs)
+            })?;
+        }
+        let mut made = made.into_iter();
+        Ok(has.into_iter().map(|h| if h { made.next() } else { None }).collect())
     }
 
     /// One window of several conversations (`Seg::run_joint`) through the cards in order; `ids`: every row's most likely token.

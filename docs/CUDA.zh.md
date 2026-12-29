@@ -688,6 +688,24 @@ Agent-Venus-35BA3B `q8_2f`（56.5 GB），文件旁有草稿头和 DFlash 2 草�
   106.9 / 106.8 / 106.7。共同计算只在划算时使用草稿（`CMF_QWEN_TALKS_PACE`）：四个 JSON 表格同时生成合计 488 tok/s，四个 Python 模块 460。
 - 按八行窗口计算的困惑度，10 230 个 token：`q4tp` 13.311 → 13.294，`nvfp4` 13.265 → 13.318（舍入差异；权重与格式不变）。
 
+### 两张 RTX 4090 上的 Qwen4-35B-A3B
+
+两张 24 GB 的 RTX 4090（AMD EPYC 7543，25 个核心），`cortiq serve qwen4-35b-a3b-q4tp.cmf --gpus 2`：每张显卡一份完整模型，每份最多同时回答四个对话，
+n-gram 表在内存中只放一份（11.4 GB）。使用 DFlash 2 草稿模型（`CMF_DFLASH_ANY_TRUNK=1`），模型自带的采样设置，重复惩罚 1.1，输入约 3 393 个 token，输出 256 个；
+数值为全部回答 token 除以整组用时（含读取提示词）：
+
+| 合计 tok/s | 0.9.79，切分到两张卡 | 0.9.80，每卡一份 | 首个词 |
+|---|---:|---:|---:|
+| 1 个请求 | 164 | **198** | 0.28 s |
+| 2 个请求 | 201 | **391** | 0.28–0.32 s |
+| 4 个请求 | 270 | **529** | 0.28–0.6 s |
+
+- `--gpus N` 只计算真正放到显卡上的部分：n-gram 表留在内存中，因此 31.4 GB 的 `q4tp` 文件在 24 GB 显卡上是每卡一份，而不是切分。
+- 一次共同计算中所有对话的草稿由草稿模型一次算出（`CMF_QWEN_DFLASH_JOINT=0`：逐个计算）。
+- 重复惩罚与存在惩罚由显卡施加，随后只传回最可能的几个 token；以前每行要传回 1 MB。
+- 解码步的张量核心内核在 RTX 40 上也默认开启。对 40 920 个 token 逐个比较开启与关闭 `CMF_QWEN_MV_TC` 的损失：+0.0006 ± 0.0012，看不出差别。
+- 在 24 GB 显卡上提示词的行也会提前送到显卡，专家以 64 字节为单位读取权重：3 393 个 token 用 0.28 s。
+
 ### 带图片的 Qwen4-35B-A3B
 
 Qwen4-35B-A3B 通过其视觉编码器读取图片：一个 27 个块、0.45 B 参数的 ViT，单独存放在模型旁边的文件中：
@@ -1199,7 +1217,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=92 CMF_
 | `CMF_LOGLIK_KEEP=0` | `cortiq loglik` 的显卡打分（CUDA 和 wgpu，全注意力模型）在每个请求之后释放 K/V 行；默认情况下，同一上下文的下一个答案选项只在前一个选项留在显卡上的行之上运行自己的 token（分数与重新运行逐位一致，在 ARC/MMLU 上快 2.1–2.3 倍） |
 | `CMF_QWEN_LAT_MV2_I8=1`、`CMF_QWEN_MV_INT8=1` | 小矩阵向量乘的 int8 版本（前者用于 V100，后者任何显卡），默认关闭：在 V100 上各使解码最多快 3 %，logits 偏离 f32 参考更远 |
 | `CMF_QWEN_HC_Q8`、`CMF_QWEN_Q2_DP4A`、`CMF_QWEN_CUDA_GRAPH`（`=0\|1`） | 超连接以 q8_2f 存放；q2tp 的 gate/up 内核以 int8 输入和 `__dp4a` 运行；一步的启动以 CUDA 图重放。Qwen4-35B-A3B 默认开启（在 L4 上实测），该系列其余模型默认关闭 |
-| `CMF_QWEN_MV_TC`、`CMF_QWEN_EXP_TC`、`CMF_QWEN_HC_TC`（`=0\|1`）、`CMF_QWEN_EXP_TC_TILES` | 生成窗口的 q8_2f 矩阵向量乘（TF32/FP16）、NVFP4 专家（BF16/FP16）与 hyper-connection 混合（TF32）在张量核心上运行；对 Blackwell 上的 Qwen4-35B-A3B 默认开启，第一项与第三项在 A100 与 RTX 30（compute capability 8.0 与 8.6）上也默认开启，第一项在 V100 上也默认开启。见 [16 GB 显卡上的 Qwen4-35B-A3B](#16-gb-显卡上的-qwen4-35b-a3b) |
+| `CMF_QWEN_MV_TC`、`CMF_QWEN_EXP_TC`、`CMF_QWEN_HC_TC`（`=0\|1`）、`CMF_QWEN_EXP_TC_TILES` | 生成窗口的 q8_2f 矩阵向量乘（TF32/FP16）、NVFP4 专家（BF16/FP16）与 hyper-connection 混合（TF32）在张量核心上运行；对 Blackwell 上的 Qwen4-35B-A3B 默认开启，第一项与第三项在 A100、RTX 30 与 RTX 40（compute capability 8.0、8.6 与 8.9）上也默认开启，第一项在 V100 上也默认开启。见 [16 GB 显卡上的 Qwen4-35B-A3B](#16-gb-显卡上的-qwen4-35b-a3b) |
 | `CMF_QWEN_VISION=路径`、`CMF_QWEN_IMAGE_MAX_PIXELS=N`、`CMF_QWEN_VISION_KEEP=0\|1` | Qwen4-35B-A3B 图片：另一个视觉文件（为空则关闭图片）、缩放后图片的最大像素数（默认 1 048 576）、图片之后视觉塔是否留在显卡上（默认：专家池未让出空间且另有 4 GiB 空闲时保留）。[带图片的 Qwen4-35B-A3B](#带图片的-qwen4-35b-a3b) |
 | `CMF_QWEN_ELASTIC=0`、`CMF_CUDA_CARD_MB=<n>`、`CMF_QWEN_ZC_SWAPS=1` | 专家池保持大小不变；按 n MiB 的显卡规划显存；带窗口间换入的零拷贝 |
 | `CMF_QWEN_HOLD_ALL=0` | 专家区以主模型的专家数为上限、按使用填充，每层在主机上路由，与以前相同；默认在显卡有空间时容纳主模型和草稿头的全部专家 |
@@ -1214,13 +1232,14 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=92 CMF_
 | `CMF_QWEN_PROMPT_FP4=0\|1\|2` | 提示词块的 NVFP4 专家：输入为 f16（0），或在 FP4 张量核心上以一项或两项表示。默认 2 |
 | `CMF_QWEN_QSA_UNION=0`、`CMF_QWEN_SCAN_TC=0`、`CMF_QWEN_SCAN_B=0`、`CMF_QWEN_HC_UF=0` | 提示词：稠密注意力；f32 的 delta 规则，或每步一个 token；超连接的折叠改为单独的 GEMM 和启动 |
 | `CMF_QWEN_CUDA_CHUNK=N` | 该模型每块的提示词行数（`CMF_CUDA_BATCH` 对其无效）：72 GB 及以上 14336，36 GB 及以上 8192，以下 4096，26 GB 以下按层优先提示词为 2048（否则 1024） |
-| `CMF_QWEN_AHEAD=0`、`CMF_QWEN_QSA_AMPLE=0` | 单卡且显存充裕时：提示词一块的行在该块开始时才准备并发送，而不是在显卡计算上一块时；注意力缓存随上下文增长，而不是一开始就按整个窗口分配 |
+| `CMF_QWEN_AHEAD=0`、`CMF_QWEN_QSA_AMPLE=0` | 单卡装下全部专家时（`q4tp` 需 24 GB）：提示词一块的行在该块开始时才准备并发送，而不是在显卡计算上一块时；显存另有富余时：注意力缓存随上下文增长，而不是一开始就按整个窗口分配 |
 | `CMF_QWEN_LATE=0`、`CMF_QWEN_GROUP_DEV=0`、`CMF_QWEN_IDX2=0` | 提示词：每层的两半之后各写一次超连接状态；由主机对一块的专家分组；索引块用排序而非直方图选出 |
 | `CMF_QWEN_HEAD_SCAN=0\|1` | Qwen4-35B-A3B：草稿的词先由词表头的 2 比特扫描查找，再对最好的 64 行完整重算。草稿的校验仍读取整个词表头。Blackwell 上默认 1 |
 | `CMF_QWEN_DRAFT_DRAW=P` | 不带 seed 的 Qwen4 采样轮次以请求温度的 P 倍抽取 DFlash 块的草稿，并在校验时予以修正，因此回答的分布不变。默认 0.4；0：始终取最可能的草稿 |
-| `CMF_QWEN_ROWS_TOP=0` | 采样轮次从显卡取回词表的整行，而不是截断线以上的部分和该行之和。分布相同 |
-| `CMF_QWEN_QSA_WIN=0`、`CMF_QWEN_QSA_LONG=0`、`CMF_QWEN_HC2=0`、`CMF_QWEN_EXP_ALL=0`、`CMF_QWEN_ROUTE2=0` | 解码窗口的注意力逐行计算；超过 2 051 个位置时不在录制的图中执行；窗口的超连接、专家与路由沿用 0.9.73 的启动方式。后三项在 Blackwell 上默认开启，`CMF_QWEN_HC2` 与 `CMF_QWEN_ROUTE2` 在 A100 与 RTX 30（compute capability 8.0 与 8.6）上也默认开启 |
-| `CMF_QWEN_ASK`（`=0\|1`） | 内核先请求一个块的权重，再准备其输入（q8_2f 矩阵向量乘、解码窗口的专家），并以更少的指令解包提示词分块的专家；答案不变。需要 compute capability 8.0 或更高；对 A100 上的 Qwen4-35B-A3B 默认开启，其他显卡用 `=1` 开启 |
+| `CMF_QWEN_ROWS_TOP=0` | 采样轮次从显卡取回词表的整行，而不是截断线以上的部分和该行之和。重复惩罚与存在惩罚也由显卡施加。分布相同 |
+| `CMF_QWEN_QSA_WIN=0`、`CMF_QWEN_QSA_LONG=0`、`CMF_QWEN_HC2=0`、`CMF_QWEN_EXP_ALL=0`、`CMF_QWEN_ROUTE2=0` | 解码窗口的注意力逐行计算；超过 2 051 个位置时不在录制的图中执行；窗口的超连接、专家与路由沿用 0.9.73 的启动方式。后三项在 Blackwell 上默认开启，`CMF_QWEN_HC2` 与 `CMF_QWEN_ROUTE2` 在 A100、RTX 30 与 RTX 40（compute capability 8.0、8.6 与 8.9）上也默认开启 |
+| `CMF_QWEN_MV_LO`（`=0\|1`） | `CMF_QWEN_MV_TC` 的每个输入拆成两个 TF32 数（舍入值与余量）：一次乘法的误差从 3e-4 降到 3e-6，用时不变。RTX 40 上默认 1 |
+| `CMF_QWEN_ASK`（`=0\|1`） | 内核先请求一个块的权重，再准备其输入（q8_2f 矩阵向量乘、解码窗口的专家），并以更少的指令解包提示词分块的专家；答案不变。需要 compute capability 8.0 或更高；对 A100 与 RTX 40 上的 Qwen4-35B-A3B 默认开启，其他显卡用 `=1` 开启 |
 | `CMF_QWEN_GROUP_DEV=0` | 提示词分块的行重新由主机按专家分组。默认情况下，只要显卡装下全部专家，就由显卡自行分组，适用于所有量化 |
 | `CMF_QWEN_DFLASH_KEEP=P` | 仅由 DFlash 文件起草时（见 `CMF_DFLASH_PICK`），DFlash 一轮只保留成立概率不低于该值的草稿。默认 0.4；显卡装不下全部专家且未设置该变量时，每轮按已测得的时间保留划算的草稿数 |
 | `CMF_DFLASH_PICK=auto\|dflash\|mtp` | Qwen4-35B-A3B 每轮由谁起草：`auto` 在每轮之前选择 DFlash 块或 MTP 头：单位时间内预计产出更多 token 的一方。DFlash 块的一轮保留的草稿数以在本机上值得一行校验为限，MTP 头的一轮按 `CMF_QWEN_DRAFT_KEEP` 决定。两者的开销以及 MTP 头草稿的成立情况都在回答过程中测得，因此相同的 seed 不一定逐字重现同一回答。在单张 RTX 30 上，以及在 V100 或单张 Blackwell 上且显卡装得下整个文件时，默认 `auto`，否则只用 DFlash 文件；`CMF_DFLASH=1` 同样表示只用 DFlash 文件 |
@@ -1268,7 +1287,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=92 CMF_
 | `CMF_GLM_PROFILE=<路径>` | GLM-5.4 的路由器选择每个专家的频率：每行为“层 专家 次数”，含专家的层从 0 编号，草稿层在最后。默认是文件旁的 `<model>.profile`；最常用的专家先放到显卡上 |
 | `CMF_GLM_SLOTS=N` | 显卡上给 GLM-5.4 专家的位置：最多 N 个，默认能放多少放多少 |
 | `CMF_GLM_MOVES=N` | 同时送往显卡的 GLM-5.4 专家数：每一步之后，未命中的专家取代较冷的专家。CUDA 上默认 12；0 保持最初的放置 |
-| `CMF_QWEN_TALKS=N`, `CMF_QWEN_TALKS_GRAPH=0`, `CMF_QWEN_TALKS_FORK=0`, `CMF_QWEN_TALKS_PACE=0`, `CMF_QWEN_TALKS_LOG=1` | Qwen4-35B-A3B 同时回答的对话数（最多 8），每个对话在显卡上有自己的状态；各对话的下一批 token 由同一次计算得出，最多 8 行。默认 1，`cortiq serve` 设为自己的槽位数。`GRAPH=0`：共同计算不录制为 CUDA 图；`FORK=0`：图中没有并行分支；`LOG=1`：每 64 次计算打印一行耗时。`PACE=0`：共同计算只要能用草稿就用；默认对每种对话数分别计时两种方式，保留较快的一种，并不时重试另一种 |
+| `CMF_QWEN_TALKS=N`, `CMF_QWEN_TALKS_GRAPH=0`, `CMF_QWEN_TALKS_FORK=0`, `CMF_QWEN_TALKS_PACE=0`, `CMF_QWEN_TALKS_LOG=1`, `CMF_QWEN_DFLASH_JOINT=0` | Qwen4-35B-A3B 同时回答的对话数（最多 8），每个对话在显卡上有自己的状态；各对话的下一批 token 由同一次计算得出，最多 8 行。默认 1，`cortiq serve` 设为自己的槽位数。`GRAPH=0`：共同计算不录制为 CUDA 图；`FORK=0`：图中没有并行分支；`LOG=1`：每 64 次计算打印一行耗时。`DFLASH_JOINT=0`：草稿逐个对话计算。`PACE=0`：共同计算只要能用草稿就用；默认对每种对话数分别计时两种方式，保留较快的一种，并不时重试另一种 |
 | `CMF_QWEN_TUBE_ARENA=0` | Qwen4-35B-A3B 的 8 位专家在显卡上按单独的矩阵存放。默认情况下 A100 把它们放在其他量化格式所用的共用区中；若单独存放后放不下各对话的状态，其他显卡也这样做；`=1`：所有显卡 |
 | `CMF_QWEN_PROMPT_AHEAD=0` | 显卡放不下全部专家时的 Qwen4-35B-A3B：某一层的专家只在路由已知之后才调入，不提前调入可能用到的专家 |
 | `CMF_GLM_TALKS=N` | GLM-5.4 同时回答的对话数（最多 8），每个对话在显卡上有自己的缓存；各对话的下一个 token 由同一次计算得出。默认 1，`cortiq serve` 设为自己的槽位数 |

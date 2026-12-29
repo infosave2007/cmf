@@ -2214,6 +2214,21 @@ impl Tokenizer {
         matches!((alone, behind), (Ok(a), Ok(b)) if a.len() > b.len())
     }
 
+    /// Whether the chat template tells the model in words, ahead of the user's turn, that it is not to reason (Qwen4's
+    /// "Reasoning effort is set to off."): what it writes there changes with the thinking switch. Such a model needs no
+    /// directive of the caller's beside it. False when the template only closes an empty think block, or fails to render.
+    pub fn template_says_thinking_off(&self) -> bool {
+        let Some(tpl) = self.chat_template.as_ref() else {
+            return false;
+        };
+        let user = [serde_json::json!({"role": "user", "content": "\u{1}"})];
+        let ahead = |on: bool| {
+            let text = self.render_template_json(tpl, &user, None, Some(on), None).ok()?;
+            text.split_once('\u{1}').map(|t| t.0.to_owned())
+        };
+        matches!((ahead(true), ahead(false)), (Some(a), Some(b)) if a != b)
+    }
+
     fn render_template_json(
         &self,
         tpl: &str,
@@ -3168,6 +3183,19 @@ mod tests {
         assert!(!tok.template_has_default_system());
         tok.chat_template = None;
         assert!(!tok.template_has_default_system());
+    }
+
+    #[test]
+    fn a_template_that_says_thinking_is_off_is_detected() {
+        let turns = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n\
+                     {% if enable_thinking is defined and not enable_thinking %}<think></think>{% endif %}";
+        let mut tok = Tokenizer::byte_level();
+        tok.chat_template = Some(turns.to_string());
+        assert!(!tok.template_says_thinking_off());
+        tok.chat_template = Some(format!("<|im_start|>system\nReasoning effort is set to {{{{ 'high' if enable_thinking else 'off' }}}}.<|im_end|>\n{turns}"));
+        assert!(tok.template_says_thinking_off());
+        tok.chat_template = None;
+        assert!(!tok.template_says_thinking_off());
     }
 
     #[test]

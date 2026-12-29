@@ -26,6 +26,11 @@ const WIN_SLICES: usize = TAP_ROWS / 32 + 1;
 const ATT_SLICES: usize = TAP_ROWS / 64 + 1;
 /// Rows whose taps wait while the block rests (`Flash::rest`).
 const LATE_ROWS: usize = 64;
+/// Where the walks and the rings lie in `Joint::tab` after its rows (`DfRowJ` of 16 bytes, `DfWalkJ` of 48, `DfPartJ` of 32),
+/// and the layers and the rings in `Joint::keep` after its own (`DfKeepJ` of 16, `DfLayJ` of 32, `DfRingJ` of 16).
+const TAB_WALKS: usize = SMALL_ROWS * 16;
+const TAB_PARTS: usize = TAB_WALKS + SMALL_ROWS * 48;
+const KEEP_LAYS: usize = SMALL_ROWS * 16;
 
 struct Lay {
     /// The norms before the halves; None where a mix of the hyper state stands there (`BehindW`).
@@ -139,7 +144,40 @@ pub(super) struct Flash {
     graphs: HashMap<(usize, usize, head::Ids), Graph>,
     keep_meta: Buf,
     keep_graphs: HashMap<usize, Graph>,
+    joint: Option<Joint>,
 }
+
+/// What a pass over the blocks of several conversations has beside the scratch of one (`Core::flash_joint`): the tables its
+/// kernels read, whose words are all that tells the conversations apart, so a graph is one for all of them.
+struct Joint {
+    tab: Buf,
+    keep: Buf,
+    anchors: Buf,
+    graphs: HashMap<(usize, usize, usize, head::Ids), Graph>,
+    keep_graphs: HashMap<usize, Graph>,
+}
+
+/// A conversation's block in such a pass: `k` drafts after `anchor` at `pos`, its rings and the first position of each.
+pub(super) struct Block {
+    anchor: u32,
+    pos: usize,
+    k: usize,
+    ids: head::Ids,
+    draw: Option<DraftDraw>,
+    rings: Vec<(u64, u64)>,
+    los: Vec<usize>,
+}
+
+/// Rows of a common window whose keys and values go into a conversation's rings: `n` from row `row0` and position `pos0` on.
+pub(super) struct Kept {
+    pub(super) row0: usize,
+    pub(super) pos0: usize,
+    pub(super) n: usize,
+    pub(super) rings: Vec<(u64, u64)>,
+}
+
+/// A block's drafts, their shares, and what each was drawn from.
+pub(crate) type Drafted = (Vec<u32>, Vec<f32>, Vec<crate::sampler::Sparse>);
 
 /// Local tap staging on an earlier card in a multi-GPU stack (`CMF_QWEN_MULTI_DFLASH=1`).
 pub(super) struct TapRelay {
@@ -190,7 +228,50 @@ pub(super) struct Rings {
     keep_graphs: HashMap<usize, Graph>,
 }
 
+/// The rows that end at `pos0 + n` join the positions `from .. to` of a ring, or start it anew after a gap.
+fn joined(from: &mut usize, to: &mut usize, pos0: usize, n: usize) {
+    if from == to || pos0 > *to || pos0 < *from {
+        *from = pos0;
+    }
+    *to = pos0 + n;
+}
+
+impl Rings {
+    /// Whether the rows of a window at `pos0` may go into the rings with the others' (`Core::flash_keep_joint`): the rings, and
+    /// from here on they hold them.
+    pub(super) fn take(&mut self, pos0: usize, n: usize) -> Option<Vec<(u64, u64)>> {
+        if self.rest || self.late_n > 0 {
+            return None;
+        }
+        joined(&mut self.from, &mut self.to, pos0, n);
+        Some(self.kv.iter().map(|(k, v)| (k.ptr, v.ptr)).collect())
+    }
+
+    /// The rows that stand end at `pos`.
+    pub(super) fn stand(&mut self, pos: usize) {
+        self.to = self.to.min(pos);
+    }
+}
+
 impl Flash {
+    /// See [`Rings::take`], for the rings the drafter has in hand.
+    pub(super) fn take(&mut self, pos0: usize, n: usize) -> Option<Vec<(u64, u64)>> {
+        if self.rest || self.late_n > 0 {
+            return None;
+        }
+        joined(&mut self.from, &mut self.to, pos0, n);
+        Some(self.rings())
+    }
+
+    fn rings(&self) -> Vec<(u64, u64)> {
+        self.layers.iter().map(|l| (l.ck.ptr, l.cv.ptr)).collect()
+    }
+
+    /// Whether the blocks of several conversations go in one pass here (`CMF_QWEN_DFLASH_JOINT=0`: one after another).
+    pub(super) fn joins(&self) -> bool {
+        self.joint.is_some()
+    }
+
     /// The place of the rings the drafter has in hand.
     pub(super) fn hollow(&self) -> Rings {
         let none = || Buf { ptr: 0, bytes: 0, owned: false, slab: None };
@@ -394,6 +475,17 @@ impl Build {
             graphs: HashMap::new(),
             keep_meta: self.buf(4)?,
             keep_graphs: HashMap::new(),
+            joint: if att && g.causal && g.conv_group.is_multiple_of(4) && hs.is_multiple_of(4) && tw.is_multiple_of(64) && env_default_on("CMF_QWEN_DFLASH_JOINT") {
+                Some(Joint {
+                    tab: self.buf(TAB_PARTS + g.layers * n * 32)?,
+                    keep: self.buf(KEEP_LAYS + g.layers * (32 + n * 16))?,
+                    anchors: self.buf(n * hs * 4)?,
+                    graphs: HashMap::new(),
+                    keep_graphs: HashMap::new(),
+                })
+            } else {
+                None
+            },
             layers,
         };
         eprintln!(
@@ -710,13 +802,18 @@ impl Core {
     }
 
     /// The drafter's kernel sequence for `flash_draft`. With `g_mode`, reads `pos`, `anchor`, and `lo[li]` from
-    /// `f.meta` so the launches capture and replay unchanged as a CUDA graph.
+    /// `f.meta` so the launches capture and replay unchanged as a CUDA graph. `joint`: the blocks of so many conversations
+    /// after one another, `rows` and `k` of them together, as the tables of `Flash::joint` say.
     #[allow(clippy::too_many_arguments)]
-    fn flash_draft_body(&self, f: &Flash, lm: &DevMat, pos: usize, anchor: u32, rows: usize, k: usize, ids: head::Ids, sm_strides: &[(usize, usize)], g_mode: bool) -> Res<()> {
+    fn flash_draft_body(&self, f: &Flash, lm: &DevMat, pos: usize, anchor: u32, rows: usize, k: usize, ids: head::Ids, sm_strides: &[(usize, usize)], g_mode: bool, joint: Option<(&Joint, usize)>) -> Res<()> {
         let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
         let (h, hd, conv) = (d.h, f.hd, 2 * f.kn * (d.h / f.gs));
         let (qd, kd) = (f.nh * hd, f.kv * hd);
-        unsafe { cu::memcpy_dtod_async(f.h.ptr + (h * 4) as u64, f.mask.ptr, (rows - 1) * h * 4, c.stream) }.map_err(derr)?;
+        if let Some((j, _)) = joint {
+            go!(c, q.df_fill_j, (blocks(rows * h / 4), 1), 256; j.anchors.ptr, f.mask.ptr, f.h.ptr, j.tab.ptr, rows as i32, (h / 4) as i32);
+        } else {
+            unsafe { cu::memcpy_dtod_async(f.h.ptr + (h * 4) as u64, f.mask.ptr, (rows - 1) * h * 4, c.stream) }.map_err(derr)?;
+        }
         let scale = (hd as f32).powf(-0.5);
         let conv4 = h.is_multiple_of(4) && f.gs.is_multiple_of(4) && f.kn <= 8;
         // x = norm(h), then the row convolution before a half
@@ -725,7 +822,10 @@ impl Core {
             self.flash_norm(f, rows, f.h.ptr, norm, f.x.ptr, 0)?;
             self.mvb(&[SOp::mat(proj, f.dyn_.ptr)], f.x.ptr, h, h, rows)?;
             debug_assert_eq!(proj.rows, conv);
-            if conv4 {
+            if let Some((j, _)) = joint {
+                go!(c, q.df_conv4_j, ((h / 4).div_ceil(64) as u32, rows as u32), 64;
+                    f.x.ptr, f.dyn_.ptr, base.ptr, f.xc.ptr, h as i32, f.kn as i32, f.gs as i32, 0i32, rows as i32, 0i32, j.tab.ptr);
+            } else if conv4 {
                 go!(c, q.df_conv4, ((h / 4).div_ceil(64) as u32, rows as u32), 64;
                     f.x.ptr, f.dyn_.ptr, base.ptr, f.xc.ptr, h as i32, f.kn as i32, f.gs as i32, 0i32, rows as i32, 0i32, 0.0f32);
             } else {
@@ -736,7 +836,10 @@ impl Core {
         };
         // and after it, onto the residual stream
         let post = |base: &Buf| -> Res<()> {
-            if conv4 {
+            if let Some((j, _)) = joint {
+                go!(c, q.df_conv4_j, ((h / 4).div_ceil(64) as u32, rows as u32), 64;
+                    f.blk.ptr, f.dyn_.ptr, base.ptr, f.h.ptr, h as i32, f.kn as i32, f.gs as i32, 1i32, rows as i32, 1i32, j.tab.ptr);
+            } else if conv4 {
                 go!(c, q.df_conv4, ((h / 4).div_ceil(64) as u32, rows as u32), 64;
                     f.blk.ptr, f.dyn_.ptr, base.ptr, f.h.ptr, h as i32, f.kn as i32, f.gs as i32, 1i32, rows as i32, 1i32, 0.0f32);
             } else {
@@ -750,13 +853,22 @@ impl Core {
             let (kw, vw) = l.k.mv().zip(l.v.mv()).ok_or("qwen4 cuda: a DFlash projection out of its file form")?;
             self.mvb(&[SOp::mat(&l.q, f.qx.ptr), SOp::mat(kw, f.kx.ptr), SOp::mat(vw, f.vx.ptr)], f.xc.ptr, h, h, rows)?;
             for (x, w, heads) in [(f.qx.ptr, l.q_norm.ptr, f.nh), (f.kx.ptr, l.k_norm.ptr, f.kv)] {
-                if g_mode {
+                if let Some((j, _)) = joint {
+                    go!(c, q.df_qk_j, (heads as u32, rows as u32), hd; x, w, f.inv.ptr, heads as i32, hd as i32, j.tab.ptr, l.turn as i32, f.eps);
+                } else if g_mode {
                     go!(c, q.df_qk_g, (heads as u32, rows as u32), hd; x, w, f.inv.ptr, heads as i32, hd as i32, f.meta.ptr, l.turn as i32, f.eps);
                 } else {
                     go!(c, q.df_qk, (heads as u32, rows as u32), hd; x, w, f.inv.ptr, heads as i32, hd as i32, pos as i32, l.turn as i32, f.eps);
                 }
             }
-            if let (Some((ml, o)), Some([att, join])) = (&f.parts, q.sm.df_att) {
+            if let (Some((j, talks)), Some((ml, o)), Some([att, join])) = (joint, &f.parts, q.sm.df_att_j) {
+                let of = j.tab.ptr + (TAB_PARTS + li * SMALL_ROWS * 32) as u64;
+                go!(c, att, ((talks * f.kv) as u32, ATT_SLICES as u32), 128;
+                    f.qx.ptr, f.kx.ptr, f.vx.ptr, ml.ptr, o.ptr, of, ATT_SLICES as i32, f.cap as i32, l.window as i32, scale);
+                go!(c, join, ((rows * f.nh) as u32, 1), 32; ml.ptr, o.ptr, f.y.ptr, of, j.tab.ptr, (rows * f.nh) as i32, ATT_SLICES as i32);
+            } else if joint.is_some() {
+                return Err("qwen4 cuda: no attention kernel for the blocks of several conversations".into());
+            } else if let (Some((ml, o)), Some([att, join])) = (&f.parts, q.sm.df_att) {
                 go!(c, att, (f.kv as u32, ATT_SLICES as u32), 128;
                     f.qx.ptr, f.kx.ptr, f.vx.ptr, l.ck.ptr, l.cv.ptr, ml.ptr, o.ptr, f.meta.ptr, li as i32, rows as i32,
                     ATT_SLICES as i32, f.cap as i32, l.window as i32, f.causal as i32, scale);
@@ -834,7 +946,11 @@ impl Core {
         }
         // the rows after the anchor: the target's head, their top candidates, the selector's walk
         let norm = f.norm.as_ref().ok_or("qwen4 cuda: a DFlash block without its last norm")?;
-        self.flash_norm(f, k, f.h.ptr + (h * 4) as u64, norm, f.x.ptr, 0)?;
+        if let Some((j, _)) = joint {
+            go!(c, q.df_norm4_j, (k as u32, 1), h.div_ceil(4).next_multiple_of(32); f.h.ptr, norm.ptr, f.x.ptr, j.tab.ptr, h as i32, f.eps);
+        } else {
+            self.flash_norm(f, k, f.h.ptr + (h * 4) as u64, norm, f.x.ptr, 0)?;
+        }
         let scanned = lm.kind == 7 && self.head_best(lm, f.x.ptr, h, k, ids, f.top, f.rec.ptr)?;
         let vocab = ids.plain(d.vocab);
         if scanned {
@@ -857,7 +973,11 @@ impl Core {
             go!(c, q.tk_merge, (k as u32, 1), 256; f.cand.ptr, f.ms.ptr, f.rec.ptr, TK_PARTS as i32, f.top as i32);
         }
         let cp = f.res.ptr + (SMALL_ROWS * 4) as u64;
-        if g_mode {
+        if let Some((j, talks)) = joint {
+            go!(c, q.df_walk_j, (talks as u32, 1), 512;
+                f.rec.ptr, f.hp.ptr, f.pred.ptr, f.succ.ptr, f.res.ptr, cp, f.res.ptr + (2 * SMALL_ROWS * 4) as u64, j.tab.ptr + TAB_WALKS as u64,
+                f.top as i32, f.rank as i32, d.vocab as i32);
+        } else if g_mode {
             go!(c, q.df_walk_g, (1u32, 1), 512;
                 f.rec.ptr, f.hp.ptr, f.pred.ptr, f.succ.ptr, f.res.ptr, cp, f.meta.ptr, k as i32, f.top as i32, f.rank as i32, d.vocab as i32,
                 (2 + f.layers.len()) as i32, f.res.ptr + (2 * SMALL_ROWS * 4) as u64);
@@ -865,6 +985,172 @@ impl Core {
             go!(c, q.df_walk, (1u32, 1), 512;
                 f.rec.ptr, f.hp.ptr, f.pred.ptr, f.succ.ptr, f.res.ptr, cp, anchor as i32, k as i32, f.top as i32, f.rank as i32, d.vocab as i32);
         }
+        Ok(())
+    }
+
+    /// The ids a block chooses among after the tokens `recent`: the MTP head's rule (`CMF_QWEN_DFLASH_VOCAB_MUL=2`: twice its
+    /// prefix).
+    fn flash_ids(&self, lm: &DevMat, recent: &[u32]) -> head::Ids {
+        static MUL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let mul = *MUL.get_or_init(|| {
+            std::env::var("CMF_QWEN_DFLASH_VOCAB_MUL")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&v| v == 1 || v == 2)
+                .unwrap_or(1)
+        });
+        let vocab = self.d.vocab;
+        let mut ids = if lm.kind == 7 { self.draft_ids(recent) } else { head::Ids { rows: vocab, jump: 0 } };
+        if ids.jump == 0 {
+            ids.rows = (mul * ids.rows).min(vocab);
+        }
+        ids
+    }
+
+    /// The block of the conversation whose rings the drafter has in hand, for a pass with others' (`flash_joint`); None where
+    /// they do not reach `pos` or there is nothing to draft.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn flash_block(&self, f: &mut Flash, lm: &DevMat, anchor: u32, pos: usize, kmax: usize, recent: &[u32], draw: Option<&DraftDraw>) -> Res<Option<Block>> {
+        let k = kmax.min(f.block - 1);
+        if k == 0 || lm.kind != 7 || f.joint.is_none() || f.to != pos || f.from >= pos {
+            return Ok(None);
+        }
+        self.flash_late(f)?;
+        let los = f.layers.iter().map(|l| f.from.max((pos + 1).saturating_sub(l.window))).collect();
+        Ok(Some(Block { anchor, pos, k, ids: self.flash_ids(lm, recent), draw: draw.copied(), rings: f.rings(), los }))
+    }
+
+    /// The drafts of several conversations' blocks out of one pass, eight rows together at most. `embs`: the anchors'
+    /// embedding rows one after another.
+    pub(super) fn flash_joint(&self, f: &mut Flash, lm: &DevMat, of: &[Block], embs: &[f32]) -> Res<Vec<Drafted>> {
+        let (d, c) = (&self.d, self.c);
+        let k: usize = of.iter().map(|b| b.k).sum();
+        let (rows, talks) = (k + of.len(), of.len());
+        if talks == 0 || rows > SMALL_ROWS || embs.len() != talks * d.h {
+            return Err(format!("qwen4 cuda: a drafter's pass of {rows} rows for {talks} conversations"));
+        }
+        // the ids all of them choose among
+        let ids = of.iter().skip(1).fold(of[0].ids, |a, b| match (a, b.ids) {
+            (a, b) if a == b => a,
+            (a, b) if a.jump == 0 && b.jump == 0 => head::Ids { rows: a.rows.max(b.rows), jump: 0 },
+            _ => head::Ids { rows: d.vocab, jump: 0 },
+        });
+        let j = f.joint.as_ref().ok_or("qwen4 cuda: no common pass for this drafter")?;
+        // the tables, 32-bit words: a row's first one, position, conversation; the row the head reads
+        let mut tab = vec![0u32; (TAB_PARTS + f.layers.len() * SMALL_ROWS * 32) / 4];
+        let (mut r0, mut from) = (0, 0);
+        for (t, b) in of.iter().enumerate() {
+            for r in 0..=b.k {
+                tab[4 * (r0 + r)..][..3].copy_from_slice(&[r0 as u32, (b.pos + r) as u32, t as u32]);
+            }
+            for r in 0..b.k {
+                tab[4 * (from + r) + 3] = (r0 + 1 + r) as u32;
+            }
+            let w = &mut tab[TAB_WALKS / 4 + 12 * t..][..12];
+            w[..3].copy_from_slice(&[from as u32, b.k as u32, b.anchor]);
+            if let Some(draw) = &b.draw {
+                w[3] = draw.sharp.to_bits();
+                w[4..].iter_mut().zip(draw.at).for_each(|(w, a)| *w = a.to_bits());
+            }
+            for (li, (&(ck, cv), &lo)) in b.rings.iter().zip(&b.los).enumerate() {
+                let p = &mut tab[(TAB_PARTS + (li * SMALL_ROWS + t) * 32) / 4..][..8];
+                p.copy_from_slice(&[ck as u32, (ck >> 32) as u32, cv as u32, (cv >> 32) as u32, b.pos as u32, lo as u32, r0 as u32, b.k as u32 + 1]);
+            }
+            r0 += b.k + 1;
+            from += b.k;
+        }
+        self.put_pin(j.tab.ptr, &tab)?;
+        self.put_pin(j.anchors.ptr, embs)?;
+        let key = (rows, talks, k, ids);
+        if !(dflash_graph_on() && graph_on()) || crate::gpu_cuda::KT_ON.load(Ordering::Relaxed) {
+            self.flash_draft_body(f, lm, 0, 0, rows, k, ids, &[], true, Some((j, talks)))?;
+        } else if let Some(g) = j.graphs.get(&key) {
+            unsafe { cs::cuGraphLaunch(g.0, c.stream) }.result().map_err(derr)?;
+        } else {
+            let cap = CaptureGuard::begin(c.stream)?;
+            self.flash_draft_body(f, lm, 0, 0, rows, k, ids, &[], true, Some((j, talks)))?;
+            let g = cap.end()?;
+            unsafe { cs::cuGraphLaunch(g.0, c.stream) }.result().map_err(derr)?;
+            if let Some(j) = f.joint.as_mut() {
+                j.graphs.insert(key, g);
+            }
+        }
+        let (mut out, mut conf, mut dist) = (Vec::new(), Vec::new(), Vec::new());
+        self.flash_read(f, k, of.iter().any(|b| b.draw.is_some()), &mut out, &mut conf, &mut dist)?;
+        let mut from = 0;
+        Ok(of
+            .iter()
+            .map(|b| {
+                let at = from..from + b.k;
+                from += b.k;
+                (out[at.clone()].to_vec(), conf[at.clone()].to_vec(), if b.draw.is_some() { dist[at].to_vec() } else { Vec::new() })
+            })
+            .collect())
+    }
+
+    /// The rows `of` a common window, whose taps lie in `taps`, into the rings of their conversations (`flash_keep`) in one pass.
+    pub(super) fn flash_keep_joint(&self, f: &mut Flash, taps: u64, of: &[Kept]) -> Res<()> {
+        let c = self.c;
+        let (m, layers, kd) = (of.iter().map(|o| o.n).sum::<usize>(), f.layers.len(), f.kv * f.hd);
+        if m == 0 {
+            return Ok(());
+        }
+        let j = f.joint.as_ref().ok_or("qwen4 cuda: no common pass for this drafter")?;
+        if m > SMALL_ROWS {
+            return Err(format!("qwen4 cuda: {m} rows for the drafter's rings at once"));
+        }
+        let mut tab = vec![0u32; (KEEP_LAYS + layers * (32 + SMALL_ROWS * 16)) / 4];
+        let mut r = 0;
+        for (t, o) in of.iter().enumerate() {
+            for i in 0..o.n {
+                tab[4 * r..][..3].copy_from_slice(&[(o.row0 + i) as u32, (o.pos0 + i) as u32, t as u32]);
+                r += 1;
+            }
+            for (li, &(ck, cv)) in o.rings.iter().enumerate() {
+                tab[(KEEP_LAYS + layers * 32 + (li * SMALL_ROWS + t) * 16) / 4..][..4].copy_from_slice(&[ck as u32, (ck >> 32) as u32, cv as u32, (cv >> 32) as u32]);
+            }
+        }
+        let at_of = |i: usize| f.kvt.ptr + (i * SMALL_ROWS * kd * 4) as u64;
+        for (li, l) in f.layers.iter().enumerate() {
+            let (k, v, w) = (at_of(2 * li), at_of(2 * li + 1), l.k_norm.ptr);
+            tab[(KEEP_LAYS + li * 32) / 4..][..7].copy_from_slice(&[k as u32, (k >> 32) as u32, v as u32, (v >> 32) as u32, w as u32, (w >> 32) as u32, l.turn as u32]);
+        }
+        self.put_pin(j.keep.ptr, &tab)?;
+        if !(dflash_graph_on() && graph_on()) || crate::gpu_cuda::KT_ON.load(Ordering::Relaxed) {
+            return self.flash_keep_joint_body(f, j, taps, m);
+        }
+        // (the taps of common windows lie in one place, so the count of rows is all a graph goes by)
+        if let Some(g) = j.keep_graphs.get(&m) {
+            return unsafe { cs::cuGraphLaunch(g.0, c.stream) }.result().map_err(derr);
+        }
+        let cap = CaptureGuard::begin(c.stream)?;
+        self.flash_keep_joint_body(f, j, taps, m)?;
+        let g = cap.end()?;
+        unsafe { cs::cuGraphLaunch(g.0, c.stream) }.result().map_err(derr)?;
+        if let Some(j) = f.joint.as_mut() {
+            j.keep_graphs.insert(m, g);
+        }
+        Ok(())
+    }
+
+    fn flash_keep_joint_body(&self, f: &Flash, j: &Joint, taps: u64, m: usize) -> Res<()> {
+        let (d, c, q) = (&self.d, self.c, self.q);
+        let (h, kd, layers) = (d.h, f.kv * f.hd, f.layers.len());
+        let fc = f.fc.mv().ok_or("qwen4 cuda: DFlash fc out of its file form")?;
+        go!(c, q.df_taps_j, (blocks(m * f.tw / 4), 1), 256; taps, f.taps_f.ptr, j.keep.ptr, m as i32, (f.tw / 4) as i32);
+        self.mvb(&[SOp::mat(fc, f.t.ptr)], f.taps_f.ptr, f.tw, f.tw, m)?;
+        self.flash_norm(f, m, f.t.ptr, &f.hidden_norm, f.tn.ptr, 0)?;
+        let mut ops: Vec<SOp> = Vec::with_capacity(2 * layers);
+        for (li, l) in f.layers.iter().enumerate() {
+            for (i, w) in [&l.k, &l.v].into_iter().enumerate() {
+                ops.push(SOp::mat(w.mv().ok_or("qwen4 cuda: a DFlash projection out of its file form")?, f.kvt.ptr + ((2 * li + i) * SMALL_ROWS * kd * 4) as u64));
+            }
+        }
+        for part in ops.chunks(5) {
+            self.mvb(part, f.tn.ptr, h, h, m)?;
+        }
+        go!(c, q.df_ctx16_j, ((layers * f.kv) as u32, m as u32), f.hd;
+            j.keep.ptr + KEEP_LAYS as u64, j.keep.ptr + (KEEP_LAYS + layers * 32) as u64, j.keep.ptr, f.inv.ptr, f.kv as i32, f.hd as i32, f.cap as i32, f.eps);
         Ok(())
     }
 
@@ -886,7 +1172,7 @@ impl Core {
         conf: &mut Vec<f32>,
         dist: &mut Vec<crate::sampler::Sparse>,
     ) -> Res<bool> {
-        let (d, c) = (&self.d, self.c);
+        let c = self.c;
         out.clear();
         conf.clear();
         dist.clear();
@@ -897,20 +1183,7 @@ impl Core {
         self.flash_late(f)?;
         // a causal block's rows do not see the ones after them: only those asked for run
         let rows = if f.causal { k + 1 } else { f.block };
-        // the ids the draft chooses among: the MTP head's rule, twice its prefix by default (or 1x via
-        // `CMF_QWEN_DFLASH_VOCAB_MUL=1`)
-        static MUL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let mul = *MUL.get_or_init(|| {
-            std::env::var("CMF_QWEN_DFLASH_VOCAB_MUL")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .filter(|&v| v == 1 || v == 2)
-                .unwrap_or(1)
-        });
-        let mut ids = if lm.kind == 7 { self.draft_ids(recent) } else { head::Ids { rows: d.vocab, jump: 0 } };
-        if ids.jump == 0 {
-            ids.rows = (mul * ids.rows).min(d.vocab);
-        }
+        let ids = self.flash_ids(lm, recent);
 
         let mut sm_strides = Vec::with_capacity(f.layers.len());
         let mut max_smem = 0usize;
@@ -948,13 +1221,13 @@ impl Core {
                 unsafe { cs::cuGraphLaunch(g.0, c.stream) }.result().map_err(derr)?;
             } else {
                 let cap = CaptureGuard::begin(c.stream)?;
-                self.flash_draft_body(f, lm, pos, anchor, rows, k, ids, &sm_strides, true)?;
+                self.flash_draft_body(f, lm, pos, anchor, rows, k, ids, &sm_strides, true, None)?;
                 let g = cap.end()?;
                 unsafe { cs::cuGraphLaunch(g.0, c.stream) }.result().map_err(derr)?;
                 f.graphs.insert(key, g);
             }
         } else {
-            self.flash_draft_body(f, lm, pos, anchor, rows, k, ids, &sm_strides, false)?;
+            self.flash_draft_body(f, lm, pos, anchor, rows, k, ids, &sm_strides, false, None)?;
         }
         self.flash_read(f, k, draw.is_some() && use_graph, out, conf, dist)?;
         Ok(true)

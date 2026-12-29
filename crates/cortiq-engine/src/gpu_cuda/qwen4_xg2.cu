@@ -6,6 +6,8 @@
 // pair of f16 in three operations, XG2_TG tiles of inputs go between two branches, and weights and inputs share one
 // cp.async pipeline of XG2_ST stages with one barrier a group. A chunk of 3,100 rows, us a layer (A100): q4tp gate and up
 // 1481 -> 1057, q2tp 1302 -> 1022, their down 961 -> 682.
+// On an RTX 4090 the weights held it up: 16 bytes a row and group were 256 requests of a cache line each. There a copy takes
+// XG2_WG groups of a row, XG2_WS such buffers: gate and up of 1,704 rows 945 -> 700 us a layer (q4tp), 1040 -> 800 (nvfp4).
 #ifndef XG2_NW
 #define XG2_NW 8
 #endif
@@ -14,6 +16,16 @@
 #endif
 #ifndef XG2_ST
 #define XG2_ST 3
+#endif
+#ifndef XG2_WG
+#if __CUDA_ARCH__ == 890
+#define XG2_WG 4
+#else
+#define XG2_WG 1
+#endif
+#endif
+#ifndef XG2_WS
+#define XG2_WS 2
 #endif
 #if __CUDA_ARCH__ >= 800
 __device__ __forceinline__ u32 xg_prmt(u32 a, u32 b, u32 sel) {
@@ -63,13 +75,13 @@ template <int GB>
 __device__ __forceinline__ void xg_run2(float (&acc)[2][8][4], float (&rs)[2][2], const u8* m0, const u8* m1, int r0, int WR, int TB,
                                         int rows, int K, const u16* __restrict__ x, const int* __restrict__ ridx, int off, int cnt)
 {
-    constexpr int NW = XG2_NW, R = 32 * NW, ST = XG2_ST, NX = NW >= 8 ? 1 : 2, WW = GB == 8 ? 8 : 4;
+    constexpr int NW = XG2_NW, R = 32 * NW, ST = XG2_ST, NX = NW >= 8 ? 1 : 2, WG = GB == 4 || GB == 5 ? XG2_WG : 1, WS = WG > 1 ? XG2_WS : ST, WW = GB == 8 ? 8 : 4 * WG;
     extern __shared__ __align__(16) u8 dyn[];
     typedef u16 XRow[64][XG_ROW];
     typedef u32 WRow[R][WW];
     XRow* xs = (XRow*)dyn;
     WRow* ws = (WRow*)(xs + ST);
-    float* scs = (float*)(ws + ST);          // [ST][R]: a row's rung (or its pair of f16 scales) of a staged group
+    float* scs = (float*)(ws + WS);          // [ST][R]: a row's rung (or its pair of f16 scales) of a staged group
     float* lad = scs + ST * R;               // [R][XG_LP]
     u32* cs = (u32*)(GB == 5 || GB == 8 ? lad : lad + R * XG_LP);        // the rows' code bytes, scales, or the columns' scales
     constexpr int CW = GB == 5 ? 32 : 10;
@@ -95,12 +107,25 @@ __device__ __forceinline__ void xg_run2(float (&acc)[2][8][4], float (&rs)[2][2]
         }
         // q2tp: two groups in one copy
         if (GB == 2) { if (!(g & 1)) xg_cp16(ws[(g >> 1) % ST][tid], wrow + (u64)g * 8, true); }
-        else xg_cp16(ws[buf][tid], wrow + (u64)g * wb, true);
+        else if (WG == 1) xg_cp16(ws[buf][tid], wrow + (u64)g * wb, true);
         if (GB == 8) xg_cp16(ws[buf][tid] + 4, wrow + (u64)g * wb + 16, true);
+    };
+    // WG groups of the rows' weights from g on, a buffer ahead of those in use: WG lanes side by side read one row's, so that
+    // a copy of a warp touches 32 / WG lines of the cache and not 32
+    const u8* wsrc[WG];
+#pragma unroll
+    for (int i = 0; i < WG; i++) {
+        const int q = (tid + R * i) / WG, b = q / (16 * NW);
+        wsrc[i] = (b ? m1 : m0) + (u64)(r0 + ((q >> 4) - b * NW) * WR + b * TB + (q & 15)) * gpr * wb + (tid % WG) * wb;
+    }
+    auto wide = [&](int g) {
+#pragma unroll
+        for (int i = 0; i < WG; i++) if (g + tid % WG < gpr) xg_cp16(ws[g / WG % WS][(tid + R * i) / WG] + 4 * (tid % WG), wsrc[i] + (u64)g * wb, true);
     };
 #pragma unroll
     for (int s = 0; s < ST - 1; s++) {
         if (s < gpr) stage(s);
+        if (WG > 1) wide(s * WG);
         xg_commit();
     }
     if (GB == 8) {
@@ -171,6 +196,7 @@ __device__ __forceinline__ void xg_run2(float (&acc)[2][8][4], float (&rs)[2][2]
         __syncthreads();
         // the buffer of group g - 1 is free: every thread is past it
         if (g + ST - 1 < gpr) { stage(g + ST - 1); rung(g + ST - 1); }
+        if (WG > 1 && g % WG == 0 && g + (WS - 1) * WG < gpr && (WS > 2 || g > 0)) wide(g + (WS - 1) * WG);
         xg_commit();
         // A[b][4 h + ..]: k16 half h, rows gid and gid + 8 at columns 2 tig, 2 tig + 1, then both 8 columns on
         u32 A[2][8];
@@ -195,7 +221,7 @@ __device__ __forceinline__ void xg_run2(float (&acc)[2][8][4], float (&rs)[2][2]
                     A[b][4 + e] = xg_two(v1, k, 0u); A[b][6 + e] = xg_two(v1, k, 0x0202u);
                     sc[b][e] = scs[buf * R + q];
                 } else {
-                    const uint4 w = *(const uint4*)ws[buf][q];
+                    const uint4 w = *(const uint4*)(WG > 1 ? ws[g / WG % WS][q] + 4 * (g % WG) : ws[buf][q]);
                     if (GB == 4) {
                         A[b][e] = xg_two(w.x, k, 0u); A[b][2 + e] = xg_two(w.y, k, 0u);
                         A[b][4 + e] = xg_two(w.z, k, 0u); A[b][6 + e] = xg_two(w.w, k, 0u);

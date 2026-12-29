@@ -4070,6 +4070,11 @@ __device__ __forceinline__ u32 tf32_rna(float v) {
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(v));
     return r;
 }
+// What rounding `v` to `r = tf32_rna(v)` left, as TF32 itself: r and it together hold 22 of the 24 bits of v (MV_LO).
+__device__ __forceinline__ u32 tf32_lo(float v, u32 r) { return tf32_rna(v - __uint_as_float(r)); }
+#ifndef MV_LO
+#define MV_LO 0
+#endif
 __device__ __forceinline__ void mma_tf32(float* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -4170,7 +4175,7 @@ __device__ __forceinline__ void mvh_q8(const MvJob& jb, int bx, const float* __r
     const uint4* Wb = (const uint4*)(jb.w + (size_t)min(rb, last) * cols + 16 * t);
     const float4* cp = (const float4*)((const float*)jb.aux1 + 16 * t);
     const float4* xp = (const float4*)(x + (size_t)min(g, NB - 1) * xstride + 16 * t);
-    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f}, cl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     // MH_D steps of weights in flight; the first ones go out before the wait for the kernels before this one
     uint4 wa[MH_D], wb[MH_D];
 #pragma unroll
@@ -4206,14 +4211,17 @@ __device__ __forceinline__ void mvh_q8(const MvJob& jb, int bx, const float* __r
                     wb[d] = __ldcs(Wb + 4 * (s + MH_D));
                 }
 #pragma unroll
-                for (int j = 0; j < 8; j++)
-                    mma_tf32(c, __float_as_uint(fa[2 * j]), __float_as_uint(fb[2 * j]), __float_as_uint(fa[2 * j + 1]),
-                             __float_as_uint(fb[2 * j + 1]), tf32_rna(xb[2 * j]), tf32_rna(xb[2 * j + 1]));
+                for (int j = 0; j < 8; j++) {
+                    const u32 a0 = __float_as_uint(fa[2 * j]), a1 = __float_as_uint(fb[2 * j]), a2 = __float_as_uint(fa[2 * j + 1]), a3 = __float_as_uint(fb[2 * j + 1]);
+                    const u32 h0 = tf32_rna(xb[2 * j]), h1 = tf32_rna(xb[2 * j + 1]);
+                    mma_tf32(c, a0, a1, a2, a3, h0, h1);
+                    if (MV_LO) mma_tf32(cl, a0, a1, a2, a3, tf32_lo(xb[2 * j], h0), tf32_lo(xb[2 * j + 1], h1));
+                }
             }
         }
     }
 #pragma unroll
-    for (int i = 0; i < 4; i++) red[warp][i][lane] = c[i];
+    for (int i = 0; i < 4; i++) red[warp][i][lane] = MV_LO ? c[i] + cl[i] : c[i];
     __syncthreads();
     const float* rs = (const float*)jb.aux0;
     float* y = (float*)jb.y;
@@ -6743,6 +6751,32 @@ extern "C" __global__ void q4_argmax_m(const float* __restrict__ pval, const int
         __syncthreads();
     }
     if (tid == 0) ids[r] = bi[0] == 0x7fffffff ? 0 : bi[0];
+}
+
+// The rows [vocab] with their requests' penalties on them (`RowsTop::pen` in qwen4.rs), the numbers of the host's
+// `apply_penalties`: a token of the text so far, a bit each at `marks`, or among the `n` drafts before the row, has its value
+// divided by `rep` where it is above zero and multiplied elsewhere, then `pres` taken off. marks 0: the row as it is.
+struct RowPen { const u32* marks; float rep, pres; int n; int held[7]; };
+extern "C" __global__ void q4_rows_pen(const float4* __restrict__ rows, float4* __restrict__ out, const RowPen* __restrict__ at, int v4)
+{ PDL_PRO();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (i >= v4) return;
+    const RowPen p = at[r];
+    const float4 q = rows[(u64)r * v4 + i];
+    float v[4] = {q.x, q.y, q.z, q.w};
+    u32 on = 0u;
+    if (p.marks) {
+        on = p.marks[i >> 3] >> (4 * (i & 7)) & 15u;
+#pragma unroll
+        for (int k = 0; k < 7; k++) if (k < p.n && p.held[k] >> 2 == i) on |= 1u << (p.held[k] & 3);
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+        if (on >> j & 1u) {
+            if (p.rep != 1.0f) v[j] = v[j] > 0.0f ? v[j] / p.rep : v[j] * p.rep;
+            if (p.pres != 0.0f) v[j] -= p.pres;
+        }
+    out[(u64)r * v4 + i] = make_float4(v[0], v[1], v[2], v[3]);
 }
 
 // What a sampler needs of each row [vocab] in place of the row (a sampled round, `RowsTop` in qwen4.rs), after q4_argmax:
