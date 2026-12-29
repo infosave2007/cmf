@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.81] — 2026-12-29
+
 ### Added
 - **TinyASR** ([infosave/TinyASR-cmf](https://huggingface.co/infosave/TinyASR-cmf)): Telegram's speech recognition for 75 languages, all 38 packs with voice
   activity and the detection of the language in one file of 1011 MB, or a pack a file. `cortiq transcribe` finds the language of every phrase by itself; `--language ru`

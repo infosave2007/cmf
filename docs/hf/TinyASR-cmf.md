@@ -55,7 +55,7 @@ hf download infosave/TinyASR-cmf TinyASR-all.cmf --local-dir .
 cortiq transcribe TinyASR-all.cmf meeting.wav
 ```
 
-You need cortiq 0.9.81 or later; it is about to be released, and 0.9.80 does not open these files. WAV is read directly; mp3, m4a, ogg, video and the rest go through `ffmpeg`.
+You need cortiq 0.9.81 or later. WAV is read directly; mp3, m4a, ogg, video and the rest go through `ffmpeg`.
 
 ```bash
 cortiq transcribe TinyASR-all.cmf talk.mp3 --language ru          # the language is known
@@ -252,7 +252,7 @@ hf download infosave/TinyASR-cmf TinyASR-all.cmf --local-dir .
 cortiq transcribe TinyASR-all.cmf meeting.wav
 ```
 
-Нужен cortiq 0.9.81 или новее; эта версия скоро выйдет, а 0.9.80 эти файлы не открывает. WAV читается напрямую, mp3, m4a, ogg, видео и остальное — через `ffmpeg`.
+Нужен cortiq 0.9.81 или новее. WAV читается напрямую, mp3, m4a, ogg, видео и остальное — через `ffmpeg`.
 
 ```bash
 cortiq transcribe TinyASR-all.cmf talk.mp3 --language ru          # язык известен
@@ -446,7 +446,7 @@ hf download infosave/TinyASR-cmf TinyASR-all.cmf --local-dir .
 cortiq transcribe TinyASR-all.cmf meeting.wav
 ```
 
-需要 cortiq 0.9.81 或更高版本；该版本即将发布，0.9.80 无法打开这些文件。WAV 直接读取；mp3、m4a、ogg、视频等通过 `ffmpeg` 读取。
+需要 cortiq 0.9.81 或更高版本。WAV 直接读取；mp3、m4a、ogg、视频等通过 `ffmpeg` 读取。
 
 ```bash
 cortiq transcribe TinyASR-all.cmf talk.mp3 --language zh          # 已知语言
