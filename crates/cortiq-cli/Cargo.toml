@@ -62,6 +62,9 @@ ed25519-dalek = { version = "2", features = ["rand_core"] }
 sha2 = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }
 
+# TinyASR publishes its packs as .gz.
+flate2 = "1"
+
 # Atomic no-clobber CMF copies, and scratch directories in tests.
 tempfile = "3"
 

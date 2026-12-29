@@ -121,7 +121,8 @@ const studio = (() => {
   /** The value a field has before anybody touches it. */
   function usual(m, f) {
     // Speech goes by its text; a recording most likely speaks the page's language.
-    if (f.key === "language") return m.kind === "speech" ? "" : f.options.includes(lang) ? lang : f.default || "";
+    // a default of "" is the model finding the language by itself
+    if (f.key === "language") return m.kind === "speech" || f.default === "" ? "" : f.options.includes(lang) ? lang : f.default || "";
     return f.default || "";
   }
   const value = (m, f) => (set[id(m)] || {})[f.key] ?? usual(m, f);

@@ -654,6 +654,7 @@ fn speaks(path: &Path) -> bool {
     !cortiq_core::format::is_decision_profile(&a.arch_name)
         && !cortiq_engine::egemma2::is_embedding_gemma2(&m)
         && !cortiq_engine::gigaam::is_gigaam(&m)
+        && !cortiq_engine::tinyasr::is_tinyasr(&m)
         && a.num_layers > 0
         && a.vocab_size > 0
         && m.vocab.is_some()

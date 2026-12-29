@@ -108,6 +108,7 @@ pub(crate) mod vit;
 /// Muse Glimmer's vision tower.
 pub(crate) mod muse_vit;
 pub(crate) mod gigaam;
+pub(crate) mod tinyasr;
 pub(crate) mod dory;
 pub(crate) mod dory2;
 /// Inkling-2-Mini's resident stack.

@@ -574,6 +574,7 @@ dependencies = [
  "cortiq-net",
  "cortiq-server",
  "ed25519-dalek",
+ "flate2",
  "libc",
  "memmap2",
  "rand_core 0.6.4",

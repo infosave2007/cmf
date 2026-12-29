@@ -1205,6 +1205,9 @@ pub use dsv41_vit::{dsv41_vit_cached, dsv41_vit_encode};
 /// SeedVR2's transformer stack and VAE halves (the DiT and the autoencoder as
 /// resident device programs); declared after `kargs!`, which it uses.
 mod seedvr2;
+/// The encoders of TinyASR ([`crate::gpu::tinyasr_encode`]).
+mod tinyasr;
+pub(crate) use tinyasr::tinyasr_encode;
 pub use seedvr2::{seedvr2_available, seedvr2_dit, seedvr2_release, seedvr2_vae};
 mod h3;
 pub use h3::{

@@ -855,6 +855,30 @@ takes 4.2 s through CUDA and 4.8 s through Vulkan, model loading included. Tiles
 7680×4320 with the 3B takes 23 s through CUDA and 22 s through Vulkan, whole 46 and 123 s. They change fine detail (27.5 dB between the
 reference's own tiled and whole pictures), so they are off by default. `--check DIR` compares every stage with dumps of `scripts/seedvr2/ref_run.py`, run from the noise lying there.
 
+### TinyASR: 75 languages, told apart by themselves (0.9.81)
+
+`cortiq` runs [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR), Telegram's small speech recognition models for 75 languages:
+capitals, punctuation, word times. All 38 packs, the voice activity network and the detection of the language are one file of 1011 MB, and every
+pack is a file of its own of 32–39 MB: [Hugging Face](https://huggingface.co/infosave/TinyASR-cmf).
+
+```sh
+cortiq transcribe TinyASR-all.cmf meeting.wav                       # the language of every phrase is found by itself
+cortiq transcribe TinyASR-all.cmf meeting.mp3 --language ru,en,kk   # one of these
+cortiq transcribe TinyASR-all.cmf talk.mp4 --language en --beam 1 --out talk.srt
+cortiq serve TinyASR-all.cmf --port 8080   # the page, POST /v1/audio/transcriptions
+```
+
+Half an hour of speech takes 2.1 s on a MacBook Air M4 through Metal and the processor together, 0.99 s on an RTX 3060 through CUDA, 1.10 s
+through Vulkan and 4.6 s on the M4's processor alone (`--beam 1`, the language named); the authors' runtime takes 9.0 s on the M4. Over 94 languages and
+variants (5 640 FLEURS clips) the mean error is 16.23 % against 16.37 % of the original. The language is told by two readings of one vector: the original's
+detector, and the router of this engine, which keeps a small subspace for every language and picks the one that rebuilds the phrase with the least error.
+Together they are right on 93.4 % of 1 609 YouTube clips in 32 languages (the detector alone 93.2 %) and on 94.4 % of the FLEURS test (88.0 %; with a router
+that has heard YouTube only, 91.4 against 90.7 %). Kyrgyz, which the detector never names, is found in 50 clips of 60.
+
+`cortiq convert --model <the original repository's folder> --output TinyASR.cmf` makes the file; the weights stay the authors' to the bit and are only
+packed closer. `CMF_TINYASR_ONLY=en-ru-uk,fr-de` takes some packs, `CMF_TINYASR_VOICES=<folder>/<language>/*.wav` fits the router: a few dozen clips are enough for a
+new language and leave the others as they were. The weights are GPL-3.0-or-later.
+
 ### GigaAM-v4 (0.9.21)
 
 `cortiq` runs [GigaAM-v4](https://huggingface.co/ai-sage/GigaAM-v4), a speech recognition model for Russian and
