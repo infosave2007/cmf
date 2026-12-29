@@ -143,6 +143,39 @@ pub const EXACT_FIT_ROWS: usize = 248;
 /// The same on CUDA (at most half the rows that can go): Muse Glimmer 30B, eight facts planted in 8 000 tokens, words as
 /// well as codes: 2 found with 248 rows, 7 with 1000, 8 with 2000. A row is 1 KB in each of its 13 full layers.
 pub const EXACT_FIT_ROWS_CUDA: usize = 4096;
+/// The prompt from which a turbo file of such a model goes over to the far field on CUDA. An A100 answers a shorter one
+/// as fast exactly (Muse Glimmer q4tp after 29 201 tokens: 54.8 tok/s).
+pub const EXACT_FIT_SEAL_CUDA: usize = 32_768;
+
+/// The prompt's last rows whose attention names rows to keep exact beside the fit's (CUDA): the question, mostly.
+pub const LOOK_ROWS: usize = 192;
+
+/// Rows of a prompt of `rows` kept for what the question looks at (`CMF_O1_ASK=N`; 0: none): a quarter, from 2048 to
+/// 24 576; 2048 on a card without room. A question about one place needs few. Asked for an overview of 124 000 tokens
+/// (Muse Glimmer q4tp, A100), 2048 rows named the first of the text's documents and made figures up, 8192 named them all
+/// and still mixed figures, 24 576 gave both right; 52.3, 48.3 and 44.8 tok/s, the whole text exact 30.9.
+pub fn exact_asked(rows: usize) -> usize {
+    let most = if crate::gpu::tight_card() { 2048 } else { 24_576 };
+    std::env::var("CMF_O1_ASK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or((rows / 4).clamp(2048, most))
+}
+
+/// `keep` and up to `budget` rows more: those the last rows looked at most (`look`, a row each), with their neighbours, for
+/// the words an answer needs stand around the one a query finds.
+pub fn with_asked(keep: Vec<usize>, look: &[f32], free: std::ops::Range<usize>, budget: usize) -> Vec<usize> {
+    const NEAR: usize = 16;
+    let (lo, hi) = (free.start, free.end.min(look.len()));
+    let mut order: Vec<usize> = (lo..hi).filter(|&r| look[r] > 0.0).collect();
+    order.sort_unstable_by(|&a, &b| look[b].total_cmp(&look[a]).then(a.cmp(&b)));
+    let mut asked = std::collections::BTreeSet::new();
+    for r in order {
+        if asked.len() + 2 * NEAR + 1 > budget {
+            break;
+        }
+        asked.extend(r.saturating_sub(NEAR).max(lo)..(r + NEAR + 1).min(hi));
+    }
+    asked.extend(keep);
+    asked.into_iter().collect()
+}
 
 /// The exact rows' weights of a model the engine has a fit for (`scripts/dory/router/q27_feat.py`), for a file that
 /// carries none (`--o1 turbo`): Muse Glimmer 1.5 30B, of any quantization. Empty: no fit.
@@ -1696,6 +1729,21 @@ pub fn head(m: &Dory, h: &[f32], t: usize, want: Want, pool: Option<&Pool>, logi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rows a question looks at come with their neighbours, the most looked at first, within the budget, beside the fit's.
+    #[test]
+    fn asked_rows_join_the_kept_ones() {
+        let mut look = vec![0f32; 400];
+        (look[100], look[300], look[5]) = (2.0, 1.0, 9.0);
+        // 5 is among the sinks; the window starts at 310
+        let keep = with_asked(vec![50, 101], &look, 8..310, 2048);
+        let want: Vec<usize> = [50].into_iter().chain(84..117).chain(284..310).collect();
+        assert_eq!(keep, want);
+        // room for one place only
+        assert_eq!(with_asked(vec![50], &look, 8..310, 40), [50].into_iter().chain(84..117).collect::<Vec<_>>());
+        assert_eq!(with_asked(vec![50], &[], 8..310, 40), [50]);
+        assert_eq!([4_000, 40_000, 400_000].map(exact_asked), [2048, 10_000, 24_576]);
+    }
 
     fn tiny(window: usize, kv: KvMode, loops: usize) -> Dory {
         let (hidden, ffn, nh, nk, hd, vocab) = (16usize, 16usize, 4usize, 2usize, 8usize, 11usize);

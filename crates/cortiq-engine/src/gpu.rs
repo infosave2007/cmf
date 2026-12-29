@@ -4504,6 +4504,26 @@ pub fn graph_kv_rewind(kv_id: u64, layers: usize, n: usize) -> bool {
     false
 }
 
+/// `graph_kv_rewindable` where the `far` layers are sealed (`gpu_cuda::far_rewindable`).
+pub fn graph_far_rewindable(kv_id: u64, layers: usize, far: &[usize], n: usize) -> usize {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::far_rewindable(kv_id, layers, far, n);
+    }
+    let _ = (kv_id, layers, far, n);
+    0
+}
+
+/// They go back (`gpu_cuda::far_rewind`).
+pub fn graph_far_rewind(kv_id: u64, layers: usize, far: &[usize], n: usize) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::far_rewind(kv_id, layers, far, n);
+    }
+    let _ = (kv_id, layers, far, n);
+    false
+}
+
 /// Where the sequence's prompt ended, for the turn after it (`gpu_cuda::kv_mark`; 0: a prompt is about to be read).
 pub fn graph_kv_mark(kv_id: u64, layers: usize, pos: usize) {
     #[cfg(feature = "cuda")]
@@ -4657,6 +4677,60 @@ pub fn o1_far_sums_on() -> bool {
     false
 }
 
+/// What a prompt's last rows look at (`gpu_cuda::o1_look_begin`; CUDA).
+pub fn o1_look_begin(kv_id: u64, from: usize) {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        crate::gpu_cuda::o1_look_begin(kv_id, from);
+    }
+    let _ = (kv_id, from);
+}
+
+pub fn o1_look_take() -> Option<Vec<f32>> {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::o1_look_take();
+    }
+    None
+}
+
+/// A layer's prompt rows off the card (`o1_pull_end`): K and V a KV head `[row][hd]`, the kept queries `[row][head][hd]`.
+#[derive(Default)]
+pub struct PulledRows {
+    pub k: Vec<Vec<f32>>,
+    pub v: Vec<Vec<f32>>,
+    pub q: Vec<f32>,
+}
+
+/// The rows of `layers` leave the card while the prompt is still read (CUDA; see `gpu_cuda::o1_pull_begin`). False: not here.
+pub fn o1_pull_begin(kv_id: u64, layers: &[usize], n: usize, nkv: usize, hd: usize, q_all: usize, held: &mut Vec<PulledRows>) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::o1_pull_begin(kv_id, layers, n, nkv, hd, q_all, held);
+    }
+    let _ = (kv_id, layers, n, nkv, hd, q_all, held);
+    false
+}
+
+/// Rows `[from, to)` may go.
+pub fn o1_pull_push(from: usize, to: usize) -> bool {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::o1_pull_push(from, to);
+    }
+    let _ = (from, to);
+    false
+}
+
+/// All of them, a layer each.
+pub fn o1_pull_end() -> Option<Vec<PulledRows>> {
+    #[cfg(feature = "cuda")]
+    if backend() == Backend::Cuda {
+        return crate::gpu_cuda::o1_pull_end();
+    }
+    None
+}
+
 /// One sealed layer's far sums on the card: `nkv` groups of `hpk` heads, `m`
 /// landmarks each (`qt` [head][m][hd]), over the far rows `idx` (in the
 /// replay's order) of each group's keys and values (`ks[g]`, `vs[g]`
@@ -4664,12 +4738,12 @@ pub fn o1_far_sums_on() -> bool {
 /// (`[head][2m]`) and numerators (`[head][m][hd]`); None when the card does
 /// not take it.
 #[allow(clippy::too_many_arguments)]
-pub fn o1_far_sums(nkv: usize, hpk: usize, hd: usize, m: usize, scale: f32, qt: &[f32], idx: &[u32], ks: &[&[f32]], vs: &[&[f32]]) -> Option<(Vec<f32>, Vec<f32>)> {
+pub fn o1_far_sums(nkv: usize, hpk: usize, hd: usize, m: usize, scale: f32, qt: &[f32], idx: &[u32], ks: &[&[f32]], vs: &[&[f32]], mir: Option<(u64, usize)>) -> Option<(Vec<f32>, Vec<f32>)> {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
-        return crate::gpu_cuda::o1_far_sums(nkv, hpk, hd, m, scale, qt, idx, ks, vs);
+        return crate::gpu_cuda::o1_far_sums(nkv, hpk, hd, m, scale, qt, idx, ks, vs, mir);
     }
-    let _ = (nkv, hpk, hd, m, scale, qt, idx, ks, vs);
+    let _ = (nkv, hpk, hd, m, scale, qt, idx, ks, vs, mir);
     None
 }
 
