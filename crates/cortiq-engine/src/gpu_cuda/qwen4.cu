@@ -7278,8 +7278,11 @@ extern "C" __global__ void q4_zc_note(const int* __restrict__ picks, const unsig
 // expert is copied there by `q4_tier_copy` before the expert kernels, which then read it on the card, and it stays:
 // the address table names the slot from here on, and the slot's old expert at its host copy. A slot whose old expert
 // this pass has used is passed over (a unit of this layer may read it). What finds no slot is read in place.
+// An old expert without a host copy (`old_addr` 0) trades places with the one that lands: it takes that one's host slot,
+// and its address with it. Not where a copy outside this stream still reads the host slot (`busy`, a bit a cell).
 // `land`: u32 {next, cap, 0, 0}, u64 slot[cap], u64 old_addr[cap], u32 old_cell[cap] (-1: an empty slot),
-// u32 got[cap] (the cell that took it, -1). `jobs`: u32 {count}, then from byte 16 {u64 from, u64 to} an expert.
+// u32 got[cap] (the cell that took it, -1), u32 busy[]. `jobs`: u32 {count}, then from byte 16 {u64 from, u64 to} an
+// expert, bit 0 of `to` set for a trade.
 extern "C" __global__ void q4_tier_plan(u32* __restrict__ units, const int* __restrict__ picks, u64* __restrict__ tbl_all,
                                         const u32* __restrict__ used, u32* __restrict__ land, u32* __restrict__ jobs,
                                         int cell0, int ne, int np, int nu)
@@ -7305,24 +7308,27 @@ extern "C" __global__ void q4_tier_plan(u32* __restrict__ units, const int* __re
     const u64* laddr = lslot + cap;
     const u32* lcell = (const u32*)(laddr + cap);
     u32* got = (u32*)lcell + cap;
+    const u32* busy = got + cap;
     if ((a >> 63) && (tid == 0 || at[tid - 1] != a)) {
         int e = -1;
         for (int q = 0; q < np && q < 64; q++) if (pa[q] == a) { e = pe[q]; break; }
         while (e >= 0) {
             const u32 i = atomicAdd(land, 1u);
             if (i >= cap) break;
-            const u32 old = lcell[i];
+            const u32 old = lcell[i], cell = (u32)(cell0 + e);
+            const bool trade = old != 0xffffffffu && laddr[i] == 0ull;
+            if (trade && ((busy[cell >> 5] >> (cell & 31u)) & 1u)) break;
             if (old != 0xffffffffu) {
                 if (used[old]) continue;
-                tbl_all[old] = laddr[i];
+                tbl_all[old] = trade ? a : laddr[i];
             }
             const u64 dst = lslot[i];
-            got[i] = (u32)(cell0 + e);
-            tbl_all[cell0 + e] = dst;
+            got[i] = cell;
+            tbl_all[cell] = dst;
             const u32 j = atomicAdd(jobs, 1u);
             u64* job = (u64*)(jobs + 4) + 2 * (u64)j;
             job[0] = ((const u64*)(a & 0x7fffffffffffffffull))[0];
-            job[1] = dst;
+            job[1] = dst | (trade ? 1ull : 0ull);
             to[tid] = dst;
             break;
         }
@@ -7345,11 +7351,22 @@ extern "C" __global__ void q4_tier_copy(const u32* __restrict__ jobs, u64 bytes,
     const int j = blockIdx.x / pieces, p = blockIdx.x - j * pieces;
     if ((u32)j >= jobs[0]) return;
     const u64* job = (const u64*)(jobs + 4) + 2 * (u64)j;
-    const uint4* from = (const uint4*)job[0];
-    uint4* to = (uint4*)job[1];
+    uint4* from = (uint4*)job[0];
+    uint4* to = (uint4*)(job[1] & ~1ull);
     const u64 n = bytes >> 4, per = (n + pieces - 1) / pieces;
     const u64 lo = per * p, hi = lo + per < n ? lo + per : n;
     const int T = blockDim.x;
+    if (job[1] & 1ull) {
+        // the bus carries both ways at once
+        for (u64 i = lo + threadIdx.x; i < hi; i += 4 * T) {
+            uint4 v[4], w[4];
+#pragma unroll
+            for (int k = 0; k < 4; k++) if (i + k * T < hi) { v[k] = from[i + k * T]; w[k] = to[i + k * T]; }
+#pragma unroll
+            for (int k = 0; k < 4; k++) if (i + k * T < hi) { to[i + k * T] = v[k]; from[i + k * T] = w[k]; }
+        }
+        return;
+    }
     for (u64 i = lo + threadIdx.x; i < hi; i += 4 * T) {
         uint4 v[4];
 #pragma unroll

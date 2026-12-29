@@ -770,9 +770,11 @@ temperature 0.7 the RTX 3060 gives 144, 146, 81 and 77 tok/s on the first four. 
 The 8-bit file has 30.1 GiB of experts. A 24 GB card takes about 6 200 of the 10 240, the others wait in page-locked memory of the
 engine's own (14 GB), each in one of the two places and never in both. The experts a layer misses are copied up inside the pass by the card itself,
 once each, and the pass goes on with them in their slots; between passes the experts used least go back down. No pass waits for the processor.
+Where the expert that gives up its slot has no copy in the RAM, the card swaps the two in one go: the bus carries both ways at once.
 
 - It is on by itself for 8-bit experts where the RAM holds them with 4 GB to spare; `CMF_QWEN_TIER=1` takes the other codecs too, `=0` turns it off (missed experts
   are then computed on the processor or read from the file's pages).
+- `CMF_QWEN_TIER_HALF=<passes>` (10): an expert's use counts for half after so many passes. `CMF_QWEN_TIER_TRADE=0` turns the swaps off.
 - `CMF_QWEN_TIER_CHECK=<file>`: when the file appears, the next pass compares every expert on the card and in the RAM with the model file.
 
 `cortiq serve` on an RTX PRO 4000 Blackwell (24 GB, PCIe 3.0 x16) in a virtual machine with 10 processor threads (AVX2) and 31 GB of RAM;
@@ -788,6 +790,9 @@ Agent-Venus-35BA3B `q8_2f` (56.5 GB), the draft head and the DFlash 2 drafter be
 | reading 7 349 tokens | 129 | **3 249** |
 | first word of a short question | 3.3–6.2 s | **0.4 s** |
 | first request after the start | 240 s | **30 s** |
+
+0.9.82 against 0.9.81 on the same machine, answers of 500 tokens, harmonic mean of the four kinds: 129 → **144** tok/s. Prompts of 700 tokens and
+256 tokens out, reading included: two requests at once 127 → **139**, four 180 → **193**.
 
 ### Several requests at once with Qwen4-35B-A3B
 

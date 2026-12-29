@@ -462,7 +462,7 @@ impl Seg {
         let long: Vec<Option<usize>> = parts.iter().map(|p| if p.pos0 + p.n < (d.keep + 1) * d.cr { None } else { k.qsa_long(p.pos0 + p.n, p.n) }).collect();
         let _st = c.st.lock().unwrap();
         c.current()?;
-        if arena.zc_full && arena.zc_use.is_some() {
+        if arena.zc_full && arena.zc_use.is_some() && !std::mem::take(&mut arena.adapted) {
             arena.zc_adapt(c, layers, d, q)?;
         }
         if let Some(rp) = rows_pin.as_mut() {
@@ -677,6 +677,7 @@ impl Seg {
             talks.lean[n] = k.lean_hits.load(Ordering::Relaxed) - hits0 == lws.len();
         }
         *launch_ms = t0.elapsed().as_secs_f64() * 1e3;
+        arena.tier_ship()?;
         let Some(ids) = ids else {
             c.record_event(*done_ev)?;
             (talks.open, talks.rows) = (open, n);
@@ -939,12 +940,13 @@ impl Dev {
         }
         let mut made = Vec::new();
         if !blocks.is_empty() {
-            let Seg { k, flash, lm, .. } = self.last_mut();
+            let Seg { k, flash, lm, arena, layers, .. } = self.last_mut();
             let (f, lm) = flash.as_mut().zip(lm.as_ref()).ok_or("qwen4 cuda: no drafter on the last card")?;
             made = super::super::on_card(k.c, || {
                 let _st = k.c.st.lock().unwrap();
                 k.c.current()?;
-                k.flash_joint(f, lm, &blocks, &embs)
+                let soon = arena.adapt_soon(k.c, layers.len())?;
+                k.flash_joint(f, lm, &blocks, &embs, &mut || if soon { arena.adapt_early(k.c, layers.len(), &k.q) } else { Ok(()) })
             })?;
         }
         let mut made = made.into_iter();

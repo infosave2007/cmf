@@ -1211,6 +1211,13 @@ fn ple_graph_on() -> bool {
     *V.get_or_init(|| env_default_on("CMF_QWEN_PLE_GRAPH"))
 }
 
+/// `CMF_QWEN_PLE_LATE=0`: a window's n-gram rows are read before anything of it runs. Under the host tier the table is on the
+/// disk for the most part, and the layers below the one that takes the rows run while they are read.
+fn ple_late_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_default_on("CMF_QWEN_PLE_LATE") && std::env::var_os("CMF_QWEN_NO_PLE").is_none())
+}
+
 fn fast_df_tk_on() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| env_default_on("CMF_QWEN_FAST_DF_TK"))
@@ -3453,7 +3460,14 @@ struct HostTier {
     /// the coldest experts with a copy here first; the list on the card, the layer's copies, and the page-locked
     /// block the counts and the list travel through. A host slot marked in `keep` is what the table will name when
     /// its expert loses its slot to a landing.
-    land: Vec<(u32, u32)>,
+    /// `true`: an expert without a copy here, which trades places with the one that lands (`tier_trades`).
+    land: Vec<(u32, u32, bool)>,
+    /// The last pass's counts and its list are on their way into `pin` (`Arena::tier_fetch`); the event tells when they are there.
+    fetched: Option<cs::CUevent>,
+    /// Copies a round has decided on, not started yet: (expert, arena slot) up, (expert, host slot, arena slot) down
+    /// (`Arena::tier_ship`).
+    ship_up: Vec<(u32, u32)>,
+    ship_down: Vec<(u32, u32, u32)>,
     land_cap: usize,
     land_dev: Buf,
     jobs: Buf,
@@ -3468,6 +3482,11 @@ fn land_bytes(cap: usize) -> usize {
     16 + 24 * cap
 }
 
+/// The same with a bit for each of the `cells` experts behind it: the ones whose host slot another stream reads.
+fn land_room(cap: usize, cells: usize) -> usize {
+    land_bytes(cap) + cells.div_ceil(32) * 4
+}
+
 impl HostTier {
     /// Room for `n` experts, for at most `cap` ever.
     fn new(c: &Ctx, n: usize, cap: usize, nl: usize, d: &Dims) -> Res<Self> {
@@ -3476,10 +3495,13 @@ impl HostTier {
         let land_cap = tier_land();
         let mut t = Self {
             land: Vec::new(),
+            fetched: None,
+            ship_up: Vec::new(),
+            ship_down: Vec::new(),
             land_cap,
-            land_dev: Buf::new(land_bytes(land_cap.max(1)))?,
+            land_dev: Buf::new(land_room(land_cap.max(1), nl * d.ne))?,
             jobs: Buf::new(16 + 16 * 128)?,
-            pin: Pinned::new(land_bytes(land_cap.max(1)) + nl * d.ne * 4).ok_or("qwen4 cuda: no page-locked memory for the landing list")?,
+            pin: Pinned::new(land_room(land_cap.max(1), nl * d.ne) + nl * d.ne * 4).ok_or("qwen4 cuda: no page-locked memory for the landing list")?,
             keep: Vec::new(),
             blocks: Vec::new(),
             per: ((512usize << 20) / slot.max(1)).max(1),
@@ -3674,17 +3696,36 @@ fn tier_land() -> usize {
     *V.get_or_init(|| std::env::var("CMF_QWEN_TIER_LAND").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).min(4096))
 }
 
+/// Experts a round sends each way beside the pass that follows it: what the bus carries in the time of one.
+const TIER_SHIP: usize = 32;
+
+/// `CMF_QWEN_TIER_TRADE=0`: a missed expert lands only where the arena's old one has a copy in the host tier. By default it
+/// may also trade places with one that has none: the bus carries both ways at once, and a change of topic, whose first
+/// passes miss hundreds of experts, no longer waits for copies down, reading the same experts in place meanwhile.
+fn tier_trades() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_default_on("CMF_QWEN_TIER_TRADE"))
+}
+
+/// `CMF_QWEN_TIER_EARLY=0`: the arena is put in order for the next pass once that pass begins, not while the block drafter
+/// writes the drafts for it (`Arena::adapt_early`).
+fn tier_early() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| env_default_on("CMF_QWEN_TIER_EARLY"))
+}
+
 /// `CMF_QWEN_TIER_CHECK=<file>`: when the file appears, the next pass checks the experts' bytes (`Arena::tier_check`).
 fn tier_check_file() -> Option<&'static std::path::Path> {
     static V: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     V.get_or_init(|| std::env::var_os("CMF_QWEN_TIER_CHECK").map(Into::into)).as_deref()
 }
 
-/// Passes after which an expert's count of uses is worth half (`CMF_QWEN_TIER_HALF`, default 20): the arena gives up
-/// the coldest by it. On a trace of eight short answers on four topics 20 left 25.5 misses a pass, 100 left 28.8.
+/// Passes after which an expert's count of uses is worth half (`CMF_QWEN_TIER_HALF`, default 10): the arena gives up
+/// the coldest by it. On a trace of 1 764 passes, answers of 500 tokens on four topics, 10 left 15.8 misses a pass, 20 16.8,
+/// 30 18.3, 100 27.5; the best any rule could do is 6.7.
 fn tier_decay() -> f32 {
     static V: OnceLock<f32> = OnceLock::new();
-    *V.get_or_init(|| 0.5f32.powf(1.0 / std::env::var("CMF_QWEN_TIER_HALF").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|&h| h > 0.0).unwrap_or(20.0)))
+    *V.get_or_init(|| 0.5f32.powf(1.0 / std::env::var("CMF_QWEN_TIER_HALF").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|&h| h > 0.0).unwrap_or(10.0)))
 }
 
 struct Arena {
@@ -3729,6 +3770,8 @@ struct Arena {
     mate: Option<Mate>,
     /// Experts of the layers from this index on (the MTP head's) are never evicted.
     sticky_from: u32,
+    /// The arena is in order for the next pass already (`adapt_early`).
+    adapted: bool,
     /// How often each (layer, expert) was picked by the chunk of a prompt that runs as pass `.1`, and the experts a layer.
     asked: (Vec<u32>, u64, usize),
     /// A pass comes to a layer once (a looped stack comes again).
@@ -4115,6 +4158,10 @@ impl Arena {
             t.twins.push_front(h);
         }
         if wait {
+            self.tier_ship()?;
+        }
+        let Some(t) = self.tier.as_mut() else { return Ok(()) };
+        if wait {
             for st in [t.up, t.down] {
                 unsafe { cu::stream::synchronize(st) }.map_err(derr)?;
             }
@@ -4169,6 +4216,35 @@ impl Arena {
         Ok(())
     }
 
+    /// The copies of the last round start. A pass is launched first: a card has one queue of copies each way, and the few
+    /// bytes a pass or a drafter waits for stood behind hundreds of megabytes of experts.
+    fn tier_ship(&mut self) -> Res<()> {
+        let slot = self.slot;
+        let Some(t) = self.tier.as_mut() else { return Ok(()) };
+        let ups = std::mem::take(&mut t.ship_up);
+        if !ups.is_empty() {
+            for &(key, s) in &ups {
+                let h = t.of(key).ok_or("qwen4 cuda: an expert on its way up without a host slot")?;
+                unsafe { cu::memcpy_htod_async(self.buf.ptr + (s as usize * slot) as u64, t.bytes(h), t.up) }.map_err(derr)?;
+            }
+            let ev = t.event()?;
+            unsafe { cu::event::record(ev, t.up) }.map_err(derr)?;
+            t.ups.push_back((ev, ups));
+        }
+        let downs = std::mem::take(&mut t.ship_down);
+        if !downs.is_empty() {
+            for &(_, h, s) in &downs {
+                // SAFETY: a host slot `take` has given out, this copy its only user until `tier_land` names its expert
+                let dst = unsafe { std::slice::from_raw_parts_mut(t.ptr(h), t.slot) };
+                unsafe { cu::memcpy_dtoh_async(dst, self.buf.ptr + (s as usize * slot) as u64, t.down) }.map_err(derr)?;
+            }
+            let ev = t.event()?;
+            unsafe { cu::event::record(ev, t.down) }.map_err(derr)?;
+            t.downs.push_back((ev, downs.into_iter().map(|(key, h, _)| (key, h)).collect()));
+        }
+        Ok(())
+    }
+
     /// Between two passes, under the host tier. What the last pass did comes back: the picks an expert had (its count of
     /// uses decays by the pass), the experts that landed in the arena by themselves (`q4_tier_plan`, which has named them
     /// in the address table already). Then the hottest experts outside the arena start on their way up for colder ones
@@ -4178,19 +4254,15 @@ impl Arena {
     fn tier_round(&mut self, c: &Ctx, used_at: u64, cells: usize) -> Res<()> {
         let (pass, stride, slot) = (self.pass, self.tbl_stride, self.slot);
         let key_of = |cell: u32| ((cell / stride as u32) << 16) | (cell % stride as u32);
+        // (those of a pass that never was)
+        self.tier_ship()?;
         let (landed, past);
         let used: Vec<u32> = {
+            self.tier_fetch(c, used_at, cells)?;
+            (landed, past) = self.tier_collect(c)?;
             let Some(t) = self.tier.as_ref() else { return Ok(()) };
-            let at = land_bytes(t.land_cap);
-            if t.pin.len < at + cells * 4 {
-                return Err("qwen4 cuda: the landing list's block is too small".into());
-            }
-            // SAFETY: this part of the block is this round's alone, and the stream is waited for before it is read
-            let b = unsafe { std::slice::from_raw_parts_mut(t.pin.ptr.add(at) as *mut u32, cells) };
-            unsafe { cu::memcpy_dtoh_async(&mut *b, used_at, c.stream) }.map_err(derr)?;
-            let (l, p) = self.tier_collect(c)?;
-            (landed, past) = (l, p);
-            b.to_vec()
+            // SAFETY: `tier_fetch` has seen that the block holds them; its copy is through (`tier_collect`), the next is a later round's
+            unsafe { std::slice::from_raw_parts(t.pin.ptr.add(land_room(t.land_cap, t.at.len())) as *const u32, cells) }.to_vec()
         };
         zc_trace(self.zc_round, stride, &used);
         // (after the landed: one that was on its way up as well gives the second slot back)
@@ -4239,10 +4311,12 @@ impl Arena {
             }
         }
         cand.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        cand.truncate(zc_swap_n());
+        cand.truncate(zc_swap_n().min(TIER_SHIP));
         let mut ups: Vec<(u32, u32)> = Vec::with_capacity(cand.len());
         for &(heat, key) in &cand {
-            let Some(h) = t.of(key) else { continue };
+            if t.of(key).is_none() {
+                continue;
+            }
             let s = if let Some(s) = self.free.pop() {
                 s
             } else if self.used < self.n {
@@ -4258,7 +4332,6 @@ impl Arena {
             self.key[s as usize] = u32::MAX;
             self.epoch += 1;
             self.inflight.insert(key);
-            unsafe { cu::memcpy_htod_async(self.buf.ptr + (s as usize * slot) as u64, t.bytes(h), t.up) }.map_err(derr)?;
             ups.push((key, s));
         }
         if std::env::var_os("CMF_QWEN_ZC_LOG").is_some() {
@@ -4269,29 +4342,37 @@ impl Arena {
                 t.going.len()
             );
         }
-        if !ups.is_empty() {
-            let ev = t.event()?;
-            unsafe { cu::event::record(ev, t.up) }.map_err(derr)?;
-            t.ups.push_back((ev, ups));
-        }
-        // the landing list: empty slots, then the coldest that have a copy in the host tier
-        while t.land.len() < t.land_cap {
+        t.ship_up = ups;
+        // the landing list: empty slots, then the coldest that have a copy in the host tier, then the coldest of the others
+        let mut land: Vec<(u32, u32, bool)> = std::mem::take(&mut t.land);
+        let mut others = old.iter().filter(|&&(_, s)| {
+            let key = self.key[s as usize];
+            key != u32::MAX && t.of(key).is_none() && !t.going.contains(&key)
+        });
+        let mut trading: HashSet<u32> = HashSet::new();
+        while land.len() < t.land_cap {
             if let Some(s) = self.free.pop() {
-                t.land.push((s, NO_SLOT));
+                land.push((s, NO_SLOT, false));
             } else if self.used < self.n {
                 self.used += 1;
-                t.land.push((self.used as u32 - 1, NO_SLOT));
+                land.push((self.used as u32 - 1, NO_SLOT, false));
             } else if let Some((_, s)) = clean.next() {
-                t.land.push((s, self.key[s as usize]));
+                land.push((s, self.key[s as usize], false));
+            } else if tier_trades()
+                && let Some(&(_, s)) = others.next()
+            {
+                trading.insert(s);
+                land.push((s, self.key[s as usize], true));
             } else {
                 break;
             }
         }
+        t.land = land;
         if t.land_cap > 0 {
             let cap = t.land.len();
-            let mut b: Vec<u32> = Vec::with_capacity(land_bytes(cap) / 4);
+            let mut b: Vec<u32> = Vec::with_capacity(land_room(cap, t.at.len()) / 4);
             b.extend([0, cap as u32, 0, 0]);
-            for &(s, _) in &t.land {
+            for &(s, _, _) in &t.land {
                 let a = self.buf.ptr + (s as usize * slot) as u64;
                 b.extend([a as u32, (a >> 32) as u32]);
             }
@@ -4303,59 +4384,110 @@ impl Arena {
                 }
                 b.extend([a as u32, (a >> 32) as u32]);
             }
-            b.extend(t.land.iter().map(|&(_, old)| if old == NO_SLOT { u32::MAX } else { (old >> 16) * stride as u32 + (old & 0xffff) }));
+            b.extend(t.land.iter().map(|&(_, old, _)| if old == NO_SLOT { u32::MAX } else { (old >> 16) * stride as u32 + (old & 0xffff) }));
             b.extend(std::iter::repeat_n(u32::MAX, cap));
+            let mut busy = vec![0u32; t.at.len().div_ceil(32)];
+            for &key in &self.inflight {
+                let i = (key >> 16) as usize * stride + (key & 0xffff) as usize;
+                if let Some(w) = busy.get_mut(i / 32) {
+                    *w |= 1 << (i % 32);
+                }
+            }
+            b.extend(busy);
             // SAFETY: the counts and the last list have been read out of the block; the next round writes it after a wait
             let pin = unsafe { std::slice::from_raw_parts_mut(t.pin.ptr as *mut u32, b.len()) };
             pin.copy_from_slice(&b);
             unsafe { cu::memcpy_htod_async(t.land_dev.ptr, &*pin, c.stream) }.map_err(derr)?;
         }
-        let mut downs: Vec<(u32, u32)> = Vec::new();
         for &(_, s) in &old {
+            if t.ship_down.len() >= TIER_SHIP {
+                break;
+            }
             let key = self.key[s as usize];
-            // (a slot taken above has no key)
-            if key == u32::MAX || t.of(key).is_some() || t.going.contains(&key) {
+            // (a slot taken above has no key; one that may trade places inside the pass is not to be read beside it)
+            if key == u32::MAX || t.of(key).is_some() || t.going.contains(&key) || trading.contains(&s) {
                 continue;
             }
             let Some(h) = t.take(&self.map) else { break };
-            // SAFETY: the host slot is no expert's now, and this copy its only user until it lands
-            let dst = unsafe { std::slice::from_raw_parts_mut(t.ptr(h), t.slot) };
-            unsafe { cu::memcpy_dtoh_async(dst, self.buf.ptr + (s as usize * slot) as u64, t.down) }.map_err(derr)?;
             t.going.insert(key);
-            downs.push((key, h));
-        }
-        if !downs.is_empty() {
-            let ev = t.event()?;
-            unsafe { cu::event::record(ev, t.down) }.map_err(derr)?;
-            t.downs.push_back((ev, downs));
+            t.ship_down.push((key, h, s));
         }
         Ok(())
     }
 
-    /// Wait for the main stream and take over what the last pass landed: its experts have the slots of the list they
+    /// The last pass's counts of uses and its landing list start on their way to the host, behind it on the main stream.
+    fn tier_fetch(&mut self, c: &Ctx, used_at: u64, cells: usize) -> Res<()> {
+        let Some(t) = self.tier.as_mut().filter(|t| t.fetched.is_none()) else { return Ok(()) };
+        let at = land_room(t.land_cap, t.at.len());
+        if t.pin.len < at + cells * 4 {
+            return Err("qwen4 cuda: the landing list's block is too small".into());
+        }
+        // SAFETY: two parts of the block that nothing reads or writes before the event has been waited for
+        let (l, b) = unsafe {
+            (std::slice::from_raw_parts_mut(t.pin.ptr as *mut u32, land_bytes(t.land.len()) / 4), std::slice::from_raw_parts_mut(t.pin.ptr.add(at) as *mut u32, cells))
+        };
+        unsafe { cu::memcpy_dtoh_async(b, used_at, c.stream) }.map_err(derr)?;
+        if !t.land.is_empty() {
+            unsafe { cu::memcpy_dtoh_async(l, t.land_dev.ptr, c.stream) }.map_err(derr)?;
+        }
+        let ev = t.event()?;
+        unsafe { cu::event::record(ev, c.stream) }.map_err(derr)?;
+        t.fetched = Some(ev);
+        Ok(())
+    }
+
+    /// Before the block drafter starts: what the last pass did is on its way to the host. `true`: `adapt_early` may follow as
+    /// soon as the drafter runs, and the processor's part of the change between two passes takes no time of its own.
+    fn adapt_soon(&mut self, c: &Ctx, layers: usize) -> Res<bool> {
+        if !tier_early() || !self.zc_full || self.adapted || self.tier.is_none() || tier_check_file().is_some_and(|f| f.exists()) {
+            return Ok(false);
+        }
+        let Some(up) = self.zc_use.as_ref().map(|u| u.ptr) else { return Ok(false) };
+        self.tier_fetch(c, up, self.main_layers().min(layers) * self.tbl_stride)?;
+        Ok(true)
+    }
+
+    /// `zc_adapt` and the address table while the drafter runs, which reads no expert; the pass to come finds them done.
+    fn adapt_early(&mut self, c: &Ctx, layers: usize, q: &QFuncs) -> Res<()> {
+        let Some(up) = self.zc_use.as_ref().map(|u| u.ptr) else { return Ok(()) };
+        let cells = self.main_layers().min(layers) * self.tbl_stride;
+        self.zc_round += 1;
+        self.tier_round(c, up, cells)?;
+        go!(c, q.zero, (blocks(cells), 1), 256; up, cells as u64);
+        self.adapted = true;
+        self.refresh_table(c)
+    }
+
+    /// Wait for the last pass and take over what it landed: its experts have the slots of the list they
     /// took, whose old ones are in the host tier alone; the list is used up. Returns the landed and the misses past it.
     fn tier_collect(&mut self, c: &Ctx) -> Res<(u64, u64)> {
         let Some(t) = self.tier.as_mut() else { return Ok((0, 0)) };
         let list = std::mem::take(&mut t.land);
-        // SAFETY: the head of the block is the list's; the stream is waited for before it is read
+        // SAFETY: the head of the block is the list's; its copy is waited for before it is read
         let l = unsafe { std::slice::from_raw_parts_mut(t.pin.ptr as *mut u32, land_bytes(list.len()) / 4) };
-        if !list.is_empty() {
-            unsafe { cu::memcpy_dtoh_async(&mut *l, t.land_dev.ptr, c.stream) }.map_err(derr)?;
+        if let Some(ev) = t.fetched.take() {
+            unsafe { cs::cuEventSynchronize(ev) }.result().map_err(derr)?;
+            t.events.push(ev);
+        } else {
+            if !list.is_empty() {
+                unsafe { cu::memcpy_dtoh_async(&mut *l, t.land_dev.ptr, c.stream) }.map_err(derr)?;
+            }
+            c.sync()?;
         }
-        c.sync()?;
         if list.is_empty() {
             return Ok((0, 0));
         }
         let stride = self.tbl_stride as u32;
-        for &(_, old) in &list {
+        for &(_, old, trade) in &list {
             if old != NO_SLOT
+                && !trade
                 && let Some(h) = t.of(old)
             {
                 t.keep[h as usize] = false;
             }
         }
         let (head, mut landed) = (l[0] as u64, 0u64);
-        for (&(s, old), &cell) in list.iter().zip(&l[(16 + 20 * list.len()) / 4..]) {
+        for (&(s, old, trade), &cell) in list.iter().zip(&l[(16 + 20 * list.len()) / 4..]) {
             if cell == u32::MAX {
                 if old == NO_SLOT {
                     self.free.push(s);
@@ -4371,6 +4503,16 @@ impl Arena {
             self.map.insert(key, s);
             self.admitted += 1;
             landed += 1;
+            if trade {
+                // the old one has the host slot of the one that landed (`q4_tier_copy`)
+                if let Some(h) = t.of(key) {
+                    let i = t.idx(key);
+                    t.at[i] = NO_SLOT;
+                    t.set(old, h);
+                }
+                t.moved[1] += 1;
+                continue;
+            }
             // (one on its way up as well still has that copy reading its host slot: `tier_land` gives the slot out)
             if let Some(h) = t.of(key).filter(|_| !self.inflight.contains(&key)) {
                 t.twins.push_front(h);
@@ -4384,10 +4526,13 @@ impl Arena {
 
     /// The landing list is void: slots of it are about to go or to change hands.
     fn tier_unland(&mut self, c: &Ctx) -> Res<()> {
-        if self.tier.as_ref().is_none_or(|t| t.land.is_empty()) {
+        // (the next pass puts the arena in order again)
+        self.adapted = false;
+        if self.tier.as_ref().is_none_or(|t| t.land.is_empty() && t.fetched.is_none()) {
             return Ok(());
         }
         self.tier_collect(c)?;
+        c.sync()?;
         let Some(t) = self.tier.as_ref() else { return Ok(()) };
         // a list with no slot in it
         unsafe { cu::memset_d8_async(t.land_dev.ptr, 0, 16, c.stream) }.map_err(derr)
@@ -7543,6 +7688,7 @@ impl Seg {
             pins: None,
             mate: None,
             sticky_from: u32::MAX,
+            adapted: false,
             asked: (Vec::new(), u64::MAX, 0),
             once: lp.is_none(),
             prot: vec![false; slots],
@@ -9219,7 +9365,7 @@ impl Dev {
         conf: &mut Vec<f32>,
         dist: &mut Vec<crate::sampler::Sparse>,
     ) -> Res<bool> {
-        let Seg { k, flash, lm, pos: at, .. } = self.last_mut();
+        let Seg { k, flash, lm, pos: at, arena, layers, .. } = self.last_mut();
         let (Some(f), Some(lm)) = (flash.as_mut(), lm.as_ref()) else { return Ok(false) };
         if *at != pos {
             return Ok(false);
@@ -9227,7 +9373,9 @@ impl Dev {
         super::on_card(k.c, || {
             let _st = k.c.st.lock().unwrap();
             k.c.current()?;
-            k.flash_draft(f, lm, anchor, emb, pos, kmax, recent, draw, out, conf, dist)
+            let soon = arena.adapt_soon(k.c, layers.len())?;
+            let mut beside = || if soon { arena.adapt_early(k.c, layers.len(), &k.q) } else { Ok(()) };
+            k.flash_draft(f, lm, anchor, emb, pos, kmax, recent, draw, &mut beside, out, conf, dist)
         })
     }
 
@@ -14925,7 +15073,9 @@ impl Seg {
         }
         // zero copy with swaps: the last window's hottest misses come into the arena before this pass
         if arena.zc_full && arena.zc_use.is_some() {
-            arena.zc_adapt(c, layers, &k.d, &k.q)?;
+            if !std::mem::take(&mut arena.adapted) {
+                arena.zc_adapt(c, layers, &k.d, &k.q)?;
+            }
         }
         // An elastic arena makes the room this pass's attention caches grow into before it starts: a sequence from
         // position 0 gives the caches' cells back and the arena its slots, and a pass whose caches will not fit
@@ -15043,6 +15193,8 @@ impl Seg {
         // a graph's n-gram rows are read before the step: where its runs break (or which PLE history buffers run)
         // is part of the signature
         let mut ple_rows: Vec<Option<Vec<Vec<f32>>>> = Vec::new();
+        // (a looped stack takes them in a layer's first pass alone)
+        let ple_late = ple_graph && arena.tier.is_some() && lp.is_none() && ple_late_on();
         let mut gr = GraphRun { on: graph, stream: c.stream, no: 0, rows: n, hold, sig: Vec::new(), state: 0 };
         if graph {
             // the address table is current before a capture: its refresh is a pageable upload
@@ -15064,9 +15216,10 @@ impl Seg {
                 gr.sig.push(arena.epoch);
             }
             for (li, lw) in lws.iter().enumerate() {
-                let rows = lw.ple.as_ref().map(|_| ple(li)).filter(|r| !r.is_empty());
-                if rows.is_some() {
-                    gr.sig.push((1u64 << 63) | li as u64);
+                let late = ple_late && lw.ple.is_some();
+                let rows = lw.ple.as_ref().filter(|_| !late).map(|_| ple(li)).filter(|r| !r.is_empty());
+                if rows.is_some() || late {
+                    gr.sig.push((1u64 << 63) | (late as u64) << 32 | li as u64);
                     if ple_graph && let Some(p) = &lw.ple {
                         gr.sig.extend([p.hist.ptr, p.hist2.ptr]);
                     }
@@ -15132,21 +15285,18 @@ impl Seg {
         if qsa_fast {
             k.put_u32_pin(s.qsa_pos.ptr, &[pos0 as u32])?;
         }
+        // layer li's rows into their place on the card
+        let send_ple = |li: usize, p: &PleW, rows: &[Vec<f32>]| -> Res<()> {
+            if rows.len() != n || rows.iter().any(|r| r.len() != p.pin) {
+                return Err("qwen4 cuda: unexpected PLE rows".into());
+            }
+            let slot = ple_slot[li].ok_or("qwen4 cuda: missing PLE slot")?;
+            k.put_rows(s.ple_all.ptr + (slot * *ple_stride * 4) as u64, &rows.concat())
+        };
         if ple_graph {
-            let mut ple_flat: Vec<f32> = Vec::new();
             for (li, lw) in lws.iter().enumerate() {
                 if let (Some(p), Some(rows)) = (&lw.ple, ple_rows[li].as_ref()) {
-                    if rows.len() != n || rows.iter().any(|r| r.len() != p.pin) {
-                        return Err("qwen4 cuda: unexpected PLE rows".into());
-                    }
-                    ple_flat.clear();
-                    ple_flat.reserve(n * p.pin);
-                    for r in rows {
-                        ple_flat.extend_from_slice(r);
-                    }
-                    let slot = ple_slot[li].ok_or("qwen4 cuda: missing PLE slot")?;
-                    let dst = s.ple_all.ptr + (slot * *ple_stride * 4) as u64;
-                    k.put_rows(dst, &ple_flat)?;
+                    send_ple(li, p, rows)?;
                 }
             }
         }
@@ -15184,8 +15334,13 @@ impl Seg {
                 }
             };
             let (lw, layer) = (&mut lws[li], &layers[li]);
-            // the first layers' graph goes ahead of the others'
-            if lp.is_none() && talks::GRAPH_CUTS.contains(&li) {
+            if ple_late && lw.ple.is_some() {
+                if std::mem::take(&mut pend) && gr.go(graphs)? {
+                    k.inject(n)?;
+                }
+                gr.close(graphs)?;
+            } else if lp.is_none() && talks::GRAPH_CUTS.contains(&li) {
+                // the first layers' graph goes ahead of the others'
                 gr.close(graphs)?;
             }
             // an extra pass under the per-loop cache runs the layer on that pass's own state, traded in here and
@@ -15199,6 +15354,12 @@ impl Seg {
             let aside = lp.is_some_and(|l| l.aside[step]);
             // a stage's name in the trace: its own in pass 0, with the pass number in an extra pass
             let lab = |what: &'static str| pass_label(what, pass);
+            if ple_late && let Some(p) = &lw.ple {
+                // (the layers below run meanwhile)
+                let rows = ple(li);
+                send_ple(li, p, &rows)?;
+                ple_rows[li] = Some(rows);
+            }
             if let Some(p) = &mut lw.ple
                 && let Some((o, &(_, at))) = on_dev.and_then(|o| o.ple.iter().find(|p| p.0 == li).map(|p| (o, p)))
             {
@@ -15377,6 +15538,7 @@ impl Seg {
             }
         }
         *launch_ms = t_run.elapsed().as_secs_f64() * 1e3;
+        arena.tier_ship()?;
         let tail = || head.as_ref().zip(lm.as_ref()).ok_or_else(|| "qwen4 cuda: this card does not hold the model's head".to_string());
         let mut deferred_ids: Option<&mut Vec<u32>> = None;
         // the rows the head reads, for a drafter that taps them; a window's head mixes them itself
