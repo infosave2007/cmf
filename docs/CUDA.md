@@ -1167,7 +1167,19 @@ CMF_GPU=cuda cortiq serve muse-glimmer-1.5-30b-q2tp.cmf --o1 turbo --port 8080
   Turbo ahead at 60 626 (51.2 against 46.9).
 - Eight facts planted in 30 000 and in 90 000 characters, two texts each: all found, exact and Turbo.
 - With Turbo every turn of a chat past 8 192 rows reads the conversation from its start: the sealed rows do not go back.
-- So Turbo is for one long text, from about 40 000 tokens, on a card short of memory.
+- So Turbo is for one long text: from about 40 000 tokens on a card short of memory, from about 10 000 on a big one.
+
+**The Turbo file.** [Muse-Glimmer-1.5-30B-Turbo-cmf](https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-Turbo-cmf) holds the same weights under a header that does
+this without a flag, on CUDA, from cortiq 0.9.79. A100 40 GB, `q4tp`, greedy, with the drafter, 300 tokens after a text of that length:
+
+| text, tokens | first token, s (plain) | first token, s (Turbo) | tok/s (plain) | tok/s (Turbo) |
+|---:|---:|---:|---:|---:|
+| 10 092 | 10.1 | 12.5 | 47.8 | **48.9** |
+| 29 201 | 21.0 | 24.6 | 38.5 | **49.0** |
+| 66 544 | 51.0 | 58.3 | 25.0 | **51.2** |
+| 124 286 | 118.8 | 130.7 | 17.1 | **47.3** |
+
+A prompt longer than the context is refused before it is read: 400 `context_length_exceeded` from `cortiq serve`.
 
 ### NemoChonk on four Tesla V100
 

@@ -7391,7 +7391,8 @@ impl Pipeline {
         // whole-token graph, all of which are gated on `is_none()`. A
         // narrowed file whose one segment is always on carries exactly
         // such a mask — drop it here rather than pay 5x for a no-op.
-        self.o1_turbo_gate(input_ids.len());
+        // (a prompt with pictures is read exact at any length, see `generate_from_embeds`)
+        self.o1_turbo_gate(if prompt_rows.is_some() { 0 } else { input_ids.len() });
         self.o1_host_gate(task_mask.is_none() && prompt_rows.is_none());
         self.mtp_pos_base = 0;
         let prev_mtp_warm = self.mtp_warm_base.take();

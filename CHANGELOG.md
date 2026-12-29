@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Muse Glimmer 1.5 30B Turbo** ([infosave/Muse-Glimmer-1.5-30B-Turbo-cmf](https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-Turbo-cmf)): the file's header
-  turns on the O(1) far field from 8 192 tokens on CUDA, without a flag and past 32 768 tokens. @@FIG@@
+  turns on the O(1) far field from 8 192 tokens on CUDA, without a flag and past 32 768 tokens. A100 40 GB, `q4tp`, 300 tokens
+  after a text of 124 286: 47.3 tok/s against 17.1 of the plain file, first token 130.7 s against 118.8; after 10 092 tokens 48.9 against 47.8.
 - `cortiq far-turbo` takes the engine's own weights for the exact rows where it has them (Muse Glimmer 1.5 30B) when `--exact-weights` is absent, and leaves
   them out of the file: the plain file's DFlash drafter fits the turbo file too. That header is for CUDA alone; every other backend, and cortiq before 0.9.79,
   runs the file as the plain one. `--exact-rows-cuda` names the exact rows on CUDA.
