@@ -120,7 +120,7 @@ Muse Glimmer 1.5 30B 不需要权重:引擎内置了它的拟合,不给 `--exact
 cortiq far-turbo muse-glimmer-1.5-30b-q4tp.cmf muse-glimmer-1.5-30b-q4tp-turbo.cmf
 ```
 
-此时文件只增加文件头,不增加张量,所以普通文件的 DFlash 草稿模型同样适用(复制或链接为 turbo 文件的名字)。该文件头只在 CUDA 上生效,那里能容纳 4096 个精确行(`--exact-rows-cuda`),外加问题所关注位置周围的至多 2048 行:其他后端只能保留 248 行,此时该拟合在八个埋入的事实中只找到两个。在 Vulkan、DX12、Metal 和 CPU 上,以及在 0.9.79 之前的 cortiq 中,该文件按普通文件运行。提示词从 24 576 个词元起转入远场(`--seal`);更短的提示词,A100 用精确方式回答更快。
+此时文件只增加文件头,不增加张量,所以普通文件的 DFlash 草稿模型同样适用(复制或链接为 turbo 文件的名字)。该文件头只在 CUDA 上生效,那里能容纳 4096 个精确行(`--exact-rows-cuda`),外加问题所关注位置周围的至多 2048 行:其他后端只能保留 248 行,此时该拟合在八个埋入的事实中只找到两个。在 Vulkan、DX12、Metal 和 CPU 上,以及在 0.9.79 之前的 cortiq 中,该文件按普通文件运行。提示词从 32 768 个词元起转入远场(`--seal`);更短的提示词,A100 用精确方式回答更快。
 
 `scripts/dory/q27_final.sh` 和 `q27_quality.sh` 生成上面的表格,`q27_figures.py` 绘制图片,`JOURNAL_Q27_TURBO_2026-11-05.md` 记录尝试过的内容。
 

@@ -1154,8 +1154,8 @@ A tree sums its rows in another order, so a long answer can part from it where t
 
 **Turbo O(1) for the plain file.** `--o1 turbo` (or `CMF_O1=turbo`, `turbo:ROWS`) gives the 13 full-attention layers the far
 field once a prompt has 8 192 rows or more; a shorter one stays exact. No other file is needed. The prompt itself is read
-exactly, then sealed. Exact stay the window of 1 800 rows, 4 096 rows chosen by a fit for this model, and up to
-2 048 rows around the places the prompt's last 192 rows attend to, the question mostly ([SnapKV](https://arxiv.org/abs/2404.14469)'s
+exactly, then sealed. Exact stay the window of 1 800 rows, 4 096 rows chosen by a fit for this model, and a
+quarter of the text (2 048 to 24 576 rows; 2 048 on a card short of memory) around the places the prompt's last 192 rows attend to, the question mostly ([SnapKV](https://arxiv.org/abs/2404.14469)'s
 observation); 32 landmarks stand for the rest. The context may then pass 32 768 tokens.
 
 ```bash
@@ -1164,26 +1164,30 @@ CMF_GPU=cuda cortiq serve muse-glimmer-1.5-30b-q2tp.cmf --o1 turbo --port 8080
 ```
 
 - RTX 3060, q2tp, `CMF_HYB_INT=1`: at 60 626 tokens 26.3 tok/s against 20.4 exact (first token 213 s and 210 s); at 28 877
-  tokens exact is ahead, 27.5 against 25. On 24 GB, where the exact rows fit, exact was as fast at 28 877 tokens and
-  Turbo ahead at 60 626 (51.2 against 46.9).
+  tokens exact is ahead, 27.5 against 25.
 - Eight facts planted in 30 000, 90 000 and 400 000 characters (118 000 tokens), two texts each: all found, exact and Turbo.
 - Questions of two steps (the room of the person who keeps the blue folder, the two halves far apart) in 118 000 tokens: 8 of 8.
 - Wording is kept where the question points: asked what the text around a sentence in the middle of 29 000 tokens is about,
   Turbo tells it as the plain file does. What neither the question nor the fit names is known to it in outline only.
+- An overview of the whole text needs many exact rows. Asked for a summary of 124 000 tokens of documentation, `q4tp` with 2 048 of them described the first parts
+  only and made one up; with a quarter of the text it names every part and the figures checked are right (44 tok/s, 31 exact). `q2tp` then mixed up one line
+  of a table, `q8_2f` two scores of seven and one comparison; the three plain files made no such slip.
 - A chat's next turn does not read the conversation again: the card puts the full rows aside (up to 2 GB, where that much is
-  free) and seals them anew for the new question. Over 29 000 tokens on an A100 the next answer's first word comes after
-  2.2 s instead of 17.6 (0.4 with the plain file). On a card short of memory each turn past 8 192 rows reads from the start.
-- So Turbo is for long texts: from about 40 000 tokens on a card short of memory, from about 30 000 on a big one.
+  free) and seals them anew for the new question. The host keeps them as well where it has the memory (3 GB for 118 000 tokens,
+  with as much again left free), so only the new rows leave the card. On an A100 the next answer's first word comes after 2 s
+  over 39 000 tokens and 4.3 s over 118 000, where reading again takes 25 and 111 (0.4 over 29 000 with the plain file). The turn that
+  passes the seal reads the conversation once from its start. On a card short of memory each turn past 8 192 rows reads from the start.
+- So Turbo is for questions about long texts, from about 50 000 tokens: after 34 000 and 42 000 both ways write at about one speed (50.5 and 47.2 tok/s against 46.6 and 48.8).
 
 **The Turbo file.** [Muse-Glimmer-1.5-30B-Turbo-cmf](https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-Turbo-cmf) holds the same weights under a header that does
-this without a flag from 24 576 tokens, on CUDA, from cortiq 0.9.79; a shorter prompt is as fast exactly. A100 40 GB, `q4tp`, greedy, with the drafter, 300 tokens after a text of that length:
+this without a flag from 32 768 tokens, on CUDA, from cortiq 0.9.79; a shorter prompt is as fast exactly. A100 40 GB, `q4tp`, greedy, with the drafter, 300 tokens after a text of that length:
 
 | text, tokens | first token, s (plain) | first token, s (Turbo) | tok/s (plain) | tok/s (Turbo) |
 |---:|---:|---:|---:|---:|
-| 10 092 | 10.1 | 10.3 | 58.8 | **58.5** |
-| 29 201 | 21.0 | 21.8 | 54.8 | **56.1** |
-| 66 544 | 50.9 | 52.6 | 40.8 | **47.0** |
-| 124 286 | 118.8 | 121.9 | 31.4 | **50.8** |
+| 10 092 | 10.1 | 10.2 | 58.8 | **58.6** |
+| 29 201 | 21.0 | 21.1 | 54.8 | **54.2** |
+| 66 544 | 50.9 | 52.6 | 40.8 | **46.6** |
+| 124 286 | 118.8 | 121.8 | 31.4 | **39.3** |
 
 A prompt longer than the context is refused before it is read: 400 `context_length_exceeded` from `cortiq serve`.
 
@@ -1585,7 +1589,7 @@ CMF_GPU=cuda CMF_CUDA_DEVICES=0,1,2,3 CMF_CUDA_SPREAD=all CMF_NC_HOST_GB=92 CMF_
 | `CMF_SPEC_TREE=N` | the DFlash drafter's likeliest continuations as a tree of up to `N` verify rows (at most 16) instead of a chain; off by default |
 | `CMF_HYB_HOST_PART=P` | the percent of a gate/up pair past the card that the processor computes (q4tp, AVX-512 VNNI); 30 beside `CMF_HYB_INT` with 12 threads or more, else 0 |
 | `CMF_O1=turbo[:ROWS]` | the plain file with the far field for prompts of `ROWS` (8192) and more, as `--o1 turbo` |
-| `CMF_O1_ASK=N` | Turbo of Muse Glimmer: up to `N` rows stay exact around the places the prompt's last rows attend to (2048; `0`: none) |
+| `CMF_O1_ASK=N` | Turbo of Muse Glimmer: up to `N` rows stay exact around the places the prompt's last rows attend to (a quarter of the prompt, 2048 to 24576; 2048 on a card short of memory; `0`: none) |
 | `CMF_FAR_TURN=0` | a sealed conversation's full rows are not put aside on the card; its next turn reads it from the start |
 | `CMF_O1_PULL=0` | a Turbo prompt's rows come to the host after it is read, not beside the reading |
 | `CMF_KV_ROLLBACK=0` | a chat turn that parts from the last one reads the conversation from the start; by default a stack of full and sliding attention goes back to where the two part |

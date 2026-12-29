@@ -33,6 +33,10 @@ no Python, with the release's DFlash-2 drafter and its vision encoder beside the
 
 On a 24 GB NVIDIA L4 the calibrated 4-bit file writes code at 32.5 tok/s (14.4 without the drafter) and the 2-bit one at 37.3 (17.1). Their perplexity over 30 720 tokens of five kinds of text is 1.2 % and 15.2 % above the original's.
 
+A 12 GB card is enough too: on an RTX 3060 the 2-bit file writes code at 57.1 tok/s and JSON at 81.4 (cortiq 0.9.61, CUDA, `CMF_HYB_INT=1`).
+
+**Long texts:** [Muse-Glimmer-1.5-30B-Turbo-cmf](https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-Turbo-cmf) slows down less as the text grows. On an A100, after 124 000 tokens, it writes 39.3 tok/s against 31.4 of this file (cortiq 0.9.79, CUDA).
+
 [English](#quick-start) · [Русский](#документация-на-русском) · [中文](#中文说明)
 
 ## Quick start
@@ -46,6 +50,14 @@ CMF_GPU=cuda cortiq run muse-glimmer-1.5-30b-q4tp.cmf --reasoning-effort low --m
   --prompt "Write a Python function merge_intervals(intervals) that merges overlapping intervals."
 ```
 
+A 12 GB NVIDIA card, cortiq 0.9.61 or newer ([speed and settings](#cuda-·-nvidia-rtx-3060-12-gb)):
+
+```bash
+hf download infosave/Muse-Glimmer-1.5-30B-cmf muse-glimmer-1.5-30b-q2tp.cmf muse-glimmer-1.5-30b-q2tp.dflash.cmf --local-dir .
+CMF_GPU=cuda CMF_HYB_INT=1 cortiq run muse-glimmer-1.5-30b-q2tp.cmf --reasoning-effort low --max-tokens 1024 \
+  --prompt "Write a Python function merge_intervals(intervals) that merges overlapping intervals."
+```
+
 Vulkan or DX12 (a build without CUDA):
 
 ```bash
@@ -55,7 +67,7 @@ cortiq run muse-glimmer-1.5-30b-q4tp.cmf --reasoning-effort low --max-tokens 102
 ```
 
 Use cortiq 0.9.55 or newer. The drafter (`.dflash.cmf`) is loaded when it lies beside the model and the card holds
-both. The model always reasons before it answers; `--reasoning-effort` takes `low`, `medium`, `high` or `xhigh`, the
+both; with CUDA since 0.9.61 also on a 12 GB card. The model always reasons before it answers; `--reasoning-effort` takes `low`, `medium`, `high` or `xhigh`, the
 default. Without sampling flags an answer is sampled as the release recommends: temperature 1.0, top-p 0.95, top-k 64.
 
 ## Pictures
@@ -86,10 +98,19 @@ A picture takes one token per 28 × 28 pixels, 4 096 at most; a larger one is ma
 
 Fifteen questions about pictures with checkable answers (shapes, counting, a chart, an A4 invoice with small print, photographs, two pictures at once, a second turn, a Russian question): on CUDA `q4tp` 15 of 15, `q2tp` 15 of 15; on Vulkan `q4tp` 15 of 15, `q2tp` 15 of 15. The picture's rows were compared with Meta's `transformers` code in f32 on 12 pictures: mean cosine 0.9994 or higher on CUDA and 0.9996 on Vulkan; the release's own bf16 gives 0.965 to 0.989.
 
-| picture | question | answer of `q4tp` |
-|---|---|---|
-| <img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_invoice.png" width="240" alt="An A4 invoice"> | Give the invoice number, the total with its currency, and how many junction boxes were ordered.<br><br>In the numbered list below the table, which delivery note number stands on line 17, and at which dock was it accepted?<br><br>Что это за документ и до какого числа его нужно оплатить? Ответь одним предложением по-русски. | - **Invoice number:** 48213<br>- **Total:** 648.29 EUR<br>- **Junction boxes ordered:** 14<br><br>Line 17 is **delivery note 7892**, accepted at **dock 2**.<br><br>Это счёт № 48213, который нужно оплатить до 13 апреля 2026 года. |
-| <img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_cat.png" width="240" alt="A cat"> | What animal is this and what colour are its eyes? One sentence. | This is a cat with green eyes. |
+<a href="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_invoice.png"><img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_invoice.png" width="560" alt="An A4 invoice"></a>
+
+| question | answer of `q4tp` |
+|---|---|
+| Give the invoice number, the total with its currency, and how many junction boxes were ordered. | - **Invoice number:** 48213<br>- **Total:** 648.29 EUR<br>- **Junction boxes ordered:** 14 |
+| In the numbered list below the table, which delivery note number stands on line 17, and at which dock was it accepted? | Line 17 is **delivery note 7892**, accepted at **dock 2**. |
+| Что это за документ и до какого числа его нужно оплатить? Ответь одним предложением по-русски. | Это счёт № 48213, который нужно оплатить до 13 апреля 2026 года. |
+
+<a href="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_cat.png"><img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_cat.png" width="320" alt="A cat"></a>
+
+| question | answer of `q4tp` |
+|---|---|
+| What animal is this and what colour are its eyes? One sentence. | This is a cat with green eyes. |
 
 Photograph: “Chelsea” from scikit-image, public domain (CC0).
 
@@ -162,6 +183,9 @@ only, not OpenAI's hosted tools. More in [SERVER.md](https://github.com/infosave
 | `GET /health` | the server's state as JSON |
 | `/`, `/test`, `/settings` | the web interface: chat, a speed test of the model on this computer, settings changed while it runs |
 
+*Find the best settings* on `/settings` tries settings on this computer, measures each of them and shows the best (cortiq 0.9.61 or newer). Nothing is
+saved until you press *Keep it*.
+
 `CMF_MAX_SEQ` is the longest conversation a request may hold, 32 768 tokens by default. `--host 127.0.0.1` keeps the
 server local; the default is every interface, and no API key is checked.
 
@@ -171,7 +195,7 @@ server local; the default is every interface, and no API key is checked.
 |---|---:|---|---|---|
 | `muse-glimmer-1.5-30b-q4tp.cmf` | 15 812 595 817 | `f2c8f1bbcab32847a917c37a7fefc3b56ea1fb76327fa3340196396038dcfe74` | 4 bits, calibrated (GPTQ); embedding and head in 8 bits | a 24 GB card: the best accuracy that fits |
 | `muse-glimmer-1.5-30b-q4tp.dflash.cmf` | 1 759 813 632 | `93b3269c79c62f7cee4255a513b8b5840ca1e48b2690b9fb3a2414d367b18919` | the DFlash-2 drafter, 4 bits | beside the file of the same name |
-| `muse-glimmer-1.5-30b-q2tp.cmf` | 12 357 013 609 | `4d706fa0d22b10e3b90039dc831f16f44f43201d7c9643851b407d9e30635acf` | gate and up projections in 2 bits, the rest in 4, calibrated; embedding and head in 8 bits | a 16 GB card, or more speed |
+| `muse-glimmer-1.5-30b-q2tp.cmf` | 12 357 013 609 | `4d706fa0d22b10e3b90039dc831f16f44f43201d7c9643851b407d9e30635acf` | gate and up projections in 2 bits, the rest in 4, calibrated; embedding and head in 8 bits | a 12 or 16 GB card, or more speed |
 | `muse-glimmer-1.5-30b-q2tp.dflash.cmf` | 1 759 813 632 | `9c1abb10b20e83af066e3227e5238af3ceba45cd5919aeffb144a130222c0c82` | the DFlash-2 drafter, 4 bits | beside the file of the same name |
 | `muse-glimmer-1.5-30b-q8_2f.cmf` | 27 909 181 545 | `104d0165e44471b440b31d1960642e38b7d042c87a1e8aae4b3ce5c3f21f6d4c` | every matrix in 8 bits | a card with 32 GB of memory or more |
 | `muse-glimmer-1.5-30b-q8_2f.dflash.cmf` | 1 759 813 632 | `63a3165df33587e71de662f4cc92c02d23d69296c4661a8b2cbdc2139e9d25b7` | the DFlash-2 drafter, 4 bits | beside the file of the same name |
@@ -209,7 +233,7 @@ Ten small tasks through the server (code that is then run, SQL, JSON, arithmetic
 
 ## Performance
 
-cortiq 0.9.54 (CUDA) and 0.9.55 (Vulkan), `cortiq serve` with one slot: a function to write after N tokens of code, 256 tokens, greedy. Two runs, their mean; the runs differ by at most 20.6 % in decode. Peak card memory is `nvidia-smi`'s.
+On the L4: cortiq 0.9.54 (CUDA) and 0.9.55 (Vulkan), `cortiq serve` with one slot: a function to write after N tokens of code, 256 tokens, greedy. Two runs, their mean; the runs differ by at most 20.6 % in decode. Peak card memory is `nvidia-smi`'s.
 
 ### CUDA · NVIDIA L4
 
@@ -242,6 +266,35 @@ The drafter saves most on code and least on free text. `cortiq run`, greedy, 400
 | code | 29.8 | 14.2 | 45.5 | 16.8 |
 | English prose | 22.6 | 14.2 | 24.4 | 16.9 |
 | Russian | 18.2 | 14.2 | 20.4 | 16.9 |
+
+### CUDA · NVIDIA RTX 3060 12 GB
+
+NVIDIA RTX 3060 (12 GB), Core i9-11900K, 62 GB RAM, Linux, cortiq 0.9.61, `CMF_GPU=cuda`. Both files are larger than the card: the matrices
+that do not fit take turns on it, copied from memory while the layer before them is computed. The drafter stays on the card.
+
+![Both files on a 12 GB card](https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/rtx3060_cuda_en.png)
+
+`cortiq run`, greedy, 200 tokens after a short prompt, with the drafter, decode in tok/s:
+
+| text | `q2tp` | `q2tp`, `CMF_HYB_INT=1` | `q4tp` | `q4tp`, `CMF_HYB_INT=1` |
+|---|---:|---:|---:|---:|
+| code | 38.0 | 57.1 | 15.2 | 20.0 |
+| English prose | 27.8 | 38.9 | 10.6 | 13.3 |
+| JSON | 52.0 | 81.4 | 23.1 | 32.4 |
+| an explanation | 33.5 | 48.0 | 12.2 | 15.4 |
+
+A question about a long text, `CMF_HYB_INT=1`; the first token includes placing the weights on the card:
+
+| prompt, tokens | first token, s (`q2tp`) | decode, tok/s (`q2tp`) | first token, s (`q4tp`) | decode, tok/s (`q4tp`) |
+|---:|---:|---:|---:|---:|
+| 2 801 | 9.5 | 44.9 | 10.8 | 17.5 |
+| 10 392 | 30.7 | 33.0 | 32.4 | 14.1 |
+
+- In a chat only what is new is read: under a conversation of 11 700 tokens the second question is answered in 2.8 s with `q2tp` and in 7.0 s with `q4tp`. Reading everything again takes 37.4 s with `q2tp`.
+- `CMF_HYB_INT=1` computes the decode matrices in integers. The last digits of the logits differ from the default's; the answers in the first table are the same either way.
+- `CMF_SPEC_TREE=8` checks several continuations at once and can speed up prose; a long answer with it may differ from the default's.
+- `--o1 turbo` is for one very long text, from about 40 000 tokens: [CUDA.md](https://github.com/infosave2007/cmf/blob/master/docs/CUDA.md#muse-glimmer-on-a-12-gb-card).
+- Pictures work on this card too: both files answer the first question about the invoice above correctly. First token 6.2 s with `q2tp` and 7.4 s with `q4tp`, decode 62.9 and 25.6 tok/s (`CMF_HYB_INT=1`).
 
 ### Vulkan · NVIDIA L4
 
@@ -299,6 +352,10 @@ Rust без Python; рядом черновая модель DFlash-2 и код�
 
 На NVIDIA L4 (24 ГБ) откалиброванный 4-битный файл пишет код со скоростью 32,5 ток/с (без черновой модели 14,4), 2-битный — 37,3 (17,1). Перплексия на 30 720 токенах пяти видов текста выше, чем у оригинала, на 1,2 % и 15,2 %.
 
+Хватит и карты 12 ГБ: на RTX 3060 2-битный файл пишет код со скоростью 57,1 ток/с, JSON — 81,4 (cortiq 0.9.61, CUDA, `CMF_HYB_INT=1`).
+
+**Длинные тексты:** [Muse-Glimmer-1.5-30B-Turbo-cmf](https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-Turbo-cmf) с ростом текста замедляется меньше. На A100 после 124 000 токенов он пишет 39,3 ток/с против 31,4 у этого файла (cortiq 0.9.79, CUDA).
+
 ### Быстрый старт
 
 Карта NVIDIA через CUDA:
@@ -307,6 +364,14 @@ Rust без Python; рядом черновая модель DFlash-2 и код�
 cargo install --locked cortiq-cli --features cuda
 hf download infosave/Muse-Glimmer-1.5-30B-cmf muse-glimmer-1.5-30b-q4tp.cmf muse-glimmer-1.5-30b-q4tp.dflash.cmf --local-dir .
 CMF_GPU=cuda cortiq run muse-glimmer-1.5-30b-q4tp.cmf --reasoning-effort low --max-tokens 1024 \
+  --prompt "Напиши на Python функцию merge_intervals(intervals), которая объединяет пересекающиеся интервалы."
+```
+
+Карта NVIDIA 12 ГБ, cortiq 0.9.61 или новее ([скорость и настройки](#cuda-·-nvidia-rtx-3060-12-гб)):
+
+```bash
+hf download infosave/Muse-Glimmer-1.5-30B-cmf muse-glimmer-1.5-30b-q2tp.cmf muse-glimmer-1.5-30b-q2tp.dflash.cmf --local-dir .
+CMF_GPU=cuda CMF_HYB_INT=1 cortiq run muse-glimmer-1.5-30b-q2tp.cmf --reasoning-effort low --max-tokens 1024 \
   --prompt "Напиши на Python функцию merge_intervals(intervals), которая объединяет пересекающиеся интервалы."
 ```
 
@@ -319,7 +384,7 @@ cortiq run muse-glimmer-1.5-30b-q4tp.cmf --reasoning-effort low --max-tokens 102
 ```
 
 Нужен cortiq 0.9.55 или новее. Черновая модель (`.dflash.cmf`) подключается сама, если лежит рядом с основной и обе
-помещаются на карту. Модель всегда рассуждает перед ответом; `--reasoning-effort` принимает `low`, `medium`, `high` и
+помещаются на карту; через CUDA с версии 0.9.61 — и на карте 12 ГБ. Модель всегда рассуждает перед ответом; `--reasoning-effort` принимает `low`, `medium`, `high` и
 `xhigh` (по умолчанию). Если не задавать сэмплирование, действуют значения, которые рекомендует релиз: температура 1,0,
 top-p 0,95, top-k 64.
 
@@ -351,10 +416,19 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 
 Пятнадцать вопросов по картинкам с проверяемыми ответами (фигуры, счёт, диаграмма, счёт-фактура A4 с мелким текстом, фотографии, две картинки сразу, вторая реплика, вопрос по-русски): на CUDA `q4tp` — 15 из 15, `q2tp` — 15 из 15; на Vulkan `q4tp` — 15 из 15, `q2tp` — 15 из 15. Строки картинки сверены с кодом Meta из `transformers` в f32 на 12 картинках: средний косинус не ниже 0,9994 на CUDA и 0,9996 на Vulkan; собственный bf16 релиза даёт от 0,965 до 0,989.
 
-| картинка | вопрос | ответ `q4tp` |
-|---|---|---|
-| <img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_invoice.png" width="240" alt="An A4 invoice"> | Give the invoice number, the total with its currency, and how many junction boxes were ordered.<br><br>In the numbered list below the table, which delivery note number stands on line 17, and at which dock was it accepted?<br><br>Что это за документ и до какого числа его нужно оплатить? Ответь одним предложением по-русски. | - **Invoice number:** 48213<br>- **Total:** 648.29 EUR<br>- **Junction boxes ordered:** 14<br><br>Line 17 is **delivery note 7892**, accepted at **dock 2**.<br><br>Это счёт № 48213, который нужно оплатить до 13 апреля 2026 года. |
-| <img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_cat.png" width="240" alt="A cat"> | What animal is this and what colour are its eyes? One sentence. | This is a cat with green eyes. |
+<a href="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_invoice.png"><img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_invoice.png" width="560" alt="An A4 invoice"></a>
+
+| вопрос | ответ `q4tp` |
+|---|---|
+| Give the invoice number, the total with its currency, and how many junction boxes were ordered. | - **Invoice number:** 48213<br>- **Total:** 648.29 EUR<br>- **Junction boxes ordered:** 14 |
+| In the numbered list below the table, which delivery note number stands on line 17, and at which dock was it accepted? | Line 17 is **delivery note 7892**, accepted at **dock 2**. |
+| Что это за документ и до какого числа его нужно оплатить? Ответь одним предложением по-русски. | Это счёт № 48213, который нужно оплатить до 13 апреля 2026 года. |
+
+<a href="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_cat.png"><img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_cat.png" width="320" alt="A cat"></a>
+
+| вопрос | ответ `q4tp` |
+|---|---|
+| What animal is this and what colour are its eyes? One sentence. | This is a cat with green eyes. |
 
 Фотография — «Chelsea» из scikit-image, общественное достояние (CC0).
 
@@ -418,6 +492,9 @@ print(r.output_text)
 | `GET /health` | состояние сервера в JSON |
 | `/`, `/test`, `/settings` | веб-интерфейс: чат, проверка скорости модели на этом компьютере, настройки, которые меняются на ходу |
 
+Кнопка *Подобрать настройки* на `/settings` сама пробует настройки на этом компьютере, измеряет каждую и показывает лучшую (cortiq 0.9.61 или новее).
+Пока вы не нажмёте *Оставить*, ничего не сохраняется.
+
 `CMF_MAX_SEQ` — самый длинный диалог в одном запросе, по умолчанию 32 768 токенов. `--host 127.0.0.1` оставляет сервер
 локальным; по умолчанию он слушает все интерфейсы и ключ API не проверяет.
 
@@ -427,7 +504,7 @@ print(r.output_text)
 |---|---:|---|---|
 | `muse-glimmer-1.5-30b-q4tp.cmf` | 15 812 595 817 | 4 бита с калибровкой (GPTQ); эмбеддинги и голова в 8 битах | карта 24 ГБ: лучшая точность из тех, что помещаются |
 | `muse-glimmer-1.5-30b-q4tp.dflash.cmf` | 1 759 813 632 | черновая модель DFlash-2, 4 бита | рядом с файлом того же имени |
-| `muse-glimmer-1.5-30b-q2tp.cmf` | 12 357 013 609 | проекции gate и up в 2 битах, остальное в 4, с калибровкой; эмбеддинги и голова в 8 битах | карта 16 ГБ или нужна скорость |
+| `muse-glimmer-1.5-30b-q2tp.cmf` | 12 357 013 609 | проекции gate и up в 2 битах, остальное в 4, с калибровкой; эмбеддинги и голова в 8 битах | карта 12 или 16 ГБ или нужна скорость |
 | `muse-glimmer-1.5-30b-q2tp.dflash.cmf` | 1 759 813 632 | черновая модель DFlash-2, 4 бита | рядом с файлом того же имени |
 | `muse-glimmer-1.5-30b-q8_2f.cmf` | 27 909 181 545 | все матрицы в 8 битах | карта с 32 ГБ памяти и больше |
 | `muse-glimmer-1.5-30b-q8_2f.dflash.cmf` | 1 759 813 632 | черновая модель DFlash-2, 4 бита | рядом с файлом того же имени |
@@ -465,7 +542,7 @@ print(r.output_text)
 
 ### Скорость
 
-cortiq 0.9.54 (CUDA) и 0.9.55 (Vulkan), `cortiq serve` с одним слотом: написать функцию после N токенов кода, 256 токенов, greedy. Среднее двух прогонов, разброс генерации не больше 20,6 %. Пик памяти карты — по `nvidia-smi`.
+На L4: cortiq 0.9.54 (CUDA) и 0.9.55 (Vulkan), `cortiq serve` с одним слотом: написать функцию после N токенов кода, 256 токенов, greedy. Среднее двух прогонов, разброс генерации не больше 20,6 %. Пик памяти карты — по `nvidia-smi`.
 
 #### CUDA · NVIDIA L4
 
@@ -498,6 +575,35 @@ NVIDIA L4 (24 ГБ), 12 vCPU, 52 ГБ ОЗУ, Google Colab, `CMF_GPU=cuda`.
 | код | 29,8 | 14,2 | 45,5 | 16,8 |
 | английская проза | 22,6 | 14,2 | 24,4 | 16,9 |
 | русский текст | 18,2 | 14,2 | 20,4 | 16,9 |
+
+#### CUDA · NVIDIA RTX 3060 12 ГБ
+
+NVIDIA RTX 3060 (12 ГБ), Core i9-11900K, 62 ГБ ОЗУ, Linux, cortiq 0.9.61, `CMF_GPU=cuda`. Оба файла больше карты: матрицы, которым не хватило
+места, занимают её по очереди и копируются из памяти, пока считается предыдущий слой. Черновая модель остаётся на карте.
+
+![Оба файла на карте 12 ГБ](https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/rtx3060_cuda_ru.png)
+
+`cortiq run`, greedy, 200 токенов после короткого промпта, с черновой моделью, генерация в ток/с:
+
+| текст | `q2tp` | `q2tp`, `CMF_HYB_INT=1` | `q4tp` | `q4tp`, `CMF_HYB_INT=1` |
+|---|---:|---:|---:|---:|
+| код | 38,0 | 57,1 | 15,2 | 20,0 |
+| английская проза | 27,8 | 38,9 | 10,6 | 13,3 |
+| JSON | 52,0 | 81,4 | 23,1 | 32,4 |
+| объяснение | 33,5 | 48,0 | 12,2 | 15,4 |
+
+Вопрос по длинному тексту, `CMF_HYB_INT=1`; в первый токен входит размещение весов на карте:
+
+| промпт, токенов | первый токен, с (`q2tp`) | генерация, ток/с (`q2tp`) | первый токен, с (`q4tp`) | генерация, ток/с (`q4tp`) |
+|---:|---:|---:|---:|---:|
+| 2 801 | 9,5 | 44,9 | 10,8 | 17,5 |
+| 10 392 | 30,7 | 33,0 | 32,4 | 14,1 |
+
+- В чате читается только новое: в разговоре на 11 700 токенов `q2tp` отвечает на второй вопрос за 2,8 с, `q4tp` — за 7,0 с. Если читать всё заново, `q2tp` тратит 37,4 с.
+- `CMF_HYB_INT=1` считает матрицы генерации в целых числах. Последние знаки логитов отличаются от обычного режима; ответы в первой таблице совпали.
+- `CMF_SPEC_TREE=8` проверяет сразу несколько продолжений и может ускорить прозу; длинный ответ с ним может отличаться от обычного.
+- `--o1 turbo` нужен для одного очень длинного текста, примерно от 40 000 токенов: [CUDA.ru.md](https://github.com/infosave2007/cmf/blob/master/docs/CUDA.ru.md#muse-glimmer-на-карте-12-гб).
+- Картинки на этой карте тоже работают: оба файла верно отвечают на первый вопрос о счёте выше. Первый токен — 6,2 с у `q2tp` и 7,4 с у `q4tp`, генерация — 62,9 и 25,6 ток/с (`CMF_HYB_INT=1`).
 
 #### Vulkan · NVIDIA L4
 
@@ -553,6 +659,10 @@ DFlash-2 草稿模型和视觉编码器。
 
 在 24 GB 的 NVIDIA L4 上，经校准的 4 位文件写代码的速度为 32.5 tok/s（不用草稿模型为 14.4），2 位文件为 37.3（17.1）。在五类文本共 30 720 个 token 上，两者的困惑度分别比原始模型高 1.2 % 和 15.2 %。
 
+12 GB 显卡也够用：在 RTX 3060 上，2 位文件写代码为 57.1 tok/s，写 JSON 为 81.4 tok/s（cortiq 0.9.61，CUDA，`CMF_HYB_INT=1`）。
+
+**长文本：**[Muse-Glimmer-1.5-30B-Turbo-cmf](https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-Turbo-cmf) 在文本变长时减速更少。在 A100 上，124 000 个词元之后，它为 39.3 tok/s，本文件为 31.4 tok/s（cortiq 0.9.79，CUDA）。
+
 ### 快速开始
 
 NVIDIA 显卡，CUDA：
@@ -564,6 +674,14 @@ CMF_GPU=cuda cortiq run muse-glimmer-1.5-30b-q4tp.cmf --reasoning-effort low --m
   --prompt "用 Python 写一个函数 merge_intervals(intervals)，合并重叠的区间。"
 ```
 
+12 GB 的 NVIDIA 显卡，cortiq 0.9.61 或更新版本（[速度与设置](#cuda-·-nvidia-rtx-3060-12-gb-1)）：
+
+```bash
+hf download infosave/Muse-Glimmer-1.5-30B-cmf muse-glimmer-1.5-30b-q2tp.cmf muse-glimmer-1.5-30b-q2tp.dflash.cmf --local-dir .
+CMF_GPU=cuda CMF_HYB_INT=1 cortiq run muse-glimmer-1.5-30b-q2tp.cmf --reasoning-effort low --max-tokens 1024 \
+  --prompt "用 Python 写一个函数 merge_intervals(intervals)，合并重叠的区间。"
+```
+
 Vulkan 或 DX12（不含 CUDA 的构建）：
 
 ```bash
@@ -572,7 +690,7 @@ cortiq run muse-glimmer-1.5-30b-q4tp.cmf --reasoning-effort low --max-tokens 102
   --prompt "用 Python 写一个函数 merge_intervals(intervals)，合并重叠的区间。"
 ```
 
-需要 cortiq 0.9.55 或更新版本。草稿模型（`.dflash.cmf`）放在主模型旁边、且显卡装得下两者时自动加载。模型在回答前总会先推理；
+需要 cortiq 0.9.55 或更新版本。草稿模型（`.dflash.cmf`）放在主模型旁边、且显卡装得下两者时自动加载；使用 CUDA 时，自 0.9.61 起在 12 GB 显卡上也会加载。模型在回答前总会先推理；
 `--reasoning-effort` 可取 `low`、`medium`、`high` 或 `xhigh`（默认）。不指定采样参数时采用发布方推荐值：温度 1.0，top-p 0.95，
 top-k 64。
 
@@ -604,10 +722,19 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 
 十五个答案可核对的图片问题（图形、计数、图表、带小字的 A4 发票、照片、同时两张图片、第二轮对话、一个俄语问题）：CUDA 上 `q4tp` 15/15，`q2tp` 15/15；Vulkan 上 `q4tp` 15/15，`q2tp` 15/15。在 12 张图片上与 Meta 的 `transformers` 代码（f32）比较图片向量：平均余弦相似度在 CUDA 上不低于 0.9994，在 Vulkan 上不低于 0.9996；发布版本自身的 bf16 为 0.965 至 0.989。
 
-| 图片 | 问题 | `q4tp` 的回答 |
-|---|---|---|
-| <img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_invoice.png" width="240" alt="An A4 invoice"> | Give the invoice number, the total with its currency, and how many junction boxes were ordered.<br><br>In the numbered list below the table, which delivery note number stands on line 17, and at which dock was it accepted?<br><br>Что это за документ и до какого числа его нужно оплатить? Ответь одним предложением по-русски. | - **Invoice number:** 48213<br>- **Total:** 648.29 EUR<br>- **Junction boxes ordered:** 14<br><br>Line 17 is **delivery note 7892**, accepted at **dock 2**.<br><br>Это счёт № 48213, который нужно оплатить до 13 апреля 2026 года. |
-| <img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_cat.png" width="240" alt="A cat"> | What animal is this and what colour are its eyes? One sentence. | This is a cat with green eyes. |
+<a href="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_invoice.png"><img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_invoice.png" width="560" alt="An A4 invoice"></a>
+
+| 问题 | `q4tp` 的回答 |
+|---|---|
+| Give the invoice number, the total with its currency, and how many junction boxes were ordered. | - **Invoice number:** 48213<br>- **Total:** 648.29 EUR<br>- **Junction boxes ordered:** 14 |
+| In the numbered list below the table, which delivery note number stands on line 17, and at which dock was it accepted? | Line 17 is **delivery note 7892**, accepted at **dock 2**. |
+| Что это за документ и до какого числа его нужно оплатить? Ответь одним предложением по-русски. | Это счёт № 48213, который нужно оплатить до 13 апреля 2026 года. |
+
+<a href="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_cat.png"><img src="https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/example_cat.png" width="320" alt="A cat"></a>
+
+| 问题 | `q4tp` 的回答 |
+|---|---|
+| What animal is this and what colour are its eyes? One sentence. | This is a cat with green eyes. |
 
 照片为 scikit-image 中的 “Chelsea”，公有领域（CC0）。
 
@@ -669,6 +796,8 @@ print(r.output_text)
 | `GET /health` | 服务器状态（JSON） |
 | `/`、`/test`、`/settings` | 网页界面：聊天、在本机测试模型速度、运行中修改设置 |
 
+`/settings` 上的 *寻找最佳设置* 按钮会在本机上逐一尝试并测量各种设置，然后给出最佳方案（cortiq 0.9.61 或更新版本）。点击 *保留* 之前不会保存任何内容。
+
 `CMF_MAX_SEQ` 是单次请求允许的最长对话，默认 32 768 个 token。`--host 127.0.0.1` 使服务器仅本机可用；默认监听所有网络接口，
 且不校验 API 密钥。
 
@@ -678,7 +807,7 @@ print(r.output_text)
 |---|---:|---|---|
 | `muse-glimmer-1.5-30b-q4tp.cmf` | 15 812 595 817 | 4 位，经校准（GPTQ）；词嵌入和输出头为 8 位 | 24 GB 显卡：可装下的文件中精度最高 |
 | `muse-glimmer-1.5-30b-q4tp.dflash.cmf` | 1 759 813 632 | DFlash-2 草稿模型，4 位 | 放在同名文件旁边 |
-| `muse-glimmer-1.5-30b-q2tp.cmf` | 12 357 013 609 | gate 和 up 投影为 2 位，其余 4 位，经校准；词嵌入和输出头为 8 位 | 16 GB 显卡，或更看重速度 |
+| `muse-glimmer-1.5-30b-q2tp.cmf` | 12 357 013 609 | gate 和 up 投影为 2 位，其余 4 位，经校准；词嵌入和输出头为 8 位 | 12 或 16 GB 显卡，或更看重速度 |
 | `muse-glimmer-1.5-30b-q2tp.dflash.cmf` | 1 759 813 632 | DFlash-2 草稿模型，4 位 | 放在同名文件旁边 |
 | `muse-glimmer-1.5-30b-q8_2f.cmf` | 27 909 181 545 | 所有矩阵为 8 位 | 32 GB 及以上显存的显卡 |
 | `muse-glimmer-1.5-30b-q8_2f.dflash.cmf` | 1 759 813 632 | DFlash-2 草稿模型，4 位 | 放在同名文件旁边 |
@@ -716,7 +845,7 @@ SHA-256 校验和见英文表格。每个文件都包含源版本
 
 ### 速度
 
-cortiq 0.9.54 (CUDA) 和 0.9.55 (Vulkan)，`cortiq serve`，单槽位：在 N 个 token 的代码之后写一个函数，生成 256 个 token，贪心解码。取两次运行的平均值，生成速度相差不超过 20.6 %。显存峰值取自 `nvidia-smi`。
+L4 上：cortiq 0.9.54 (CUDA) 和 0.9.55 (Vulkan)，`cortiq serve`，单槽位：在 N 个 token 的代码之后写一个函数，生成 256 个 token，贪心解码。取两次运行的平均值，生成速度相差不超过 20.6 %。显存峰值取自 `nvidia-smi`。
 
 #### CUDA · NVIDIA L4
 
@@ -749,6 +878,34 @@ NVIDIA L4（24 GB），12 vCPU，52 GB 内存，Google Colab，`CMF_GPU=cuda`。
 | 代码 | 29.8 | 14.2 | 45.5 | 16.8 |
 | 英文散文 | 22.6 | 14.2 | 24.4 | 16.9 |
 | 俄文 | 18.2 | 14.2 | 20.4 | 16.9 |
+
+#### CUDA · NVIDIA RTX 3060 12 GB
+
+NVIDIA RTX 3060（12 GB），Core i9-11900K，62 GB 内存，Linux，cortiq 0.9.61，`CMF_GPU=cuda`。两个文件都比显存大：放不下的矩阵轮流占用显卡，在计算前一层时从内存复制过来。草稿模型始终留在显卡上。
+
+![12 GB 显卡上的两个文件](https://huggingface.co/infosave/Muse-Glimmer-1.5-30B-cmf/resolve/main/assets/rtx3060_cuda_zh.png)
+
+`cortiq run`，贪心解码，短提示词后生成 200 个 token，使用草稿模型，单位 tok/s：
+
+| 文本 | `q2tp` | `q2tp`，`CMF_HYB_INT=1` | `q4tp` | `q4tp`，`CMF_HYB_INT=1` |
+|---|---:|---:|---:|---:|
+| 代码 | 38.0 | 57.1 | 15.2 | 20.0 |
+| 英文散文 | 27.8 | 38.9 | 10.6 | 13.3 |
+| JSON | 52.0 | 81.4 | 23.1 | 32.4 |
+| 解释 | 33.5 | 48.0 | 12.2 | 15.4 |
+
+针对长文本的提问，`CMF_HYB_INT=1`；首个 token 的时间包含把权重放上显卡：
+
+| 提示词 token 数 | 首个 token，秒 (`q2tp`) | 生成，tok/s (`q2tp`) | 首个 token，秒 (`q4tp`) | 生成，tok/s (`q4tp`) |
+|---:|---:|---:|---:|---:|
+| 2 801 | 9.5 | 44.9 | 10.8 | 17.5 |
+| 10 392 | 30.7 | 33.0 | 32.4 | 14.1 |
+
+- 聊天时只读取新增内容：在 11 700 个 token 的对话中，`q2tp` 用 2.8 秒回答第二个问题，`q4tp` 用 7.0 秒；若全部重新读取，`q2tp` 需 37.4 秒。
+- `CMF_HYB_INT=1` 用整数计算生成阶段的矩阵。logits 的末几位与默认方式不同；第一张表中的回答完全相同。
+- `CMF_SPEC_TREE=8` 同时验证多个续写，可以加快散文；使用它时，长回答可能与默认方式不同。
+- `--o1 turbo` 用于约 40 000 个 token 以上的单篇超长文本：[CUDA.zh.md](https://github.com/infosave2007/cmf/blob/master/docs/CUDA.zh.md#12-gb-显卡上的-muse-glimmer)。
+- 图片在这张显卡上同样可用：两个文件都正确回答了上面关于发票的第一个问题。首个 token：`q2tp` 6.2 秒，`q4tp` 7.4 秒；生成：62.9 和 25.6 tok/s（`CMF_HYB_INT=1`）。
 
 #### Vulkan · NVIDIA L4
 

@@ -165,7 +165,7 @@ The file then gets the header alone and no tensor, so the DFlash drafter of the 
 named after the turbo file). The header is for CUDA alone, where 4096 exact rows fit (`--exact-rows-cuda`)
 and up to 2048 more around the places the question looks at: with the 248 the other
 backends hold, this fit found two planted facts of eight. On Vulkan, DX12, Metal and the processor, and in cortiq
-before 0.9.79, the file runs as the plain one it holds. A prompt goes over to the far field from 24 576 tokens (`--seal`); a
+before 0.9.79, the file runs as the plain one it holds. A prompt goes over to the far field from 32 768 tokens (`--seal`); a
 shorter one an A100 answers faster exactly.
 
 `scripts/dory/q27_final.sh` and `q27_quality.sh` run the tables above, `q27_figures.py` draws the figures, and
