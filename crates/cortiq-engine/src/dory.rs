@@ -143,6 +143,9 @@ pub const EXACT_FIT_ROWS: usize = 248;
 /// The same on CUDA (at most half the rows that can go): Muse Glimmer 30B, eight facts planted in 8 000 tokens, words as
 /// well as codes: 2 found with 248 rows, 7 with 1000, 8 with 2000. A row is 1 KB in each of its 13 full layers.
 pub const EXACT_FIT_ROWS_CUDA: usize = 4096;
+/// The prompt from which a turbo file of such a model goes over to the far field on CUDA. An A100 answers a shorter one
+/// faster exactly (Muse Glimmer q4tp after 10 092 tokens: 58.8 tok/s against 50.7, after 29 201: 54.8 against 56.1).
+pub const EXACT_FIT_SEAL_CUDA: usize = 24_576;
 
 /// The prompt's last rows whose attention names rows to keep exact beside the fit's (CUDA): the question, mostly.
 pub const LOOK_ROWS: usize = 192;
