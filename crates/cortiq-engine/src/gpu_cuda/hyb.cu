@@ -600,6 +600,37 @@ __device__ __forceinline__ int first_blk(const int* ci, int n, int rb)
     return win > 0 ? max(0, n - win) / rb : 0;
 }
 
+// A KV head's HPK query heads side by side, where HPK is a power of two: every lane sums its own columns of all of them, then
+// at each level of the tree it keeps half of the heads and hands the other half over, so a warp ends with head
+// `lane >> HEAD_LS` in each lane after 16 exchanges for 16 heads, not 80. The tree is that of the plain reduction
+// (lanes 16 apart first), so the sums are the same to the bit.
+#if HPK == 1 || HPK == 2 || HPK == 4 || HPK == 8 || HPK == 16
+#define HEADS_TREE 1
+#define HEAD_LS (HPK == 16 ? 1 : HPK == 8 ? 2 : HPK == 4 ? 3 : HPK == 2 ? 4 : 5)
+template <bool MAX>
+__device__ __forceinline__ float heads_tree(float (&a)[HPK], int lane)
+{
+    int o = 16;
+#pragma unroll
+    for (int h = HPK >> 1; h > 0; h >>= 1) {
+        const bool hi = lane & o;
+#pragma unroll
+        for (int j = 0; j < h; j++) {
+            const float mine = hi ? a[j + h] : a[j], theirs = __shfl_xor_sync(FULL, hi ? a[j] : a[j + h], o);
+            a[j] = MAX ? fmaxf(mine, theirs) : __fadd_rn(mine, theirs);
+        }
+        o >>= 1;
+    }
+#pragma unroll
+    for (int i = 0; i < HEAD_LS; i++) {
+        const float t = __shfl_xor_sync(FULL, a[0], o);
+        a[0] = MAX ? fmaxf(a[0], t) : __fadd_rn(a[0], t);
+        o >>= 1;
+    }
+    return a[0];
+}
+#endif
+
 // Decode attention of B rows at once, row b seeing the mirror's rows
 // [r0, r0 + n0 + b + 1) (the rows before the call, the call's rows up to its
 // own). S [B][nh][ncap], Mx [B][nh][nbcap], P [B][nbcap][nh][HD],
@@ -641,12 +672,50 @@ extern "C" __global__ void hy_scores(const float* __restrict__ qg, const u16* __
     for (int j = 0; j < HPK; j++)
 #pragma unroll
         for (int t = 0; t < DPL; t++) qv[j][t] = qg[(((size_t)g * B + b) * HPK + j) * HD + lane * DPL + t];
+#ifndef HEADS_TREE
     float mx[HPK];
 #pragma unroll
     for (int j = 0; j < HPK; j++) mx[j] = -INF;
+#endif
     const int row0 = blk * rb, row1 = min(row0 + rb, n);
     float* Sb = S + (size_t)b * nh * ncap;
     const u32* bm = BM ? BM + ((size_t)b * nkv + g) * mw : 0;
+#ifdef HEADS_TREE
+    // two rows of keys in flight; a lane holds the score of its own head
+    const int hl = lane >> HEAD_LS;
+    const bool own = (lane & ((1 << HEAD_LS) - 1)) == 0;
+    float* Sh = Sb + (size_t)(g * HPK + hl) * ncap;
+    float top = -INF;
+    for (int r1 = row0 + warp; r1 < row1; r1 += 2 * NW) {
+        float kv[2][DPL];
+        bool on[2];
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+            const int r = r1 + u * NW;
+            on[u] = r < row1 && !(r < lo || (r >= n0 && !((anc >> (r - n0)) & 1u)) || (bm && !routed(bm, r >> bshift)));
+            if (on[u]) hdpl(Km + ((size_t)(r0 + r) * nkv + g) * HD + lane * DPL, kv[u]);
+        }
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+            const int r = r1 + u * NW;
+            if (r >= row1) break;
+            float a = -INF;
+            if (on[u]) {
+                float as[HPK];
+#pragma unroll
+                for (int j = 0; j < HPK; j++) {
+                    as[j] = 0.0f;
+#pragma unroll
+                    for (int t = 0; t < DPL; t++) as[j] = fmaf(qv[j][t], kv[u][t], as[j]);
+                }
+                a = __fmul_rn(heads_tree<false>(as, lane), scale);
+                top = fmaxf(top, a);
+            }
+            if (own) Sh[r] = a;
+        }
+    }
+    if (own) sm[warp][hl] = top;
+#else
     for (int r = row0 + warp; r < row1; r += NW) {
         if (r < lo || (r >= n0 && !((anc >> (r - n0)) & 1u)) || (bm && !routed(bm, r >> bshift))) {
             if (lane == 0)
@@ -669,6 +738,7 @@ extern "C" __global__ void hy_scores(const float* __restrict__ qg, const u16* __
     }
     if (lane == 0)
         for (int j = 0; j < HPK; j++) sm[warp][j] = mx[j];
+#endif
     __syncthreads();
     if (tid < HPK) {
         float m = -INF;
@@ -708,6 +778,61 @@ __device__ __forceinline__ void values_body(const float* __restrict__ S, const f
     const int nblk = (n + rb - 1) / rb, q0 = first_blk(ci, reach(ci, n0, b), rb);
     if (blk >= nblk || blk < q0) return;
     const float* Sb = S + (size_t)b * nh * ncap;
+    float acc[HPK][DPL];
+#pragma unroll
+    for (int j = 0; j < HPK; j++)
+#pragma unroll
+        for (int t = 0; t < DPL; t++) acc[j][t] = 0.0f;
+    const int row0 = blk * rb, row1 = min(row0 + rb, n);
+    const u32* bm = BM ? BM + ((size_t)b * nkv + g) * mw : 0;
+#ifdef HEADS_TREE
+    // a lane weighs the rows for its own head (`heads_tree`) and hands the weight to the others: one load of the scores a row,
+    // two rows in flight, where a lane that read every head's waited for the memory 16 times a row
+    const int hl = lane >> HEAD_LS;
+    const bool own = (lane & ((1 << HEAD_LS) - 1)) == 0;
+    const float* Sh = Sb + (size_t)(g * HPK + hl) * ncap;
+    float ms[HPK];
+#pragma unroll
+    for (int j = 0; j < HPK; j++) ms[j] = -INF;
+    for (int q = q0 + lane; q < nblk + extra; q += 32)
+#pragma unroll
+        for (int j = 0; j < HPK; j++) ms[j] = fmaxf(ms[j], Mx[((size_t)b * nh + g * HPK + j) * nbcap + q]);
+    float mh = heads_tree<true>(ms, lane), eh = 0.0f;
+    // a learned sink logit joins the max (and, the first block, the weights) with no value
+    if (sink) mh = fmaxf(mh, sink[g * HPK + hl]);
+    for (int r1 = row0 + warp; r1 < row1; r1 += 2 * NW) {
+        float vv[2][DPL], sc[2];
+        bool on[2];
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+            const int r = r1 + u * NW;
+            // a key outside the row's routed blocks: its score is -inf, no weight
+            on[u] = r < row1 && !(bm && !routed(bm, r >> bshift));
+            if (on[u]) {
+                sc[u] = Sh[r];
+                hdpl(Vm + ((size_t)(r0 + r) * nkv + g) * HD + lane * DPL, vv[u]);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+            if (!on[u]) continue;
+            const float e = expf(__fsub_rn(sc[u], mh));
+            eh = __fadd_rn(eh, e);
+#pragma unroll
+            for (int j = 0; j < HPK; j++) {
+                const float ej = __shfl_sync(FULL, e, j << HEAD_LS);
+#pragma unroll
+                for (int t = 0; t < DPL; t++) acc[j][t] = fmaf(ej, vv[u][t], acc[j][t]);
+            }
+        }
+    }
+    float mx[HPK], es[HPK];
+#pragma unroll
+    for (int j = 0; j < HPK; j++) {
+        mx[j] = __shfl_sync(FULL, mh, j << HEAD_LS);
+        es[j] = __shfl_sync(FULL, eh, j << HEAD_LS);
+    }
+#else
     float mx[HPK];
 #pragma unroll
     for (int j = 0; j < HPK; j++) {
@@ -718,16 +843,9 @@ __device__ __forceinline__ void values_body(const float* __restrict__ S, const f
         if (sink) m = fmaxf(m, sink[g * HPK + j]);
         mx[j] = m;
     }
-    float acc[HPK][DPL];
     float es[HPK];
 #pragma unroll
-    for (int j = 0; j < HPK; j++) {
-        es[j] = 0.0f;
-#pragma unroll
-        for (int t = 0; t < DPL; t++) acc[j][t] = 0.0f;
-    }
-    const int row0 = blk * rb, row1 = min(row0 + rb, n);
-    const u32* bm = BM ? BM + ((size_t)b * nkv + g) * mw : 0;
+    for (int j = 0; j < HPK; j++) es[j] = 0.0f;
     for (int r = row0 + warp; r < row1; r += NW) {
         // a key outside the row's routed blocks: its score is -inf, no weight
         if (bm && !routed(bm, r >> bshift)) continue;
@@ -742,6 +860,7 @@ __device__ __forceinline__ void values_body(const float* __restrict__ S, const f
             for (int t = 0; t < DPL; t++) acc[j][t] = fmaf(e, vv[t], acc[j][t]);
         }
     }
+#endif
     float* Pb = P + (size_t)b * nbcap * nh * HD;
     float* Eb = E + (size_t)b * nbcap * nh;
     if (lane == 0)
@@ -758,7 +877,12 @@ __device__ __forceinline__ void values_body(const float* __restrict__ S, const f
         for (int o = tid; o < min((int)SPJ, HPK - j0) * HD; o += blockDim.x) {
             const int j = o / HD, d = o % HD;
             float s = 0.0f;
-            for (int w = 0; w < NW; w++) s = __fadd_rn(s, sp[w][j][d]);
+            if (NW == 8) {
+#pragma unroll
+                for (int w = 0; w < 8; w++) s = __fadd_rn(s, sp[w][j][d]);
+            } else {
+                for (int w = 0; w < NW; w++) s = __fadd_rn(s, sp[w][j][d]);
+            }
             Pb[((size_t)blk * nh + g * HPK + j0 + j) * HD + d] = s;
         }
     }

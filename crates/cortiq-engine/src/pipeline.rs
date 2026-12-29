@@ -6346,32 +6346,43 @@ impl Pipeline {
         let mut slots: Vec<Option<&mut crate::kv_cache::LayerKvCache>> = self.kv_cache.layers.iter_mut().map(Some).collect();
         let mut jobs: Vec<(&mut crate::kv_cache::LayerKvCache, usize)> =
             todo.iter().filter_map(|&(li, nh)| slots[li].take().map(|c| (c, nh))).collect();
-        for run in jobs.chunks_mut(par) {
-            let done: Vec<Result<bool, String>> = if run.len() == 1 {
-                let (c, nh) = &mut run[0];
-                let was = c.o1_sealed();
-                vec![c.o1_seal_checked(*nh).map(|ok| ok && !was)]
-            } else {
-                std::thread::scope(|s| {
-                    let hs: Vec<_> = run
-                        .iter_mut()
-                        .map(|(c, nh)| {
-                            let nh = *nh;
-                            s.spawn(move || {
-                                let was = c.o1_sealed();
-                                c.o1_seal_checked(nh).map(|ok| ok && !was)
-                            })
-                        })
-                        .collect();
-                    hs.into_iter()
-                        .map(|h| h.join().unwrap_or_else(|_| Err("o1 seal: a layer's thread panicked".into())))
-                        .collect()
-                })
-            };
-            for r in done {
-                sealed_now += r? as usize;
+        // the drafter's block is built while the seal runs: the card waits for the host's sums anyway, and the first round
+        // after them would pay for it
+        #[cfg(feature = "cuda")]
+        let block = self.dflash.as_deref().filter(|_| participating && crate::gpu::cuda_active());
+        std::thread::scope(|_s| -> Result<(), String> {
+            #[cfg(feature = "cuda")]
+            if let Some(d) = block {
+                _s.spawn(move || d.dev_ready());
             }
-        }
+            for run in jobs.chunks_mut(par) {
+                let done: Vec<Result<bool, String>> = if run.len() == 1 {
+                    let (c, nh) = &mut run[0];
+                    let was = c.o1_sealed();
+                    vec![c.o1_seal_checked(*nh).map(|ok| ok && !was)]
+                } else {
+                    std::thread::scope(|s| {
+                        let hs: Vec<_> = run
+                            .iter_mut()
+                            .map(|(c, nh)| {
+                                let nh = *nh;
+                                s.spawn(move || {
+                                    let was = c.o1_sealed();
+                                    c.o1_seal_checked(nh).map(|ok| ok && !was)
+                                })
+                            })
+                            .collect();
+                        hs.into_iter()
+                            .map(|h| h.join().unwrap_or_else(|_| Err("o1 seal: a layer's thread panicked".into())))
+                            .collect()
+                    })
+                };
+                for r in done {
+                    sealed_now += r? as usize;
+                }
+            }
+            Ok(())
+        })?;
         drop(jobs);
         drop(slots);
         self.o1_note_transition();
@@ -6764,7 +6775,7 @@ impl Pipeline {
 
     /// The rows this seal keeps exact (`CMF_O1_EXACT=FILE:rows`), the same in every layer.
     fn o1_choose_exact_rows(&mut self) {
-        let Some(mut x) = self.o1_exact_cfg().cloned() else { return };
+        let Some(x) = self.o1_exact_cfg().cloned() else { return };
         let Some(c) = self.o1_cfg.clone() else { return };
         let layers: Vec<usize> = (0..self.num_layers)
             .filter(|&li| self.o1_flags.get(li).copied().unwrap_or(false) && self.kv_cache.layers[li].seq_len > 0 && self.kv_cache.layers[li].o1_is_collecting())
@@ -6775,9 +6786,6 @@ impl Pipeline {
         let target = self.kv_cache.layers[first].o1_pending_boundary().unwrap_or(floor).max(floor);
         if rows < target || layers.iter().any(|&li| self.kv_cache.layers[li].seq_len != rows) {
             return;
-        }
-        if x.budget > crate::dory::EXACT_FIT_ROWS && crate::gpu::cuda_active() {
-            x.budget = x.budget.max(rows.checked_div(crate::dory::exact_share()).unwrap_or(0));
         }
         let t0 = std::time::Instant::now();
         let (nk, hd) = (self.kv_cache.layers[first].num_kv_heads, self.kv_cache.layers[first].head_dim);

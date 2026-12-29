@@ -490,7 +490,7 @@ fn load_funcs_as(c: &Ctx, hpk: usize, hd: usize, reads: Option<Reads>) -> Res<HF
     }
     let mmpk32 = [func(module, "hy_mmpkp_1_1_32_6")?, func(module, "hy_mmpk_1_1_32_6")?, func(module, "hy_mmpk_2_1_32_6")?, func(module, "hy_mmpk_4_1_32_6")?];
     Ok(HFuncs {
-        pf: reads.filter(|_| std::env::var_os("CMF_HYB_PF").is_none()).map_or_else(pf_on, |r| r.ahead),
+        pf: reads.filter(|_| std::env::var_os("CMF_HYB_PF").is_none()).map_or_else(tiles_ahead, |r| r.ahead),
         mmp,
         mmpk,
         mmpkp,
@@ -1486,6 +1486,12 @@ fn pf_on() -> bool {
         Ok("0") => false,
         _ => super::cc_major() >= 8,
     })
+}
+
+/// [`pf_on`] for the tile sets. Off on an A100: a decode row of Muse Glimmer 1.5 took 100 us a matrix set with the
+/// prefetch against 81 without (there is no early launch on it to hide the wait behind).
+fn tiles_ahead() -> bool {
+    pf_on() && (!super::cc_80() || std::env::var_os("CMF_HYB_PF").is_some())
 }
 
 /// The tile launch of a window of `n` rows (at most 16): n tiles of 4 rows.

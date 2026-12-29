@@ -170,12 +170,6 @@ pub fn with_asked(keep: Vec<usize>, look: &[f32], free: std::ops::Range<usize>, 
     asked.into_iter().collect()
 }
 
-/// On CUDA one row in this many of a long prompt stays exact where that is more than the file's own number
-/// (`CMF_O1_SHARE=N`; 0: the file's number at any length).
-pub fn exact_share() -> usize {
-    std::env::var("CMF_O1_SHARE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8)
-}
-
 /// The exact rows' weights of a model the engine has a fit for (`scripts/dory/router/q27_feat.py`), for a file that
 /// carries none (`--o1 turbo`): Muse Glimmer 1.5 30B, of any quantization. Empty: no fit.
 pub fn exact_fit(model: &cortiq_core::CmfModel) -> Vec<f32> {

@@ -1312,6 +1312,12 @@ pub(crate) fn cc_major() -> u32 {
     CC_MAJOR.load(Ordering::SeqCst)
 }
 
+/// Compute capability 8.0 (A100): a default measured on that card alone.
+static CC_80: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn cc_80() -> bool {
+    CC_80.load(Ordering::SeqCst)
+}
+
 /// Compute capability 7.0 (Tesla V100). The kernels and defaults measured on that card alone apply only there.
 static VOLTA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) fn volta() -> bool {
@@ -1470,6 +1476,7 @@ fn init_at(ordinal: i32) -> Res<Ctx> {
     let minor = attr(cs::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR);
     CC_MAJOR.store(major as u32, Ordering::SeqCst);
     VOLTA.store((major, minor) == (7, 0), Ordering::SeqCst);
+    CC_80.store((major, minor) == (8, 0), Ordering::SeqCst);
     CC_86.store((major, minor) == (8, 6), Ordering::SeqCst);
     SM_COUNT.store(attr(cs::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT) as u32, Ordering::SeqCst);
     let arch = match (major, minor) {
