@@ -9251,6 +9251,16 @@ impl Pipeline {
             // GDN states there before the next chunk runs
             let snap_at = if o1_arch.is_none() && !o1_batch_ready { self.gdn_snap_target(input_ids, pos) } else { None };
             while pos < input_ids.len() {
+                // a stopped request leaves its reading at the next chunk; read to its end it kept the card from the others
+                if self.cancel.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    #[cfg(not(target_os = "macos"))]
+                    crate::gpu::set_batch_kv_hint(0);
+                    if o1_arch.is_some() {
+                        crate::gpu::o1_acap_end();
+                    }
+                    self.finish_generation(&mut mtp, &mut router, true);
+                    return Ok(cancelled_reading(input_ids.len()));
+                }
                 // The prompt's last rows read the rows chosen just before them.
                 if pos >= tail_from {
                     if let Some(mut a) = o1_arch.take() {
