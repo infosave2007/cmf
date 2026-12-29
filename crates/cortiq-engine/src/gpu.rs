@@ -4695,6 +4695,7 @@ pub fn o1_look_take() -> Option<Vec<f32>> {
 }
 
 /// A layer's prompt rows off the card (`o1_pull_end`): K and V a KV head `[row][hd]`, the kept queries `[row][head][hd]`.
+#[derive(Default)]
 pub struct PulledRows {
     pub k: Vec<Vec<f32>>,
     pub v: Vec<Vec<f32>>,
@@ -4702,12 +4703,12 @@ pub struct PulledRows {
 }
 
 /// The rows of `layers` leave the card while the prompt is still read (CUDA; see `gpu_cuda::o1_pull_begin`). False: not here.
-pub fn o1_pull_begin(kv_id: u64, layers: &[usize], n: usize, nkv: usize, hd: usize, q_all: usize, q0: &mut Vec<Vec<f32>>) -> bool {
+pub fn o1_pull_begin(kv_id: u64, layers: &[usize], n: usize, nkv: usize, hd: usize, q_all: usize, held: &mut Vec<PulledRows>) -> bool {
     #[cfg(feature = "cuda")]
     if backend() == Backend::Cuda {
-        return crate::gpu_cuda::o1_pull_begin(kv_id, layers, n, nkv, hd, q_all, q0);
+        return crate::gpu_cuda::o1_pull_begin(kv_id, layers, n, nkv, hd, q_all, held);
     }
-    let _ = (kv_id, layers, n, nkv, hd, q_all, q0);
+    let _ = (kv_id, layers, n, nkv, hd, q_all, held);
     false
 }
 

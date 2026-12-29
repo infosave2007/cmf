@@ -5687,10 +5687,10 @@ impl Pipeline {
         if n == 0 || !crate::gpu::graph_far_rewind(self.graph_kv_id, self.num_layers, &self.far_layers(), n) {
             return false;
         }
-        let traces: Vec<Vec<f32>> = self.kv_cache.layers.iter_mut().map(|l| std::mem::take(&mut l.o1_trace)).collect();
+        let held: Vec<_> = self.kv_cache.layers.iter_mut().map(|l| (std::mem::take(&mut l.o1_trace), l.o1_rows.take())).collect();
         self.kv_cache.clear();
-        for (l, q) in self.kv_cache.layers.iter_mut().zip(traces) {
-            l.o1_trace = q;
+        for (l, h) in self.kv_cache.layers.iter_mut().zip(held) {
+            (l.o1_trace, l.o1_rows) = h;
         }
         self.clear_history();
         self.graph_logits = None;
@@ -6907,16 +6907,26 @@ impl Pipeline {
         // A backend may hand back the kept rows alone (CUDA gathers them on the card).
         let strided = crate::gpu::o1_qcap_stride(QT_STRIDE);
         let mut qs: Vec<Vec<f32>> = vec![Vec::new(); o1_layers.len()];
+        let mut kept: Vec<(Vec<Vec<f32>>, Vec<Vec<f32>>)> = Vec::new();
         if from > 0 {
-            // the turn before left the first rows on the card and their queries here
+            // the turn before left the first rows on the card and their queries here, the rows themselves too where there was room
             let held = from.div_ceil(QT_STRIDE) * qrow;
             for (q, &li) in qs.iter_mut().zip(&o1_layers) {
-                *q = std::mem::take(&mut self.kv_cache.layers[li].o1_trace);
+                let cache = &mut self.kv_cache.layers[li];
+                *q = std::mem::take(&mut cache.o1_trace);
+                kept.extend(cache.o1_rows.take());
                 if !strided || q.len() < held {
                     let _ = crate::gpu::o1_qcap_take();
                     return Err("O(1) prefix: the last turn's queries are gone".into());
                 }
                 q.truncate(held);
+            }
+            let whole = |x: &[Vec<f32>]| x.len() == nkv && x.iter().all(|h| h.len() >= from * hd);
+            if kept.len() != o1_layers.len() || !kept.iter().all(|(k, v)| whole(k) && whole(v)) {
+                kept.clear();
+            }
+            for h in kept.iter_mut().flat_map(|(k, v)| k.iter_mut().chain(v)) {
+                h.truncate(from * hd);
             }
         }
         // the prompt's tail for the draft head over the far field
@@ -6982,9 +6992,18 @@ impl Pipeline {
                 }
             }
             if pos == from && may_pull {
-                pull = crate::gpu::o1_pull_begin(self.graph_kv_id, &o1_layers, n, nkv, hd, q_all, &mut qs);
+                let first = if kept.is_empty() { 0 } else { from };
+                kept.resize_with(o1_layers.len(), Default::default);
+                let mut held: Vec<_> = std::mem::take(&mut kept).into_iter().zip(std::mem::take(&mut qs)).map(|((k, v), q)| crate::gpu::PulledRows { k, v, q }).collect();
+                pull = crate::gpu::o1_pull_begin(self.graph_kv_id, &o1_layers, n, nkv, hd, q_all, &mut held);
                 if pull {
-                    drain_from = 0;
+                    drain_from = first;
+                } else {
+                    qs = held.into_iter().map(|h| h.q).collect();
+                    if qs.len() != o1_layers.len() {
+                        let _ = crate::gpu::o1_qcap_take();
+                        return Err("O(1) prefix: no thread for the rows' readback".into());
+                    }
                 }
             }
             undrained += 1;
@@ -7039,6 +7058,9 @@ impl Pipeline {
             let rows = crate::gpu::o1_pull_end();
             let _ = crate::gpu::o1_qcap_take();
             let rows = rows.filter(|r| r.len() == o1_layers.len()).ok_or("O(1) prefix: the rows' readback failed")?;
+            // the rows stay for the next turn where as much again is free, and 8 GB at least
+            let bytes = (o1_layers.len() * n * nkv * hd * 8) as u64;
+            let keep = crate::expert_store::host_available_bytes().is_some_and(|f| f >= bytes.max(8 << 30));
             for (&li, r) in o1_layers.iter().zip(rows) {
                 let cache = &mut self.kv_cache.layers[li];
                 if r.q.len() != q_all || !cache.adopt_rows(r.k, r.v, n, Some((self.graph_kv_id, li))) {
@@ -7047,6 +7069,7 @@ impl Pipeline {
                 cache.o1_set_q_stride(QT_STRIDE);
                 cache.o1_set_q_trace(r.q);
                 cache.o1_keep_trace = true;
+                cache.o1_keep_rows = keep;
             }
             if prof {
                 eprintln!(

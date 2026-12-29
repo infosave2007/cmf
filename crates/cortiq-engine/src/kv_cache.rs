@@ -163,6 +163,10 @@ pub struct LayerKvCache {
     /// The seal's query trace stays for the conversation's next turn: asked for, and there.
     pub(crate) o1_keep_trace: bool,
     pub(crate) o1_trace: Vec<f32>,
+    /// So do the seal's own rows (K, V a head), where the host has room for them: the next turn reads only its new ones off
+    /// the card.
+    pub(crate) o1_keep_rows: bool,
+    pub(crate) o1_rows: Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)>,
     /// The card's rows these are (sequence, layer), from `adopt_rows` to the seal.
     o1_mirror: Option<(u64, usize)>,
     /// The geometry of the last `o1_begin`.
@@ -328,6 +332,8 @@ impl LayerKvCache {
             o1_mirror: None,
             o1_keep_trace: false,
             o1_trace: Vec::new(),
+            o1_keep_rows: false,
+            o1_rows: None,
             o1_params: None,
             o1_transitioned: false,
             bounded: None,
@@ -1037,10 +1043,9 @@ impl LayerKvCache {
         }
         // The states now carry everything decode needs — release the
         // O(context) storage (this is the memory claim, not a cosmetic).
-        for h in 0..self.num_kv_heads {
-            self.k[h] = Vec::new();
-            self.v[h] = Vec::new();
-        }
+        let empty = || (0..self.num_kv_heads).map(|_| Vec::new()).collect::<Vec<Vec<f32>>>();
+        let rows = (std::mem::replace(&mut self.k, empty()), std::mem::replace(&mut self.v, empty()));
+        self.o1_rows = (std::mem::take(&mut self.o1_keep_rows) && self.o1_keep_trace).then_some(rows);
         self.kv_rows_changed(0);
         self.imp = Vec::new();
         self.o1_trace = if std::mem::take(&mut self.o1_keep_trace) { trace } else { Vec::new() };
@@ -1930,6 +1935,8 @@ impl LayerKvCache {
         self.o1_mirror = None;
         self.o1_keep_trace = false;
         self.o1_trace = Vec::new();
+        self.o1_keep_rows = false;
+        self.o1_rows = None;
         // The bounded ring is zeroed in place: its size is a property of
         // the file, not of the conversation.
         if let Some(b) = self.bounded.as_mut() {
@@ -2645,6 +2652,27 @@ mod tests {
         assert_eq!((&whole.k, &whole.v, &whole.imp, whole.seq_len), (&one.k, &one.v, &one.imp, one.seq_len));
         assert_eq!(whole.kv_abs_max(), one.kv_abs_max());
         assert!(!whole.adopt_rows(k, v, n, None), "the cache holds rows already");
+    }
+
+    /// A seal leaves its rows and queries aside only when asked to, and `clear` drops them.
+    #[test]
+    fn a_seal_keeps_its_rows_only_when_asked() {
+        let (heads, hd, n) = (2usize, 4usize, 40usize);
+        let wave = |a: f32| (0..n * hd).map(|i| (i as f32 * a).sin()).collect::<Vec<f32>>();
+        let (k, v) = (vec![wave(0.7), wave(0.3)], vec![wave(0.2), wave(0.9)]);
+        for keep in [false, true] {
+            let mut c = LayerKvCache::new(heads, hd);
+            c.mode = KvMode::F32;
+            c.o1_begin(4, 8, 1, crate::nystrom::O1Rect::Aggregate);
+            assert!(c.adopt_rows(k.clone(), v.clone(), n, None));
+            c.o1_set_q_trace((0..n * heads * hd).map(|i| (i as f32 * 0.5).cos()).collect());
+            (c.o1_keep_trace, c.o1_keep_rows) = (true, keep);
+            assert!(c.o1_seal(heads));
+            assert!(c.k.iter().chain(&c.v).all(Vec::is_empty) && c.o1_trace.len() == n * heads * hd);
+            assert_eq!(c.o1_rows, keep.then(|| (k.clone(), v.clone())));
+            c.clear();
+            assert!(c.o1_rows.is_none() && c.o1_trace.is_empty());
+        }
     }
 
     /// The lazy K/V maximum the wgpu prefill's f16 guard reads: rows a

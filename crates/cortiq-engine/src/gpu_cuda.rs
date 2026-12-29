@@ -4405,9 +4405,9 @@ struct PullPlan {
 }
 
 /// Start pulling the rows of `layers` (after the first chunk of an `n`-row prompt, whose mirrors then hold all of it), behind
-/// the queries `q0` a layer has from the turn before.
+/// what each layer has from the turn before: its queries, and its rows where they were kept.
 /// False: a mirror is not one of f16 rows from 0 with room for the prompt; the rows are read at the end, as before.
-pub fn o1_pull_begin(kv_id: u64, layers: &[usize], n: usize, nkv: usize, hd: usize, q_all: usize, q0: &mut Vec<Vec<f32>>) -> bool {
+pub fn o1_pull_begin(kv_id: u64, layers: &[usize], n: usize, nkv: usize, hd: usize, q_all: usize, held: &mut Vec<crate::gpu::PulledRows>) -> bool {
     let Some(c) = ctx() else { return false };
     let at: Option<Vec<(u64, u64)>> = {
         let st = c.st.lock().unwrap();
@@ -4420,12 +4420,12 @@ pub fn o1_pull_begin(kv_id: u64, layers: &[usize], n: usize, nkv: usize, hd: usi
             })
             .collect()
     };
-    let Some(at) = at.filter(|at| at.len() == q0.len()) else { return false };
+    let Some(at) = at.filter(|at| at.len() == held.len()) else { return false };
     let plan = PullPlan { at, n, nkv, hd, q_all };
     let (tx, rx) = std::sync::mpsc::sync_channel::<PullJob>(1);
     let (used, back) = std::sync::mpsc::channel::<Buf>();
-    let q0 = std::mem::take(q0);
-    let Ok(th) = std::thread::Builder::new().name("cmf-o1-rows".into()).spawn(move || pull_loop(c, &plan, q0, rx, used)) else { return false };
+    let held = std::mem::take(held);
+    let Ok(th) = std::thread::Builder::new().name("cmf-o1-rows".into()).spawn(move || pull_loop(c, &plan, held, rx, used)) else { return false };
     PULL.with(|p| *p.borrow_mut() = Some(RowPull { layers: layers.to_vec(), tx: Some(tx), back, th: Some(th) }));
     true
 }
@@ -4465,17 +4465,28 @@ pub fn o1_pull_end() -> Option<Vec<crate::gpu::PulledRows>> {
     PULL.with(|p| p.borrow_mut().take())?.end()
 }
 
-fn pull_loop(c: &'static Ctx, plan: &PullPlan, q0: Vec<Vec<f32>>, rx: std::sync::mpsc::Receiver<PullJob>, used: std::sync::mpsc::Sender<Buf>) -> Option<Vec<crate::gpu::PulledRows>> {
+fn pull_loop(c: &'static Ctx, plan: &PullPlan, held: Vec<crate::gpu::PulledRows>, rx: std::sync::mpsc::Receiver<PullJob>, used: std::sync::mpsc::Sender<Buf>) -> Option<Vec<crate::gpu::PulledRows>> {
     let (n, nkv, hd) = (plan.n, plan.nkv, plan.hd);
     let ready = c.current().is_ok();
     let stream = if ready { cu::stream::create(cu::stream::StreamKind::NonBlocking).ok() } else { None };
     let stage = if ready { qwen4::Pinned::new(PULL_STAGE) } else { None };
-    let zeros = || (0..nkv).map(|_| vec![0f32; n * hd]).collect::<Vec<_>>();
-    let rows = |mut q: Vec<f32>| {
-        q.reserve_exact(plan.q_all.saturating_sub(q.len()));
-        crate::gpu::PulledRows { k: zeros(), v: zeros(), q }
+    // (fresh zeroed memory where nothing is held: its pages come as they are written)
+    let all = |held: Vec<Vec<f32>>| {
+        if held.len() != nkv {
+            return (0..nkv).map(|_| vec![0f32; n * hd]).collect::<Vec<_>>();
+        }
+        let grown = |mut h: Vec<f32>| {
+            h.reserve_exact((n * hd).saturating_sub(h.len()));
+            h.resize(n * hd, 0.0);
+            h
+        };
+        held.into_iter().map(grown).collect()
     };
-    let mut out: Vec<_> = q0.into_iter().map(rows).collect();
+    let rows = |mut h: crate::gpu::PulledRows| {
+        h.q.reserve_exact(plan.q_all.saturating_sub(h.q.len()));
+        crate::gpu::PulledRows { k: all(h.k), v: all(h.v), q: h.q }
+    };
+    let mut out: Vec<_> = held.into_iter().map(rows).collect();
     let mut ok = stream.is_some() && stage.is_some();
     // (after a failure the jobs are still taken, so that nobody waits for this thread)
     while let Ok(job) = rx.recv() {
