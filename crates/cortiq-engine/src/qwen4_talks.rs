@@ -465,10 +465,11 @@ fn window(dev: &mut Dev, marks: &[(usize, usize)], steps: Vec<(usize, Step)>, re
         }
         s.drafts.truncate(most - 1);
         let (mut drawn, mut by_head) = (Vec::new(), false);
+        let sharp = s.draw.as_ref().map_or(1.0, |d| d.sharp);
         let kflash = dev.flash_len().min(most - 1).min(s.budget);
         if let Some(i) = ready.iter().position(|r| r.0 == t) {
             let (mut out, conf, dist) = ready.swap_remove(i).1;
-            out.truncate(flash_keep(&conf));
+            out.truncate(flash_keep(&conf, &dist, sharp));
             (s.drafts, drawn) = (out, dist);
         } else if s.drafts.is_empty() && kflash > 0 && !dev.flash_behind() {
             dev.select(t)?;
@@ -476,7 +477,7 @@ fn window(dev: &mut Dev, marks: &[(usize, usize)], steps: Vec<(usize, Step)>, re
             embed(s.anchor, &mut row);
             match dev.flash_draft(s.anchor, &row, s.pos, kflash, &s.recent, s.draw.as_ref(), &mut out, &mut conf, &mut drawn) {
                 Ok(true) => {
-                    out.truncate(flash_keep(&conf));
+                    out.truncate(flash_keep(&conf, &drawn, sharp));
                     s.drafts = out;
                 }
                 Ok(false) => {}

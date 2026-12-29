@@ -1021,8 +1021,8 @@ impl Core {
     }
 
     /// The drafts of several conversations' blocks out of one pass, eight rows together at most. `embs`: the anchors'
-    /// embedding rows one after another.
-    pub(super) fn flash_joint(&self, f: &mut Flash, lm: &DevMat, of: &[Block], embs: &[f32]) -> Res<Vec<Drafted>> {
+    /// embedding rows one after another. `beside`: what the processor does while the pass runs.
+    pub(super) fn flash_joint(&self, f: &mut Flash, lm: &DevMat, of: &[Block], embs: &[f32], beside: &mut dyn FnMut() -> Res<()>) -> Res<Vec<Drafted>> {
         let (d, c) = (&self.d, self.c);
         let k: usize = of.iter().map(|b| b.k).sum();
         let (rows, talks) = (k + of.len(), of.len());
@@ -1075,6 +1075,7 @@ impl Core {
                 j.graphs.insert(key, g);
             }
         }
+        beside()?;
         let (mut out, mut conf, mut dist) = (Vec::new(), Vec::new(), Vec::new());
         self.flash_read(f, k, of.iter().any(|b| b.draw.is_some()), &mut out, &mut conf, &mut dist)?;
         let mut from = 0;
@@ -1156,7 +1157,8 @@ impl Core {
 
     /// Up to `kmax` drafts for the tokens after `anchor` (the token at `pos`), with each one's share of its row's
     /// candidates. `emb`: the anchor's embedding row; `recent`: the last accepted tokens. `false`: the rings do not
-    /// reach `pos`. `draw`: the drafts are drawn, and `dist` is what each came from (`DraftDraw`).
+    /// reach `pos`. `draw`: the drafts are drawn, and `dist` is what each came from (`DraftDraw`). `beside`: what the
+    /// processor does while the block runs.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn flash_draft(
         &self,
@@ -1168,6 +1170,7 @@ impl Core {
         kmax: usize,
         recent: &[u32],
         draw: Option<&DraftDraw>,
+        beside: &mut dyn FnMut() -> Res<()>,
         out: &mut Vec<u32>,
         conf: &mut Vec<f32>,
         dist: &mut Vec<crate::sampler::Sparse>,
@@ -1229,6 +1232,7 @@ impl Core {
         } else {
             self.flash_draft_body(f, lm, pos, anchor, rows, k, ids, &sm_strides, false, None)?;
         }
+        beside()?;
         self.flash_read(f, k, draw.is_some() && use_graph, out, conf, dist)?;
         Ok(true)
     }

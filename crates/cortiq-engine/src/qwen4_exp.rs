@@ -5805,17 +5805,19 @@ impl DraftRace {
         (mean + v1 * (k as f64 - sk / n)).max(0.2 * mean)
     }
 
-    /// The depth at which drafts that stand with the chances `held` (each given the ones before it) write the most
-    /// tokens a ms beside `base(k)` ms of drafting, and that rate.
-    fn best(&self, held: impl Iterator<Item = f32>, base: impl Fn(usize) -> f64) -> (usize, f64) {
+    /// The depth at which drafts that stand with the chances `held` (each given the ones before it; before the draft is
+    /// known and with it, `flash_chances`) write the most tokens a ms beside `base(k)` ms of drafting, and that rate.
+    fn best(&self, held: impl Iterator<Item = (f32, f32)>, base: impl Fn(usize) -> f64) -> (usize, f64) {
         let (mut p, mut tokens, mut best) = (1.0f64, 1.0f64, (1usize, 0.0f64));
-        for (i, c) in held.enumerate() {
-            p *= f64::from(c);
-            tokens += p;
-            let rate = tokens / (base(i + 1) + self.cost(i + 1));
-            if rate > best.1 {
-                best = (i + 1, rate);
+        for (i, (before, with)) in held.enumerate() {
+            let ms = base(i + 1) + self.cost(i + 1);
+            // (the first one that does not pay ends it: those after it know what it is)
+            if (tokens + p * f64::from(before)) / ms <= best.1 {
+                break;
             }
+            p *= f64::from(with);
+            tokens += p;
+            best = (i + 1, tokens / ms);
         }
         best
     }
@@ -5834,10 +5836,11 @@ impl DraftRace {
         true
     }
 
-    /// The block's drafts came with the shares `conf`: how many of them to verify. `held`: the head's chances.
-    fn block(&mut self, conf: &[f32], held: &[f32]) -> usize {
-        let (k, rate) = self.best(conf.iter().map(|&c| flash_held(c)), |_| self.block_ms);
-        let (_, head) = self.best(held.iter().copied(), |k| self.head_ms * (k as f64 + 0.5));
+    /// The block's drafts came with the shares `conf`, drawn from `dist` at `sharp` or the best ones: how many of them to
+    /// verify. `held`: the head's chances.
+    fn block(&mut self, conf: &[f32], dist: &[crate::sampler::Sparse], sharp: f32, held: &[f32]) -> usize {
+        let (k, rate) = self.best(flash_chances(conf, dist, sharp, flash_held), |_| self.block_ms);
+        let (_, head) = self.best(held.iter().map(|&c| (c, c)), |k| self.head_ms * (k as f64 + 0.5));
         self.gain += 0.3 * (rate - head - self.gain);
         if self.gain < 0.0 {
             (self.wait, self.back, self.gain) = (self.back, (self.back * 2).min(16), 0.0);
@@ -5850,7 +5853,7 @@ impl DraftRace {
     /// How many drafts a round of the head writes, `kmax` at most: as many as pay for their rows and their own time by
     /// the chances `depth` has measured, in every eighth round one more, so that the next one's chance is measured too.
     fn head(&self, depth: &DraftDepth, kmax: usize) -> usize {
-        let (k, _) = self.best(depth.held().iter().copied().take(kmax), |k| self.head_ms * (k as f64 + 0.5));
+        let (k, _) = self.best(depth.held().iter().map(|&c| (c, c)).take(kmax), |k| self.head_ms * (k as f64 + 0.5));
         let explore = depth.rounds > 0 && depth.rounds.is_multiple_of(8);
         (k + usize::from(explore)).clamp(1, kmax.max(1))
     }
@@ -6053,6 +6056,7 @@ fn cuda_round_held(
         let rng = &mut state.draft_rng;
         let draw = (pick.is_some() && state.draft_draw > 1e-3 && !draft_trace())
             .then(|| crate::gpu_cuda::qwen4::DraftDraw { sharp: 1.0 / state.draft_draw, at: std::array::from_fn(|_| rng.next_f32()) });
+        let sharp = draw.as_ref().map_or(1.0, |d| d.sharp);
         let recent = &all_ids[all_ids.len().saturating_sub(256)..];
         let anchor = all_ids[next_pos];
         let drafted = match state.mtp.as_ref() {
@@ -6071,11 +6075,11 @@ fn cuda_round_held(
             Ok(true) => {
                 let keep = if race {
                     let head = state.mtp.as_ref().map_or(1, |h| h.k).min(depth.held.len());
-                    state.cuda_race.block(&conf, &depth.held()[..head])
+                    state.cuda_race.block(&conf, &drawn, sharp, &depth.held()[..head])
                 } else if priced {
-                    state.cuda_race.block(&conf, &[])
+                    state.cuda_race.block(&conf, &drawn, sharp, &[])
                 } else {
-                    flash_keep(&conf)
+                    flash_keep(&conf, &drawn, sharp)
                 };
                 drafts.truncate(keep);
                 block = true;
@@ -7062,10 +7066,31 @@ fn dflash_keep_env() -> Option<f32> {
 /// How many of a block's drafts a round verifies: those whose chance to stand with all before them (the product of the
 /// selector's shares) is at least `CMF_QWEN_DFLASH_KEEP`, one at the least.
 #[cfg(any(feature = "cuda", feature = "gpu"))]
-fn flash_keep(conf: &[f32]) -> usize {
+fn flash_keep(conf: &[f32], dist: &[crate::sampler::Sparse], sharp: f32) -> usize {
     let keep = dflash_keep_env().unwrap_or(0.4);
     let mut p = 1f32;
-    conf.iter().take_while(|&&c| { p *= c; p >= keep }).count().max(1).min(conf.len())
+    let held = |(before, with): &(f32, f32)| {
+        let on = p * before >= keep;
+        p *= with;
+        on
+    };
+    flash_chances(conf, dist, sharp, |c| c).take_while(held).count().max(1).min(conf.len())
+}
+
+/// The chance of each of a block's drafts to stand, by `chance` of its share of its row's candidates (`conf`): before the
+/// draft is known, and with it. The two are one for the best candidates. A draft that was drawn (from `dist`, at `sharp`)
+/// may be left out for what its row is and for the drafts before it, never for what it is itself: with only the likely ones
+/// verified (`sampler::sample_beside`) and a plain draw in place of the others, likely tokens came more often than the
+/// model has them. Shares 0.5, 0.3, 0.15, 0.05, a draft kept from 0.4 on: 0.63, 0.17, 0.15, 0.06.
+#[cfg(any(feature = "cuda", feature = "gpu"))]
+fn flash_chances<'a>(conf: &'a [f32], dist: &'a [crate::sampler::Sparse], sharp: f32, chance: impl Fn(f32) -> f32 + 'a) -> impl Iterator<Item = (f32, f32)> + 'a {
+    conf.iter().enumerate().map(move |(i, &c)| {
+        let with = chance(c);
+        let Some(q) = dist.get(i).filter(|q| !q.is_empty()) else { return (with, with) };
+        // the row's shares as `conf` counts them, without the draw's temperature
+        let all: f32 = q.iter().map(|x| x.1.powf(1.0 / sharp)).sum();
+        (q.iter().map(|x| x.1 * chance(x.1.powf(1.0 / sharp) / all)).sum(), with)
+    })
 }
 
 /// `f` with the device in `state.cuda`, where the conversations of a server share one (`talks`): the call waits for its
@@ -12098,7 +12123,7 @@ fn spec_round_card(
         if !ok || drafts.is_empty() {
             return None;
         }
-        let kept = flash_keep(&conf);
+        let kept = flash_keep(&conf, &[], 1.0);
         drafts.truncate(kept);
         (drafts.len(), drafts, conf)
     } else {
@@ -12689,6 +12714,40 @@ fn spec_round_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two drafts drawn at 0.4 of the temperature and the rule that leaves the second one out: the token after the first
+    /// comes as often as the model's own shares say, whatever the rule.
+    #[cfg(any(feature = "cuda", feature = "gpu"))]
+    #[test]
+    fn drafts_left_out_leave_the_distribution_as_it_is() {
+        use crate::sampler::{Sparse, SplitMix64, spec_accept_or_correct_sparse};
+        let model: Sparse = vec![(0, 0.5), (1, 0.3), (2, 0.15), (3, 0.05)];
+        let sharp = 2.5f32;
+        let sum: f32 = model.iter().map(|x| x.1.powf(sharp)).sum();
+        let drafter: Sparse = model.iter().map(|x| (x.0, x.1.powf(sharp) / sum)).collect();
+        let mut rng = SplitMix64::new(7);
+        let draw = |p: &Sparse, rng: &mut SplitMix64| {
+            let mut r = rng.next_f32();
+            p.iter().find(|x| { r -= x.1; r < 0.0 }).unwrap_or(&p[p.len() - 1]).0
+        };
+        let share = |d: u32| model[d as usize].1;
+        // (a first draft sure to stand; the rule that looks at the second itself gives 0.62 for the likeliest)
+        for by_itself in [false, true] {
+            let (n, mut came) = (200_000, [0f32; 4]);
+            for _ in 0..n {
+                let d = draw(&drafter, &mut rng);
+                let dist = [vec![(9, 1.0)], drafter.clone()];
+                let kept = flash_keep(&[1.0, share(d)], if by_itself { &[] } else { &dist }, sharp);
+                let t = if kept == 2 { spec_accept_or_correct_sparse(&model, &drafter, d, &mut rng, &mut Vec::new()).unwrap_or(d) } else { draw(&model, &mut rng) };
+                came[t as usize] += 1.0 / n as f32;
+            }
+            let off = came.iter().zip(&model).map(|(a, b)| (a - b.1).abs()).fold(0f32, f32::max);
+            assert_eq!(off < 0.01, !by_itself, "{came:?}");
+        }
+        // the best candidates: what they are is known from the row, the rule may look at them
+        assert_eq!(flash_keep(&[0.9, 0.8, 0.5, 0.9], &[], 1.0), 2);
+    }
+
 
     #[cfg(feature = "gpu")]
     #[test]

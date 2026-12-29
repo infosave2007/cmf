@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Qwen4-35B-A3B `q8_2f` on a 24 GB card, RTX PRO 4000 (PCIe 3.0), answers of 500 tokens at the model's own sampling, harmonic mean of code, JSON, prose and Russian: 129 → **144** tok/s.
+  Together, prompts of 700 tokens and 256 tokens out, reading included: two requests 127 → **139**, four 180 → **193**.
+  - A missed expert may take the slot of one that has no copy in the RAM: the card swaps the two inside the pass, and the bus carries both ways at once
+    (`CMF_QWEN_TIER_TRADE=0`: only slots whose expert has a copy). After a change of topic the same experts are no longer read over the bus pass after pass.
+  - The arena forgets an expert's use twice as fast, half of it in 10 passes instead of 20 (`CMF_QWEN_TIER_HALF`).
+  - The arena is put in order while the block drafter runs (`CMF_QWEN_TIER_EARLY=0`: before the pass), the copies ahead of need start after the pass, and
+    the n-gram rows are read while the first layers run (`CMF_QWEN_PLE_LATE=0`: before them).
+
+### Fixed
+- Qwen4 on CUDA with a DFlash drafter, at a temperature and without a `seed`: likely tokens came more often than the model has them (of shares 0.5 and 0.3:
+  0.62 and 0.17), and answers were less varied than asked for. Drafts are drawn there, and a round verified the likely ones only. How many it verifies is
+  now decided before a draft is known (a test counts the tokens). Requests with a `seed`, greedy ones and the MTP head's drafts were right.
+
 ## [0.9.81] — 2026-12-29
 
 ### Added
