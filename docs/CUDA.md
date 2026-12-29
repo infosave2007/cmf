@@ -791,6 +791,9 @@ Agent-Venus-35BA3B `q8_2f` (56.5 GB), the draft head and the DFlash 2 drafter be
 | first word of a short question | 3.3–6.2 s | **0.4 s** |
 | first request after the start | 240 s | **30 s** |
 
+0.9.82 against 0.9.81 on the same machine, answers of 500 tokens, harmonic mean of the four kinds: 129 → **144** tok/s. Prompts of 700 tokens and
+256 tokens out, reading included: two requests at once 127 → **139**, four 180 → **193**.
+
 ### Several requests at once with Qwen4-35B-A3B
 
 `cortiq serve` answers up to eight conversations at once from one copy of the model: the next tokens of all of them come out of one common

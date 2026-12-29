@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.82] — 2026-12-29
+
 ### Changed
 - Qwen4-35B-A3B `q8_2f` on a 24 GB card, RTX PRO 4000 (PCIe 3.0), answers of 500 tokens at the model's own sampling, harmonic mean of code, JSON, prose and Russian: 129 → **144** tok/s.
   Together, prompts of 700 tokens and 256 tokens out, reading included: two requests 127 → **139**, four 180 → **193**.
