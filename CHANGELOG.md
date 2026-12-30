@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - NemoChonk on V100: grouped Q4 expert jobs with 1, 2 or 4 token rows skip tail checks on complete tiles. For a single
   row the kernel also skips unused accumulations and warp reductions. On AVX2, two overlapping reads unpack eight Q4TP
-  scale codes without reading past the end of a row.
+  scale codes without reading past the end of a row. The AVX2/FMA path also reduces five or six independent outputs
+  in two registers without changing the order of additions for any output.
 
 ## [0.9.82] — 2026-12-29
 

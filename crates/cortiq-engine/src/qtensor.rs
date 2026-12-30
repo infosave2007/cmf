@@ -8843,6 +8843,7 @@ unsafe fn q4tp_rows_float_multi_avx2<const R: usize, const B: usize, const FMA: 
     debug_assert!(scales.len() >= R * gpr);
     let mut acc = [[0.0f32; B]; R];
     let mut acc4 = _mm_setzero_ps();
+    let mut tail = _mm_setzero_ps();
     unsafe {
         let base_w = nib.as_ptr().add(r * gpr * Q4TP_NIB);
         for gi in (0..gpr).step_by(8) {
@@ -8918,9 +8919,10 @@ unsafe fn q4tp_rows_float_multi_avx2<const R: usize, const B: usize, const FMA: 
                 pair_b!(2);
                 pair_b!(3);
             }
-            if FMA && R * B == 4 {
-                // Four rows of one input, two of two, or one of four.
-                let mut scaled = [_mm256_setzero_ps(); 4];
+            if FMA && (4..=6).contains(&(R * B)) {
+                // Reduce four independent results and keep any remaining
+                // cells in a second register, never reordering their sums.
+                let mut scaled = [_mm256_setzero_ps(); 8];
                 let perm = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
                 for q in 0..R {
                     let scv = _mm256_permutevar8x32_ps(_mm256_loadu_ps(scales.as_ptr().add(q * gpr + gi)), perm);
@@ -8931,6 +8933,9 @@ unsafe fn q4tp_rows_float_multi_avx2<const R: usize, const B: usize, const FMA: 
                     }
                 }
                 acc4 = q4tp_add_groups4(acc4, &scaled);
+                if R * B > 4 {
+                    tail = q4tp_add_groups4(tail, &scaled[4..]);
+                }
                 continue;
             }
             let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
@@ -8952,9 +8957,14 @@ unsafe fn q4tp_rows_float_multi_avx2<const R: usize, const B: usize, const FMA: 
                 }
             }
         }
-        if FMA && R * B == 4 {
+        if FMA && (4..=6).contains(&(R * B)) {
             // Four contiguous f32 cells, in row-major order.
             _mm_storeu_ps(acc.as_flattened_mut().as_mut_ptr(), acc4);
+            if R * B > 4 {
+                let mut rest = [0.0f32; 4];
+                _mm_storeu_ps(rest.as_mut_ptr(), tail);
+                acc.as_flattened_mut()[4..].copy_from_slice(&rest[..R * B - 4]);
+            }
         }
     }
     *out = acc;
@@ -20424,7 +20434,8 @@ mod tests {
         let gpr = cols / GROUP_SIZE;
         let mut sc = vec![0.0f32; gpr];
         let levels: &[u8] = if std::is_x86_feature_detected!("avx512f") { &[1, 2] } else { &[1] };
-        for (b, &level) in [1usize, 2, 3, 4, 5, 6, 8].iter().flat_map(|&b| levels.iter().map(move |l| (b, l))) {
+        // Include a full six-input dispatch followed by 3, 5 or 6 inputs.
+        for (b, &level) in [1usize, 2, 3, 4, 5, 6, 8, 9, 11, 12].iter().flat_map(|&b| levels.iter().map(move |l| (b, l))) {
             let xs: Vec<f32> = (0..b * cols).map(|i| (((i * 7919 + 31) % 1009) as f32 - 504.0) / 400.0).collect();
             let packed: Vec<Vec<f32>> = xs.chunks_exact(cols).map(|x| q4tp_float_groups_input(x, level == 1)).collect();
             let xps: Vec<&[f32]> = packed.iter().map(Vec::as_slice).collect();
