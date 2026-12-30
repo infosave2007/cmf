@@ -99,6 +99,10 @@ cortiq convert --model Qwen/Qwen3-0.6B --quant q8 --output qwen.cmf
 cortiq run qwen.cmf --prompt "法国的首都是哪里？" --greedy --no-think
 ```
 
+公开的单文件 CMF 可通过 `cortiq run hf://owner/repo` 或 `cortiq serve hf://owner/repo` 直接运行。
+如有多个版本，则优先选择唯一的 `q4tp` 文件，或用 `hf://owner/repo/model.cmf` 指定文件。
+[下载校验和 MiniCPM-o 5.5 多模态对话](docs/MINICPM_O_55.md)。
+
 已有 GGUF 时直接导入：
 
 ```sh

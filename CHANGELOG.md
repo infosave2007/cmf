@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- MiniCPM-o 5.5: convert the upstream checkpoint, then use text, images, video frames and audio
+  together in one local turn. With the built-in Token2wav pack, `--speech-out` and non-streaming
+  chat completions also return speech. See [setup and limits](docs/MINICPM_O_55.md).
+- `cortiq run` and `cortiq serve` accept public single-file models via `hf://owner/repo[/model.cmf]`.
+  The download is pinned to a Hub revision and checked against the published size and SHA-256 before use.
+
 ## [0.9.82] — 2026-12-29
 
 ### Changed

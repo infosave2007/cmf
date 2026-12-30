@@ -8659,6 +8659,9 @@ fn plan_tab(plan: &HPlan, positions: impl Iterator<Item = usize> + Clone) -> Vec
 }
 
 fn rope_rows(invf: &[f32], positions: impl Iterator<Item = usize> + Clone) -> Vec<f32> {
+    if let Some(tab) = super::mrope::turns(invf, positions.clone()) {
+        return tab;
+    }
     if let Some(tab) = crate::hy4::picture_turns(invf, positions.clone()) {
         return tab;
     }

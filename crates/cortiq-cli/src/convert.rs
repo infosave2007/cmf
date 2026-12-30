@@ -5046,9 +5046,10 @@ pub(crate) fn open_safetensors(path: &Path) -> anyhow::Result<SafeTensors> {
     if mmap.len() < 8 {
         anyhow::bail!("{}: too small to be safetensors", path.display());
     }
-    let hlen = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
-    let header: serde_json::Value = serde_json::from_slice(&mmap[8..8 + hlen])?;
+    let hlen = usize::try_from(u64::from_le_bytes(mmap[0..8].try_into().unwrap()))?;
+    anyhow::ensure!(hlen <= mmap.len() - 8, "{}: truncated safetensors header", path.display());
     let data_start = 8 + hlen;
+    let header: serde_json::Value = serde_json::from_slice(&mmap[8..data_start])?;
     let obj = header
         .as_object()
         .ok_or_else(|| anyhow::anyhow!("bad safetensors header"))?;
@@ -5065,8 +5066,11 @@ pub(crate) fn open_safetensors(path: &Path) -> anyhow::Result<SafeTensors> {
         let offs = v["data_offsets"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("tensor '{name}': no data_offsets"))?;
-        let start = offs[0].as_u64().unwrap_or(0) as usize;
-        let end = offs[1].as_u64().unwrap_or(0) as usize;
+        anyhow::ensure!(offs.len() == 2, "tensor '{name}': expected two data_offsets");
+        let offset = |v: &serde_json::Value| v.as_u64().and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| anyhow::anyhow!("tensor '{name}': invalid data offset"));
+        let (start, end) = (offset(&offs[0])?, offset(&offs[1])?);
+        anyhow::ensure!(start <= end && end <= mmap.len() - data_start, "tensor '{name}': invalid data range");
         tensors.push(TensorMeta {
             name: name.clone(),
             dtype,
@@ -8220,7 +8224,13 @@ fn build_minimax_m3_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch
     })
 }
 
+#[path = "convert_minicpmo.rs"]
+mod minicpmo;
+
 pub(crate) fn build_arch(config: &serde_json::Value) -> anyhow::Result<ModelArch> {
+    if config["model_type"] == "minicpmo" {
+        return minicpmo::text_arch(config);
+    }
     // Drama 3: the trunk is Qwen3.5-MoE (`text_config`); the codebook tower
     // and the codec ride in provenance and under `d3.*`.
     if drama3pack::is_drama3_config(config) {
@@ -10728,6 +10738,24 @@ pub fn run_convert_multi_excluding(
          `hf download {model} --local-dir DIR`, then `cortiq convert --model DIR`"
     );
     let mut arch = build_arch(&config)?;
+    // The CMF advertises the native decoder, not the wrapper. Keep the source
+    // distinction local to this conversion, including the exclusion preview.
+    let mini_pack = if config["model_type"] == "minicpmo" {
+        anyhow::ensure!(
+            exclusion.is_empty() && std::env::var_os(CONVERT_ONLY_ENV).is_none(),
+            "MiniCPM-o-5_5 requires the complete checkpoint; partial conversions are not supported"
+        );
+        Some(minicpmo::preflight(dir, &config, &arch)?)
+    } else {
+        None
+    };
+    let source_name = |arch: &ModelArch, raw: &str| {
+        if mini_pack.is_some() {
+            minicpmo::text_name(raw)
+        } else {
+            canon_name_for_arch(arch, raw, towers)
+        }
+    };
     // A fine-tune keeps its base config's MTP count while shipping no MTP
     // weights (ccore/Qwen3.5-4B-3D-Coder: `mtp_num_hidden_layers: 1`, no
     // `mtp.*`). The header must not declare a head the file cannot carry:
@@ -10931,7 +10959,7 @@ pub fn run_convert_multi_excluding(
             .and_then(|v| {
                 v.get("weight_map").and_then(|m| m.as_object()).map(|m| {
                     m.keys()
-                        .filter_map(|k| canon_name_for_arch(&arch, k, towers))
+                        .filter_map(|k| source_name(&arch, k))
                         .collect()
                 })
             })
@@ -10959,7 +10987,15 @@ pub fn run_convert_multi_excluding(
             if !output.exists() {
                 continue;
             }
-            resume_completed[i] = cortiq_core::format::CmfModel::open(output_path).is_ok();
+            if let Ok(existing) = cortiq_core::format::CmfModel::open(output_path) {
+                if let Some(pack) = &mini_pack {
+                    anyhow::ensure!(
+                        pack.matches_final(&existing),
+                        "MiniCPM-o-5_5: cannot resume incompatible output {output_path}"
+                    );
+                }
+                resume_completed[i] = true;
+            }
             let manifest_path = format!("{output_path}.manifest");
             if std::path::Path::new(&manifest_path).exists() {
                 resume_marks[i] = resume_manifest_marks(std::path::Path::new(&manifest_path));
@@ -11064,7 +11100,8 @@ pub fn run_convert_multi_excluding(
     // `finish()` would otherwise waste the entire multi-hour conversion.
     // Flat-expert checkpoints are deliberately counted twice by this upper
     // bound — a larger zero-filled gap is cheap and keeps resume portable.
-    let directory_records = directory_record_estimate(total, &arch);
+    let directory_records = directory_record_estimate(total, &arch)
+        .saturating_add(mini_pack.as_ref().map_or(0, minicpmo::Pack::token2wav_count));
     let head_reserve = cortiq_core::format::CmfStreamWriter::head_reserve_for(
         2usize.saturating_mul(directory_records),
         96,
@@ -11074,6 +11111,7 @@ pub fn run_convert_multi_excluding(
     let mut writers: Vec<Option<cortiq_core::format::CmfStreamWriter>> =
         Vec::with_capacity(outputs.len());
     let mut completed = vec![false; outputs.len()];
+    let mut pending_media = mini_pack.as_ref().map_or_else(Vec::new, |p| vec![p.media.clone(); outputs.len()]);
     for (_, output_path) in outputs {
         let manifest_path = format!("{output_path}.manifest");
         // A valid CMF alongside a stale manifest means a previous multi-output
@@ -11093,6 +11131,14 @@ pub fn run_convert_multi_excluding(
             let (w, st) = cortiq_core::format::CmfStreamWriter::resume(output_path, &manifest_path)
                 .map_err(|e| anyhow::anyhow!("resume {output_path}: {e}"))?;
             check_resume_exclusion(output_path, &manifest_path, exclude, &exclusion, &st.names)?;
+            if let Some(pack) = &mini_pack {
+                pack.check_token2wav_resume(&st.names, &st.marks)?;
+            }
+            if let Some(pending) = pending_media.get_mut(manifests.len()) {
+                for name in &st.names {
+                    pending.remove(name);
+                }
+            }
             tracing::info!(
                 "resuming {output_path}: {} tensors already written, {} source shards done",
                 st.names.len(),
@@ -11113,6 +11159,15 @@ pub fn run_convert_multi_excluding(
         manifests.push(manifest_path);
         done_shards.push(marks);
         writers.push(writer);
+    }
+    // An optional, local asset with its own durable checkpoint, not part
+    // of the root HF index, shard fetch/cleanup or language quantizer.
+    if let Some(pack) = &mini_pack {
+        for (writer, marks) in writers.iter_mut().zip(&done_shards) {
+            if let Some(writer) = writer {
+                pack.emit_token2wav(writer, marks)?;
+            }
+        }
     }
     // Source shards earlier attempts finished (for the exclusion report).
     let shards_done_before = done_shards
@@ -11241,7 +11296,11 @@ pub fn run_convert_multi_excluding(
                     continue;
                 }
             }
-            let Some(name) = canon_name_for_arch(&arch, &m.name, towers) else {
+            if mini_pack.is_some() && minicpmo::is_media(&m.name) {
+                minicpmo::emit_media(m, file.bytes(m), writers, active, &mut pending_media)?;
+                continue;
+            }
+            let Some(name) = source_name(&arch, &m.name) else {
                 continue;
             };
             // M3's source stores all its backbone/expert quantization
@@ -12606,6 +12665,12 @@ pub fn run_convert_multi_excluding(
         }
     }
 
+    for (i, pending) in pending_media.iter().enumerate() {
+        if !completed[i] && let Some(name) = pending.iter().next() {
+            anyhow::bail!("MiniCPM-o-5_5: {} indexed media tensors missing from output {i}, including {name}", pending.len());
+        }
+    }
+
     // MiMo-V2 multimodal: the audio tokenizer encoder (its own file) and
     // the two config blobs, after the shard pass so the text outputs'
     // resumable shard marks stay exactly the index's shards.
@@ -12658,7 +12723,7 @@ pub fn run_convert_multi_excluding(
     }
     // Sidecar `chat_template.jinja` first, then the tokenizer_config field;
     // ignore an empty/blank file so we correctly fall through to the config.
-    let chat_template = minimax_m3_template.or_else(|| {
+    let chat_template = mini_pack.as_ref().map(|t| t.template.clone()).or(minimax_m3_template).or_else(|| {
         fs::read_to_string(dir.join("chat_template.jinja"))
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -12676,7 +12741,7 @@ pub fn run_convert_multi_excluding(
     let bundle = TokenizerBundle {
         chat_template,
         eos_token_ids: {
-            let mut e = eos_ids(&gen_cfg, &config);
+            let mut e = mini_pack.as_ref().map_or_else(|| eos_ids(&gen_cfg, &config), |t| t.stops.clone());
             // HunYuan hy_v3 declares a separate end-of-document id; a
             // generation that emits it is finished too.
             if let Some(eod) = config.get("eod_token_id").and_then(|v| v.as_u64()) {
@@ -13069,6 +13134,9 @@ pub fn run_convert_multi_excluding(
     };
     let header_for = |i: usize| {
         let mut p = provenance.clone();
+        if let Some(pack) = &mini_pack {
+            p["minicpmo"] = pack.metadata.clone();
+        }
         p["weight_quant"] = serde_json::json!(quant_name(profiles[i]));
         if let Some(src) = tower_source.as_ref() {
             let mut mm = src.provenance(towers.label(), &tower_stats[i]);
@@ -16328,7 +16396,7 @@ pub(crate) mod tests {
     }
 
     /// A raw safetensors blob from F32 tensors, for the end-to-end test.
-    fn tiny_safetensors(tensors: &[(&str, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
+    pub(super) fn tiny_safetensors(tensors: &[(&str, Vec<usize>, Vec<f32>)]) -> Vec<u8> {
         let mut header = serde_json::Map::new();
         let mut data = Vec::new();
         for (name, shape, vals) in tensors {

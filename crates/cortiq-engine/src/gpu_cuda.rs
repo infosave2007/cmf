@@ -1138,6 +1138,8 @@ pub(crate) mod qwen4;
 /// contracts; declared after `kargs!`, which it uses.
 mod hyb;
 mod libs;
+mod mrope;
+pub(crate) use mrope::batch_mrope;
 
 /// Nemotron-H (Cascade-3) a position at a time on the card; declared after
 /// `kargs!`, which it uses.
@@ -3789,6 +3791,27 @@ pub fn forward_batch_graph_at(
     spec: Option<crate::gpu::SpecTail<'_>>,
     layers_run: Option<&mut usize>,
 ) -> BatchGraphOutcome {
+    // The hybrid's full-attention kernels read a table of turns per row.
+    // Every card span must stay on the hybrid arm at decode too (same KV
+    // layout). Decline before writing a single row if a layer could instead
+    // take the dense graph's scalar-position path.
+    if mrope::armed()
+        && (spec.is_some()
+            || o1.iter().any(Option::is_some)
+            || !mrope::covers(positions, rd)
+            || layers.is_empty()
+            || !layers.iter().all(|l| match &l.attn {
+                GraphAttn::Gdn { .. } => true,
+                GraphAttn::Full { geom, .. } => {
+                    hyb::wants(std::slice::from_ref(l), nh, nkv, hd)
+                        && geom.as_ref().is_none_or(|g| g.rd == rd && g.dash.is_none() && g.route.is_none())
+                }
+                _ => false,
+            }))
+    {
+        decline("batch", "MRoPE outside the hybrid full-attention prompt contract");
+        return BatchGraphOutcome::Declined;
+    }
     // a stack over several cards: the chunk's rows card after card (a looped stack, an mHC stack and a sealed far field
     // stay on one card)
     let plain = crate::gpu::batch_loop_norm().is_none() && !o1.iter().any(Option::is_some) && !layers.iter().any(|l| l.mhc.is_some());

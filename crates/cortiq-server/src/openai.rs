@@ -1146,6 +1146,47 @@ pub(crate) fn request_sampler_from(
 
 // ─── Chat Completions ────────────────────────────────────
 
+// Audio output belongs only to the chat wire format, not the internal
+// request also constructed by /v1/responses.
+#[derive(Deserialize)]
+struct ChatRequest {
+    #[serde(flatten)]
+    chat: ChatCompletionsRequest,
+    modalities: Option<Vec<String>>,
+    audio: Option<serde_json::Value>,
+}
+
+impl ChatRequest {
+    fn speech(&self) -> Result<bool, &'static str> {
+        let modes = self.modalities.as_deref();
+        if self.audio.is_none() && (modes.is_none() || modes.is_some_and(|m| m == ["text"])) {
+            return Ok(false);
+        }
+        if !modes.is_some_and(|m| m == ["text", "audio"] || m == ["audio", "text"]) {
+            return Err("speech output requires modalities: [\"text\", \"audio\"]");
+        }
+        // The sole voice is embedded in the model. No custom references,
+        // private paths, URLs or output destinations are accepted.
+        if self.audio.as_ref() != Some(&serde_json::json!({"voice":"default", "format":"wav"})) {
+            return Err("audio must be {\"voice\":\"default\", \"format\":\"wav\"}");
+        }
+        if self.chat.stream {
+            return Err("MiniCPM-o speech does not support stream=true");
+        }
+        if self.chat.effective_tools().is_some() {
+            return Err("MiniCPM-o speech does not support tool calls");
+        }
+        if self.chat.thinking() == Some(true)
+            || self.chat.reasoning_effort.as_ref().is_some_and(|v| {
+                !v.as_str().is_some_and(cortiq_engine::dsv41_encoding::effort_asks_for_no_reasoning)
+            })
+        {
+            return Err("MiniCPM-o speech requires direct answer mode (enable_thinking=false)");
+        }
+        Ok(true)
+    }
+}
+
 #[derive(Default, Deserialize)]
 pub(crate) struct ChatCompletionsRequest {
     pub(crate) model: String,
@@ -1586,6 +1627,15 @@ pub(crate) async fn prepare_chat(
     req: &mut ChatCompletionsRequest,
     ticket: Option<&Ticket>,
 ) -> ChatPrepOutcome {
+    prepare_chat_for_output(state, req, ticket, false).await
+}
+
+async fn prepare_chat_for_output(
+    state: &Arc<AppState>,
+    req: &mut ChatCompletionsRequest,
+    ticket: Option<&Ticket>,
+    speech: bool,
+) -> ChatPrepOutcome {
     macro_rules! bail_prep {
         ($resp:expr) => {
             return ChatPrepOutcome::Error($resp)
@@ -1773,6 +1823,12 @@ pub(crate) async fn prepare_chat(
     } else {
         None
     };
+    let omni_messages = if cortiq_engine::minicpmo::is_omni(state.runtime.model()) {
+        let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
+        (speech || cortiq_engine::minicpmo::has_media(&messages)).then_some(messages)
+    } else {
+        None
+    };
     // A SenseNova-Loop file with image parts in the request.
     let sn_messages = if cortiq_engine::sensenova::has_vision(state.runtime.model()) {
         let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
@@ -1947,6 +2003,28 @@ pub(crate) async fn prepare_chat(
             }
         };
         mimo_rows = prepared.rows;
+        (prepared.token_ids, None)
+    } else if let Some(messages) = omni_messages {
+        if state.remote.is_some() || req.cortiq.as_ref().is_some_and(|c| c.class_tokens.is_some()) {
+            bail_prep!(error_response(StatusCode::BAD_REQUEST, "MiniCPM-o media cannot use a network split or cortiq.class_tokens"));
+        }
+        let slot = state.slots.acquire().await;
+        let tools = req.effective_tools().map(|t| t.to_vec());
+        let thinking = template_thinking;
+        let prepared = tokio::task::spawn_blocking(move || {
+            cortiq_engine::gpu::set_current_device(slot.device);
+            cortiq_engine::minicpmo::prepare(&slot.pipe, &messages, tools.as_deref(), thinking, false, None, speech)
+        }).await;
+        let prepared = match prepared {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => bail_prep!(error_response(StatusCode::BAD_REQUEST, e)),
+            Err(e) => {
+                tracing::error!("MiniCPM-o media processing failed: {e}");
+                bail_prep!(error_response(StatusCode::INTERNAL_SERVER_ERROR, "MiniCPM-o media processing failed"));
+            }
+        };
+        mimo_rows = prepared.rows;
+        sn_mrope = prepared.mrope;
         (prepared.token_ids, None)
     } else if let Some(messages) = sn_messages {
         // SenseNova-Loop with images: the tower runs before the stream
@@ -2430,18 +2508,149 @@ pub(crate) fn finalize_nonstream_output(
     (plain, calls, reasoning_content)
 }
 
+// Mono 24 kHz PCM16, matching the native CLI. Encode in memory on the
+// blocking worker; the server never creates a file for a spoken reply.
+fn speech_wav(samples: &[f32]) -> Result<String, String> {
+    use base64::Engine as _;
+    if samples.is_empty() || samples.len() > (u32::MAX as usize - 44) / 2 {
+        return Err("invalid speech waveform length".into());
+    }
+    let data_len = (samples.len() * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // channels
+    wav.extend_from_slice(&24_000u32.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for &v in samples {
+        if !v.is_finite() {
+            return Err("non-finite speech waveform".into());
+        }
+        wav.extend_from_slice(&((v.clamp(-1., 1.) * 32767.) as i16).to_le_bytes());
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(wav))
+}
+
+async fn spoken_chat(
+    state: Arc<AppState>,
+    prep: PreparedChat,
+    model: String,
+    id: String,
+    created: u64,
+    ticket: Option<Ticket>,
+) -> Response {
+    let PreparedChat {
+        prompt_ids, mimo_rows, sn_mrope, request_mask, max_tokens, sampler_config, ..
+    } = prep;
+    let Some(rows) = mimo_rows else {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "MiniCPM-o speech prompt missing");
+    };
+    let prompt_tokens = prompt_ids.len();
+    if let Some(t) = &ticket {
+        t.prompt(prompt_tokens);
+    }
+    crate::ood::touch_last_request();
+    let started = std::time::Instant::now();
+    let mut slot = state.slots.acquire().await;
+    let cancel = Arc::clone(&slot.pipe.cancel);
+    cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut cancel_guard = CancelOnDrop { cancel, armed: true };
+    let result = tokio::task::spawn_blocking(move || {
+        cortiq_engine::gpu::set_current_device(slot.device);
+        let pipe = &mut *slot.pipe;
+        let seed = sampler_config.seed.unwrap_or_else(|| {
+            cortiq_engine::sampler::SplitMix64::from_entropy().next_u64()
+        });
+        pipe.set_sampler_config(sampler_config);
+        pipe.set_think_close(None, None);
+        pipe.prompt_mrope = sn_mrope;
+        let answer = cortiq_engine::minicpmo::speak(
+            pipe, &prompt_ids, &rows, max_tokens, request_mask.as_ref(), seed,
+        );
+        pipe.prompt_mrope = None;
+        let (text, pcm, generated) = answer?;
+        Ok::<_, String>((text, speech_wav(&pcm)?, generated))
+    }).await;
+    cancel_guard.armed = false;
+    if let Some(resp) = maybe_exit_on_poisoned_cuda(ticket.as_ref()) {
+        return resp;
+    }
+    let (text, data, completion_tokens) = match result {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            if let Some(t) = &ticket { t.failed(&e); }
+            return error_response(StatusCode::BAD_REQUEST, e);
+        }
+        Err(e) => {
+            tracing::error!("MiniCPM-o speech generation failed: {e}");
+            if let Some(t) = &ticket { t.failed("speech generation failed"); }
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "speech generation failed");
+        }
+    };
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.;
+    state.runtime.record_generation(completion_tokens, elapsed_ms, elapsed_ms).await;
+    if let Some(t) = &ticket {
+        // The speech call includes waveform synthesis; don't report that
+        // time as decoder throughput or invent a first-token timestamp.
+        t.generated(prompt_tokens, &streaming::Timings::new(0, prompt_tokens, 0., completion_tokens, 0.), "stop");
+    }
+    Json(serde_json::json!({
+        "id": id, "object": "chat.completion", "created": created, "model": model,
+        "choices": [{
+            "index": 0, "finish_reason": "stop",
+            "message": {
+                "role": "assistant", "content": text,
+                "audio": {
+                    "id": format!("audio-{}", uuid::Uuid::new_v4()),
+                    // Inline only. No retained audio to reference in subsequent turns.
+                    "expires_at": chrono::Utc::now().timestamp(),
+                    "transcript": text, "data": data,
+                }
+            }
+        }],
+        "usage": {
+            "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        }
+    })).into_response()
+}
+
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
     ticket: Option<axum::Extension<Ticket>>,
-    Json(mut req): Json<ChatCompletionsRequest>,
+    Json(input): Json<ChatRequest>,
 ) -> Response {
+    let speech = match input.speech() {
+        Ok(v) => v,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+    };
+    let mut req = input.chat;
+    if speech {
+        if !cortiq_engine::minicpmo::can_speak(state.runtime.model()) {
+            return error_response(StatusCode::BAD_REQUEST, "audio output requires a MiniCPM-o CMF with the Token2wav voice pack");
+        }
+        if state.routing.is_some() || state.remote.is_some() {
+            return error_response(StatusCode::BAD_REQUEST, "MiniCPM-o speech cannot use routing or a network split");
+        }
+        req.enable_thinking = Some(false);
+    }
     let ticket = ticket.map(|t| t.0);
     let called = ticket.clone();
     let request_id = format!("cmf-{}", uuid::Uuid::new_v4());
     let created = chrono::Utc::now().timestamp() as u64;
 
-    let prep = match prepare_chat(&state, &mut req, ticket.as_ref()).await {
+    let prep = match prepare_chat_for_output(&state, &mut req, ticket.as_ref(), speech).await {
         ChatPrepOutcome::Ready(prep) => prep,
+        ChatPrepOutcome::LookupAnswer { .. } if speech => {
+            return error_response(StatusCode::BAD_REQUEST, "lookup replies do not include speech");
+        }
         ChatPrepOutcome::LookupAnswer {
             answer,
             decision,
@@ -2456,6 +2665,9 @@ async fn chat_completions(
         }
         ChatPrepOutcome::Error(resp) => return resp,
     };
+    if speech {
+        return spoken_chat(state, prep, req.model, request_id, created, ticket).await;
+    }
 
     // Respect the usual request validation and native lookup first.
     if prep.lookup_mode == LookupMode::Answer && let Some(router) = &state.routing {
@@ -3753,6 +3965,62 @@ pub(crate) fn effective_max_tokens(state: &AppState, requested: Option<u32>) -> 
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn chat_speech_is_explicit_and_preserves_request_fields() {
+        let mut json = serde_json::json!({
+            "model": "test", "seed": 73, "max_completion_tokens": 128,
+            "messages": [{"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"format": "wav", "data": "AA=="}}
+            ]}]
+        });
+        let parse = |v: &serde_json::Value| serde_json::from_value::<ChatRequest>(v.clone()).unwrap();
+        // Input audio alone must not turn a transcription request into TTS.
+        assert!(!parse(&json).speech().unwrap());
+        json["modalities"] = serde_json::json!(["text"]);
+        assert!(!parse(&json).speech().unwrap());
+        json["modalities"] = serde_json::json!(["text", "audio"]);
+        assert!(parse(&json).speech().is_err());
+        json["audio"] = serde_json::json!({"voice": "default", "format": "wav"});
+        let request = parse(&json);
+        assert!(request.speech().unwrap());
+        assert_eq!(request.chat.seed, Some(73));
+        assert_eq!(request.chat.max_completion_tokens, Some(128));
+        assert_eq!(message_to_json(&request.chat.messages[0]), json["messages"][0]);
+        for (key, value) in [
+            ("stream", serde_json::json!(true)),
+            ("modalities", serde_json::json!(["audio"])),
+            ("enable_thinking", serde_json::json!(true)),
+            ("reasoning_effort", serde_json::json!("high")),
+            ("tools", serde_json::json!([{"type": "function"}])),
+            ("audio", serde_json::json!({"voice": "default", "format": "mp3"})),
+            ("audio", serde_json::json!({"voice": "/private/voice.wav", "format": "wav"})),
+            ("audio", serde_json::json!({"voice": "default", "url": "https://example.org", "format": "wav"})),
+        ] {
+            let mut bad = json.clone();
+            bad[key] = value;
+            assert!(parse(&bad).speech().is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn chat_speech_wav_roundtrips_as_mono_pcm16() {
+        use base64::Engine as _;
+        let encoded = speech_wav(&[-2., -0.5, 0., 0.5, 2.]).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+        assert_eq!(bytes.len(), 44 + 5 * 2);
+        assert_eq!(&bytes[4..8], &46u32.to_le_bytes());
+        assert_eq!(&bytes[34..36], &16u16.to_le_bytes());
+        let wav = cortiq_engine::mimo_audio::decode_wav(&bytes).unwrap();
+        assert_eq!(wav.sample_rate, 24_000);
+        assert_eq!(wav.channels.len(), 1);
+        assert_eq!(wav.frames(), 5);
+        for (value, expected) in wav.channels[0].iter().zip([-1., -0.5, 0., 0.5, 1.]) {
+            assert!((*value - expected).abs() < 0.0001);
+        }
+        assert!(speech_wav(&[]).is_err());
+        assert!(speech_wav(&[f32::NAN]).is_err());
+    }
 
     #[test]
     fn a_prompt_that_fills_the_card_is_refused() {

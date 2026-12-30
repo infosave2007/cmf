@@ -109,6 +109,10 @@ cortiq convert --model Qwen/Qwen3-0.6B --quant q8 --output qwen.cmf
 cortiq run qwen.cmf --prompt "What is the capital of France?" --greedy --no-think
 ```
 
+Already on the public Hub? `cortiq run hf://owner/repo` and `cortiq serve hf://owner/repo`
+select a single base CMF, preferring a unique `q4tp` file when there are multiple profiles.
+Use `hf://owner/repo/model.cmf` to choose a specific file. [Download checks and MiniCPM-o 5.5 multimodal chat](docs/MINICPM_O_55.md).
+
 Already have GGUF? Import it directly:
 
 ```sh
