@@ -81,6 +81,21 @@ int32_t cortiq_chat_messages(void *handle, const char *messages_json,
                              uint32_t max_tokens, cortiq_token_cb cb,
                              void *user);
 
+/* MiniCPM-o 5.5, local model only. UTF-8 messages array (<= 4 MiB), ending
+ * in a user turn. User content can be an array of text, image_url (inline
+ * JPEG/PNG data URL) and input_audio (base64 WAV) parts. No paths or remote
+ * URLs. See README for exact limits. max_tokens: 1..512. Returns generated
+ * token count or -1; see cortiq_last_error().
+ *
+ * NULL pcm: stream text as in cortiq_chat. Non-NULL pcm: request speech,
+ * deliver the complete transcript to cb once (if provided), then call pcm
+ * once with count mono 24 kHz samples. Returning false from cb suppresses
+ * playback. Both buffers are borrowed only for the duration of the callback. */
+typedef void (*cortiq_pcm_cb)(const float *samples, uint32_t count, void *user);
+int32_t cortiq_chat_media(void *handle, const char *messages_json,
+                          uint32_t max_tokens, cortiq_token_cb cb,
+                          cortiq_pcm_cb pcm, void *user);
+
 /* A file with lookup records answers a chat turn the way `cortiq serve` does:
  * its router decides on the last user message, and a hit is the record's text,
  * delivered through cb as one piece, with nothing generated: cortiq_chat and

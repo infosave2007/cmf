@@ -32,6 +32,7 @@ use tokio::{
 
 pub(crate) fn available(st: &AppState) -> bool {
     st.routing.is_none() && st.remote.is_none() && duplex::supported(st.runtime.model())
+        && duplex::backend_supported()
 }
 
 fn origin_allowed(headers: &HeaderMap) -> bool {

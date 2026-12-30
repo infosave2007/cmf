@@ -805,6 +805,17 @@ impl CmfModel {
                 }
                 Backing::Mmap(m)
             }
+            // An iPhone may be unable to reserve enough contiguous virtual
+            // address space for a large MoE. Allocating the full file on the
+            // heap instead would turn a recoverable open error into jetsam.
+            #[cfg(target_os = "ios")]
+            Err(e) => {
+                return Err(CmfError::Io(io::Error::new(
+                    e.kind(),
+                    format!("cannot map {file_len} byte CMF on iOS: {e}"),
+                )));
+            }
+            #[cfg(not(target_os = "ios"))]
             Err(e) => {
                 tracing::warn!("mmap failed ({e}), reading file into memory");
                 Backing::Owned(std::fs::read(&path)?)

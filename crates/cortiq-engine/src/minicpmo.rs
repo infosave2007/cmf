@@ -39,6 +39,38 @@ enum Input {
     Video(Vec<crate::media::RgbFrame>),
 }
 
+/// Check the mobile image envelope before constructing a prompt. Use only
+/// inline data, and probe the dimensions before allocating decoded pixels.
+pub fn check_inline_image(url: &str) -> Result<(), String> {
+    use base64::Engine;
+    let (prefix, data) = url.split_once(',').ok_or("expected an inline image")?;
+    let format = match prefix {
+        "data:image/jpeg;base64" => image::ImageFormat::Jpeg,
+        "data:image/png;base64" => image::ImageFormat::Png,
+        _ => return Err("expected an inline JPEG or PNG".into()),
+    };
+    if data.len() > 4 << 20 {
+        return Err("image exceeds 4 MiB encoded".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| "invalid image base64")?;
+    if image::guess_format(&bytes).ok() != Some(format) {
+        return Err("image format does not match its data URL".into());
+    }
+    check_dimensions(&bytes, format)
+}
+
+pub(crate) fn check_dimensions(bytes: &[u8], format: image::ImageFormat) -> Result<(), String> {
+    let (w, h) = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
+        .into_dimensions()
+        .map_err(|e| e.to_string())?;
+    if !(1..=1024).contains(&w) || !(1..=1024).contains(&h) {
+        return Err("MiniCPM-o: expected an image up to 1024×1024".into());
+    }
+    Ok(())
+}
+
 // Do not give remote clients file or network access via a URL or a nested
 // audio record. The local CLI also accepts paths and Y4M / frame directories.
 fn source(v: &Value, local: bool) -> Result<Value, String> {
@@ -502,6 +534,23 @@ pub fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_image_bounds_before_decode() {
+        use base64::Engine;
+        for (mime, format) in [("jpeg", image::ImageFormat::Jpeg), ("png", image::ImageFormat::Png)] {
+            for w in [1024, 1025] {
+                let mut out = std::io::Cursor::new(vec![]);
+                image::DynamicImage::new_rgb8(w, 8).write_to(&mut out, format).unwrap();
+                let b64 = base64::engine::general_purpose::STANDARD.encode(out.into_inner());
+                assert_eq!(check_inline_image(&format!("data:image/{mime};base64,{b64}")).is_ok(), w == 1024);
+                let wrong = if mime == "jpeg" { "png" } else { "jpeg" };
+                assert!(check_inline_image(&format!("data:image/{wrong};base64,{b64}")).is_err());
+            }
+        }
+        assert!(check_inline_image("file:///photo.jpg").is_err());
+        assert!(check_inline_image("data:image/png;base64,AA==").is_err());
+    }
 
     #[test]
     fn overview_and_slices_use_one_canvas() {

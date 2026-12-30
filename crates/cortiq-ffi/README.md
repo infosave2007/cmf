@@ -11,6 +11,7 @@ The surface — see [`include/cortiq.h`](include/cortiq.h):
 | `cortiq_load(path)` | open a `.cmf` (mmap), returns a handle |
 | `cortiq_chat(h, prompt, max, cb, user)` | one user turn through the chat template |
 | `cortiq_chat_messages(h, json, max, cb, user)` | multi-turn: `[{"role","content"},…]` through the template |
+| `cortiq_chat_media(h, json, max, cb, pcm, user)` | [MiniCPM-o 5.5](#minicpm-o-55): text, image, audio and optional spoken answer |
 | `cortiq_complete(h, prompt, max, cb, user)` | raw completion, no template |
 | `cortiq_last_route(h)` | the decision of the last generate as JSON: `target`, `lookup_hit`, `lookup_key`, `reason`… |
 | `cortiq_memory(h, json)` | the memory a file carries: its cards, the tables it can read, new lessons ([below](#memory)) |
@@ -38,6 +39,31 @@ serve` does: its router decides on the last user message, and a hit is the
 record's text, delivered through the callback as one piece with nothing
 generated, so the call returns 0. `cortiq_last_route` names the record.
 Other files generate as before, and so does `cortiq_complete`.
+
+## MiniCPM-o 5.5
+
+Pass a local MiniCPM-o handle and a JSON message array, for example (replace the base64 placeholders):
+
+```json
+[{"role":"user","content":[
+  {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,..."}},
+  {"type":"input_audio","input_audio":{"format":"wav","data":"..."}},
+  {"type":"text","text":"Answer the recorded question about this picture."}
+]}]
+```
+
+Use up to 32 messages ending in a user turn (4 MiB JSON total). An initial
+system message and assistant history take plain strings. User content is a
+string or 1–8 parts. Across the request: 8192 UTF-8 text bytes, one inline
+JPEG/PNG up to 1024×1024 and one 16 kHz mono WAV (0.1–15 s, at most 1 MiB
+base64). Media are optional. Files, network sources and peer execution are
+not supported. Set `max_tokens` to 1–512.
+
+With `pcm = NULL`, text streams as usual. A non-NULL PCM callback requests
+one spoken answer (voice pack required, thinking off). It gets mono 24 kHz
+floats after the complete transcript; copy samples before returning. This
+is synchronous, not live duplex. Call on a worker thread; `cortiq_cancel`
+can stop decoding but cannot interrupt a running encoder or vocoder.
 
 ## Memory
 
@@ -232,6 +258,10 @@ rustup target add aarch64-apple-ios
 cargo build --release -p cortiq-ffi --target aarch64-apple-ios
 # → target/aarch64-apple-ios/release/libcortiq_ffi.a
 ```
+
+For Metal via wgpu, append `--features gpu` and call
+`cortiq_set_gpu(cortiq_gpu_available())` before loading. An available
+adapter does not guarantee the model fits the app's memory budget.
 
 ## Desktop
 

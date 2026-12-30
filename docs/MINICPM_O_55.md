@@ -63,6 +63,29 @@ Keep the answer short
 enough to reach the end marker. The synthesis limit is 2,048 acoustic codes at 25 Hz.
 No MTP head is inferred from the wrapper's config: the original weight index has none.
 
+### Apple silicon
+
+On Apple silicon, build the CLI with `--features gpu`. For a duplex CMF, `run` and `serve`
+select **Metal through wgpu** unless `CMF_GPU` is set. This path keeps camera positions,
+attention KV and the recurrent GDN state on the same backend when switching between
+media batches and speech decisions. Forcing the native-only Metal backend does not
+provide that combination. With a streamed Q4TP expert bank, short batches stage each
+selected expert once instead of copying every expert in the layer.
+
+For iOS, link [cortiq-ffi](../crates/cortiq-ffi/README.md#ios) and use
+`cortiq_chat_media` for a bounded local turn, including optional 24 kHz speech.
+This is not a continuous microphone session. The 22.74 GB Q4TP file still needs an
+addressable file mapping, plus memory for the active weights, encoders, KV and scratch.
+A successful arm64 build or Metal adapter check is **not** proof that the full file
+fits an iPhone. Test memory pressure and latency on the target device before shipping.
+
+Run the small decoder parity and expert-staging tests on a Mac with a Metal adapter:
+
+```sh
+CMF_GPU=wgpu cargo test -p cortiq-engine --features gpu --lib -- --ignored --test-threads=1 \
+  minicpmo_metal_live_prefill_decode_parity omni_selected_matches_full_metal
+```
+
 ### OpenAI-compatible API
 
 POST to `/v1/chat/completions`. Use ordinary string content or an ordered array of
