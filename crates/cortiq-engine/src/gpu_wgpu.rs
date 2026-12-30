@@ -40087,6 +40087,18 @@ pub fn forward_batch_graph_at(
     let mut xb_part: Option<(wgpu::Buffer, wgpu::Buffer, usize, usize)> = None;
     // The xc2 tile's f16 planes (Q, K, V), one set for the call as well.
     let mut xb_plane: Option<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, usize, usize, usize)> = None;
+    // layer_bank walks every expert's three tensor descriptors. Count once
+    // per batch, not once per layer, and use the same split for reuse and warm.
+    let n_stream_moe = if bplan.as_ref().is_some_and(|p| p.stream) {
+        layers.iter().filter(|l| layer_bank(model, l).0 > 0).count()
+    } else {
+        0
+    };
+    let mut stream_ord = 0;
+    let omni_gather = n_stream_moe > 0 && (2..=32).contains(&k)
+        && cfg!(any(target_os = "macos", target_os = "ios")) && !c.discrete
+        && c.adapter_info.backend == wgpu::Backend::Metal && c.adapter_info.name.starts_with("Apple")
+        && crate::minicpmo::is_omni(model);
     for (li, l) in layers.iter().enumerate() {
         if li > 0 && bchunk != usize::MAX && li % bchunk == 0 {
             flush_pass(&enc);
@@ -42910,14 +42922,15 @@ pub fn forward_batch_graph_at(
                     let len = |i: usize| model.tensors.get(i).map_or(0, |e| e.nbytes as usize);
                     moe_stream::stream(c, model.uid(), len(g), len(d), bplan.as_ref().map_or(0, |p| p.pool_bytes))
                 };
+                let pool = stream.as_deref().and_then(stream_for);
+                let ord = stream_ord;
+                stream_ord += usize::from(stream.is_some());
                 // A short MiniCPM-o batch on Apple UMA can wait until the
                 // batched select below instead of uploading all 257 experts.
                 let gather = stream.as_deref().filter(|_| {
-                    cfg!(target_os = "macos") && !c.discrete && c.adapter_info.backend == wgpu::Backend::Metal
-                        && c.adapter_info.name.starts_with("Apple") && (2..=32).contains(&k)
+                    omni_gather
                         && *q4tp && !*gu_q2 && !*sys && *n_exp == 256 && *top_k == 8 && *has_shared
                         && router.kind == 4 && sgate.kind == 4 && preview.is_none()
-                        && crate::minicpmo::is_omni(model)
                 });
                 let mut staged_picks = None;
                 if let Some(ex) = stream && gather.is_none() {
@@ -42936,7 +42949,7 @@ pub fn forward_batch_graph_at(
                         BFfn::Moe { stream: Some(x), .. } => Some(x.as_slice()),
                         _ => None,
                     });
-                    let staged = stream_for(ex).and_then(|st| st.lock().unwrap().stage(c, &mut enc, model, ex[0].0, ex, [gate_all, up_all, down_all], next));
+                    let staged = pool.as_ref().and_then(|st| st.lock().unwrap().stage(c, &mut enc, model, ex[0].0, ex, [gate_all, up_all, down_all], next));
                     if staged.is_none() {
                         bgraph_refused("a streamed MoE layer's experts");
                         return batch_outcome(true, false);
@@ -43163,8 +43176,10 @@ pub fn forward_batch_graph_at(
                     pass.dispatch_workgroups(k as u32, 1, 1);
                     if let Some(ex) = gather {
                         drop(pass);
-                        staged_picks = stream_for(ex).and_then(|st| {
-                            st.lock().unwrap().stage_selected(c, &mut enc, model, ex, [gate_all, up_all, down_all], msel, k)
+                        staged_picks = pool.as_ref().and_then(|st| {
+                            let mut s = st.lock().unwrap();
+                            let seg = s.seg_for(ord, n_stream_moe);
+                            s.stage_selected(c, &mut enc, model, ex, [gate_all, up_all, down_all], msel, k, seg)
                         });
                         if staged_picks.is_none() {
                             bgraph_refused("MiniCPM-o streamed expert selection");
@@ -43318,12 +43333,10 @@ pub fn forward_batch_graph_at(
                 if let Some(ex) = stream {
                     let rows = if continue_ffn { 1 } else { k.min(64) };
                     let first = if continue_ffn { 0 } else { k - rows };
-                    if let Some(st) = stream_for(ex) {
-                        let ord = lws[..li].iter().filter(|w| matches!(&w.ffn, BFfn::Moe { stream: Some(_), .. })).count();
-                        let n_moe = layers.iter().filter(|l| layer_bank(model, l).0 > 0).count();
+                    if let Some(st) = pool {
                         let mut s = st.lock().unwrap();
-                        let seg = s.seg_for(ord, n_moe);
-                        let _ = s.warm(c, &mut enc, msel, first * slots, rows * slots, ex[0].0, seg, [gate_all, up_all, down_all], ex.len(), n_moe, staged_picks.as_deref());
+                        let seg = s.seg_for(ord, n_stream_moe);
+                        let _ = s.warm(c, &mut enc, msel, first * slots, rows * slots, ex[0].0, seg, [gate_all, up_all, down_all], ex.len(), n_stream_moe, staged_picks.as_deref());
                     }
                 }
             }

@@ -38,7 +38,7 @@ impl LiveVision {
             merger,
             norm,
             resampler,
-            pool: Pool::from_env(),
+            pool: Pool::for_duplex(),
         })
     }
 

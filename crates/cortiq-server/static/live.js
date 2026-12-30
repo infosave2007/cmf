@@ -213,7 +213,13 @@ const liveChat = (() => {
       return;
     }
     const event = JSON.parse(data);
-    if (event.type === "error") { stop(String(event.message || t("live.closed")).slice(0, 500)); return; }
+    if (event.type === "error") {
+      const message = String(event.message || t("live.closed")).slice(0, 500);
+      if (message === "Speech synthesis fell behind real time") stop(t("live.speechLag"));
+      else if (message === "Audio processing fell behind real time") stop(t("live.inputLag"));
+      else stop(message);
+      return;
+    }
     if (!s.ready) {
       if (event.type === "ready") listen(s);
       return;

@@ -293,7 +293,7 @@ impl<'a> FlowStream<'a> {
         {
             return Err("MiniCPM-o flow: expected matching finite stream prompt mu/mel [p,80], 0 < p < 1000".into());
         }
-        let solver = Solver::load(model, cancelled)?;
+        let solver = Solver::load(model, cancelled, Pool::for_duplex())?;
         let mut cache: Vec<_> = (0..STEPS * BLOCKS).map(|_| BlockCache::default()).collect();
         solver.run(
             prompt_mu,

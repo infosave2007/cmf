@@ -76,6 +76,12 @@ impl<'a> Linear<'a> {
     }
 
     fn apply(&self, x: &[f32], out: &mut [f32], pool: Option<&Pool>) {
+        self.apply_with(x, out, pool, |v| v);
+    }
+
+    // Fold the activation into the bias pass, avoiding another full scan
+    // and worker rendezvous for every MLP in every flow step.
+    fn apply_with(&self, x: &[f32], out: &mut [f32], pool: Option<&Pool>, f: impl Fn(f32) -> f32 + Sync) {
         let cols = self.b.len();
         let k = self.w.len() / cols;
         let rows = x.len() / k;
@@ -83,7 +89,7 @@ impl<'a> Linear<'a> {
         gemm_nt_auto(x, &self.w, out, rows, k, cols, pool);
         par_rows(pool, out, cols, &|_, row| {
             for (v, b) in row.iter_mut().zip(self.b.iter()) {
-                *v += b;
+                *v = f(*v + b);
             }
         });
     }
@@ -372,8 +378,7 @@ impl<'a> Block<'a> {
         residual(h, conv, b, pool);
 
         modulate(h, mlp, a, pool);
-        self.fc1.apply(a, wide, pool);
-        par_map(pool, wide, &gelu_tanh);
+        self.fc1.apply_with(a, wide, pool, gelu_tanh);
         self.fc2.apply(wide, b, pool);
         residual(h, mlp, b, pool);
     }
@@ -468,7 +473,7 @@ fn solve(
     prompt: &[f32],
     x: Vec<f32>,
 ) -> Result<Vec<f32>, String> {
-    let solver = Solver::load(model, &|| false)?;
+    let solver = Solver::load(model, &|| false, Pool::from_env())?;
     let mut x = solver.run(mu, spk, prompt, x, None, &|| false)?;
     // Offline prompt frames participate in the full ODE before slicing.
     x.drain(..prompt.len());
@@ -494,9 +499,8 @@ struct Solver<'a> {
 }
 
 impl<'a> Solver<'a> {
-    fn load(model: &'a CmfModel, cancelled: &dyn Fn() -> bool) -> Result<Self, String> {
+    fn load(model: &'a CmfModel, cancelled: &dyn Fn() -> bool, workers: Option<Arc<Pool>>) -> Result<Self, String> {
         check_interrupt(cancelled)?;
-        let workers = Pool::from_env();
         let pool = workers.as_deref();
         let times = time_embeddings(model, pool)?;
         let input = Linear::load(model, "in_proj", &[D, 4 * MEL])?;
@@ -599,6 +603,23 @@ impl<'a> Solver<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplex_fused_bias_activation_preserves_bits() {
+        let _cpu = crate::gpu::enter_cpu_scope();
+        let layer = Linear {
+            w: Cow::Owned((0..17 * 13).map(|i| (i % 13) as f32 / 31. - 0.2).collect()),
+            b: Cow::Owned((0..17).map(|i| i as f32 / 19. - 0.5).collect()),
+        };
+        let x: Vec<_> = (0..97 * 13).map(|i| (i % 43) as f32 / 11. - 2.).collect();
+        let pool = Pool::new(2);
+        let mut expected = vec![0.; 97 * 17];
+        let mut actual = expected.clone();
+        layer.apply(&x, &mut expected, Some(&pool));
+        par_map(Some(&pool), &mut expected, &gelu_tanh);
+        layer.apply_with(&x, &mut actual, Some(&pool), gelu_tanh);
+        assert!(actual.iter().zip(expected).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
 
     #[test]
     fn packed_projection_matches_separate_biased_heads_in_both_lanes() {

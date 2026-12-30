@@ -228,6 +228,31 @@ unsafe fn vit_run(c: &Ctx, s: &mut VtState, a: &crate::gpu::VitArgs, x: &mut [f3
     Ok(())
 }
 
+/// Peak of `vit_run` for one MiniCPM-o view. It replaces the previous
+/// group before uploading the next one; only the weights survive a call.
+fn omni_peak(group: usize, n: usize, cached: usize) -> usize {
+    use crate::minicpmo_vision::{D, HD, INTER};
+    if group == 0 {
+        return 0;
+    }
+    // Buf::from_slice adds 64 bytes. Round each allocation as for the AP planes.
+    let alloc = |bytes: usize| bytes.next_multiple_of(2 << 20);
+    let layer = [D, D, 3 * D * D, 3 * D, D * D, D, D, D, D * INTER, INTER, INTER * D, D]
+        .into_iter().map(|v| alloc(v * 4 + 64)).sum::<usize>();
+    // xb, xn/tmp/q/k/v, wide, one head's scores, cos/sin.
+    let scratch = alloc(n * D * 4 + 64) + 5 * alloc(n * D * 4) + alloc(n * INTER.max(3 * D) * 4)
+        + alloc(n * n * 4) + 2 * alloc(n * HD * 4 + 64);
+    (group * layer).saturating_sub(cached) + scratch
+}
+
+pub(super) fn omni_room() -> usize {
+    use crate::minicpmo_vision::{MAX_VIEW_PATCHES, resident_group};
+    let cached = STATE.lock().unwrap().vit.as_ref().map_or(0, |(_, layers)| {
+        layers.iter().flatten().map(|b| b.bytes.next_multiple_of(2 << 20)).sum()
+    });
+    omni_peak(resident_group(), MAX_VIEW_PATCHES, cached)
+}
+
 /// The resident tower weights leave the card (`gpu::vision_release`).
 pub fn vit_release() {
     let Some(c) = ctx() else { return };
@@ -379,4 +404,16 @@ unsafe fn sam_run(c: &Ctx, s: &mut VtState, a: &crate::gpu::SamArgs, x: &[f32], 
         return Err("the encoder came back with a value that is not finite".into());
     }
     Ok(())
+}
+
+#[test]
+fn expert_stream_leaves_one_vit_group_and_one_view_even_after_a_photo() {
+    use crate::minicpmo_vision::MAX_VIEW_PATCHES;
+    let mib = 1 << 20;
+    // 4:3 live frame: 1008 patches, including a 17,353,728-byte wide buffer.
+    assert_eq!(omni_peak(2, 1008, 0), 218 * mib);
+    assert_eq!(omni_peak(2, MAX_VIEW_PATCHES, 0), 402 * mib);
+    assert_eq!(omni_peak(4, MAX_VIEW_PATCHES, 0), 558 * mib);
+    assert_eq!(omni_peak(2, MAX_VIEW_PATCHES, 156 * mib), 246 * mib);
+    assert_eq!(omni_peak(0, MAX_VIEW_PATCHES, 0), 0);
 }

@@ -280,11 +280,11 @@ impl Conv {
         if stride == 1 && crate::gpu::enabled_here() {
             let mut y = vec![0.; m * oc];
             if crate::gpu::conv1d_gemm(x, &self.w, ic, oc, n, k, pad, dilation, m, &mut y) {
-                for (o, row) in out.chunks_exact_mut(m).enumerate() {
+                crate::voxtream::par_rows(pool, &mut out, m, &|o, row| {
                     for (t, v) in row.iter_mut().enumerate() {
                         *v = y[t * oc + o] + self.b[o];
                     }
-                }
+                });
                 return out;
             }
         }
