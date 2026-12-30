@@ -3281,23 +3281,27 @@ NC_I8(2, 16)
 // ---- The experts' q4tp tiles the same way (`nc_q4_wmma_*`): a job's rows come as FP16 planes with their
 // groups' scales (`nc_moe_gather_h2`; the second matrix's from the first one's own epilogue, `ocf`).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 800
-template <int TB, int KS>
-__device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int jx, const u16* __restrict__ x0,
+// NR == 0 keeps the masked path for tails and irregular jobs. The fixed
+// cases only run on whole tiles with an even number of groups per warp.
+// Repeat input columns to fill the MMA, never rows of the output. With
+// one token we can drop the odd accumulators and their shuffles entirely.
+template <int TB, int KS, int NR>
+__device__ __forceinline__ void nc_q4_body(const HyJob& jb, const u16* __restrict__ x0,
                                            const u16* __restrict__ x1, const float* __restrict__ sc, int xstride,
-                                           int nrows_in, int cols)
+                                           int nrows_in, int cols, float part[KS][TB][16][4])
 {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int tile0 = (int)blockIdx.x * TB;
-    if (jobs[jx].rows <= tile0 * 16) return;
-    const HyJob jb = jobs[jx];
-    const int nrows = jb.nr > 0 ? min(nrows_in, jb.nr) : nrows_in;
+    static_assert(NR == 0 || NR == 1 || NR == 2 || NR == 4, "input column mask requires a power of two");
+    constexpr bool Single = NR == 1;
+    const int nrows = NR ? NR : (jb.nr > 0 ? min(nrows_in, jb.nr) : nrows_in);
     if (nrows <= 0) return;
     const int rows = jb.rows, ntile = (rows + 15) >> 4;
     const int gpr = JOB_COLS(jb, cols) >> 5;
-    const int per = (gpr + KS - 1) / KS;
+    const int per = NR ? gpr / KS : (gpr + KS - 1) / KS;
     const int g0 = min(gpr, warp * per), g1 = min(gpr, g0 + per);
     const int qp = (lane >> 2) & 3, qm = (lane & 3) | ((lane >> 4) << 2);
-    const int j = qm & 3, cb = lane & 2;
+    const int j = qm & (NR ? NR - 1 : 3), cb = lane & 2;
     const uint2* T = (const uint2*)jb.w + ((qm << 2) | qp);
     const int ra = NC84_ROW(lane, 0);   // the lane's results: rows ra, ra + 2 and 8 on, columns cb, cb + 1
     const u32* Cc = (const u32*)jb.aux0 + (ra >> 2);
@@ -3318,11 +3322,11 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int j
     const unsigned ids = (unsigned)jb.xoff;
     const int stride_sc = xstride >> 5;
     const int xoff = TB == 2 ? (int)((ids >> (8 * j)) & 255u) * xstride : jb.xoff + j * xstride;
-    const int s0off = TB == 2 ? (int)((ids >> (8 * cb)) & 255u) * stride_sc : (jb.xoff >> 5) + cb * stride_sc;
-    const int s1off = TB == 2 ? (int)((ids >> (8 * (cb + 1))) & 255u) * stride_sc : s0off + stride_sc;
+    const int sj = (NR == 1 || NR == 2) ? 0 : cb;
+    const int s0off = TB == 2 ? (int)((ids >> (8 * sj)) & 255u) * stride_sc : (jb.xoff >> 5) + sj * stride_sc;
+    const int s1off = TB == 2 ? (int)((ids >> (8 * (sj + 1))) & 255u) * stride_sc : s0off + stride_sc;
     constexpr int UG = 2;
     const uint4* X = (const uint4*)((qm < 4 ? x0 : x1) + xoff) + qp;
-    __shared__ float part[KS][TB][16][4];
     float acc[TB][2][4];
 #pragma unroll
     for (int b = 0; b < TB; b++)
@@ -3338,22 +3342,22 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int j
 #pragma unroll
         for (int u = 0; u < UG; u++) {
             const int g = gb + u;
-            const bool in = g < g1;
+            const bool in = NR || g < g1;
 #pragma unroll
             for (int b = 0; b < TB; b++) {
-                const bool on = in && tile0 + b < ntile;
+                const bool on = NR || (in && tile0 + b < ntile);
                 const size_t tg = (size_t)(tile0 + b) * gpr + g;
                 A[u][b] = on ? T[tg * 32] : make_uint2(0x88888888u, 0x88888888u);
                 K[u][b][0] = on ? Cc[tg * 4] : 0u;
                 K[u][b][1] = on ? Cc[tg * 4 + 2] : 0u;
             }
             B[u] = (in && j < nrows) ? X[g * 4] : make_uint4(0u, 0u, 0u, 0u);
-            s0[u] = (in && cb < nrows) ? sc[s0off + g] : 0.0f;
-            s1[u] = (in && cb + 1 < nrows) ? sc[s1off + g] : 0.0f;
+            s0[u] = (in && sj < nrows) ? sc[s0off + g] : 0.0f;
+            s1[u] = (in && sj + 1 < nrows) ? sc[s1off + g] : 0.0f;
         }
 #pragma unroll
         for (int u = 0; u < UG; u++) {
-            if (gb + u >= g1) break;
+            if (!NR && gb + u >= g1) break;
 #pragma unroll
             for (int b = 0; b < TB; b++) {
 #pragma unroll
@@ -3364,9 +3368,9 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int j
                     const float a0 = exp2f(fmaf((float)((K[u][b][h] >> sh0) & 255u), L[b][h][0].y, L[b][h][0].x));
                     const float a2 = exp2f(fmaf((float)((K[u][b][h] >> (sh0 + 16)) & 255u), L[b][h][1].y, L[b][h][1].x));
                     acc[b][h][0] = fmaf(__fmul_rn(a0, s0[u]), __fadd_rn(c[0], c[4]), acc[b][h][0]);
-                    acc[b][h][1] = fmaf(__fmul_rn(a0, s1[u]), __fadd_rn(c[1], c[5]), acc[b][h][1]);
+                    if (!Single) acc[b][h][1] = fmaf(__fmul_rn(a0, s1[u]), __fadd_rn(c[1], c[5]), acc[b][h][1]);
                     acc[b][h][2] = fmaf(__fmul_rn(a2, s0[u]), __fadd_rn(c[2], c[6]), acc[b][h][2]);
-                    acc[b][h][3] = fmaf(__fmul_rn(a2, s1[u]), __fadd_rn(c[3], c[7]), acc[b][h][3]);
+                    if (!Single) acc[b][h][3] = fmaf(__fmul_rn(a2, s1[u]), __fadd_rn(c[3], c[7]), acc[b][h][3]);
                 }
             }
         }
@@ -3376,7 +3380,7 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int j
 #pragma unroll
         for (int h = 0; h < 2; h++)
 #pragma unroll
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < 4; i += Single ? 2 : 1) {
                 float v = acc[b][h][i];
                 v = __fadd_rn(v, __shfl_xor_sync(FULL, v, 4));
                 v = __fadd_rn(v, __shfl_xor_sync(FULL, v, 8));
@@ -3422,6 +3426,8 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int j
     }
 }
 // A bounded grid walks the live jobs without a device-to-host count transfer.
+// Dispatch once per block, not once per batch: token counts vary by expert.
+// Each iteration consumes two groups of 32 columns per warp.
 // All warps must finish reading part[][] before the next job writes it.
 #define NC_Q4(TB, KS)                                                                                                 \
     extern "C" __global__ void __launch_bounds__(32 * KS) nc_q4_wmma_##TB##_##KS(                                     \
@@ -3431,9 +3437,20 @@ __device__ __forceinline__ void nc_q4_body(const HyJob* __restrict__ jobs, int j
     {                                                                                                                 \
         PDL_PRO();                                                                                                     \
         const int njobs = *count, step = (int)gridDim.y;                                                              \
+        __shared__ float part[KS][TB][16][4];                                                                         \
         for (int jx = (int)blockIdx.y; jx < njobs; jx += step) {                                                      \
             if (jx >= step) __syncthreads();                                                                          \
-            nc_q4_body<TB, KS>(jobs, jx, x0, x1, sc, xstride, n, cols);                                               \
+            const HyJob& jb = jobs[jx];                                                                               \
+            if (jb.rows <= (int)blockIdx.x * TB * 16) continue;                                                       \
+            const bool full = jb.rows % (16 * TB) == 0 && JOB_COLS(jb, cols) % (64 * KS) == 0;                        \
+            if (full && jb.nr == 1 && n >= 1)                                                                         \
+                nc_q4_body<TB, KS, 1>(jb, x0, x1, sc, xstride, n, cols, part);                                        \
+            else if (full && jb.nr == 2 && n >= 2)                                                                    \
+                nc_q4_body<TB, KS, 2>(jb, x0, x1, sc, xstride, n, cols, part);                                        \
+            else if (full && jb.nr == 4 && n >= 4)                                                                    \
+                nc_q4_body<TB, KS, 4>(jb, x0, x1, sc, xstride, n, cols, part);                                        \
+            else                                                                                                      \
+                nc_q4_body<TB, KS, 0>(jb, x0, x1, sc, xstride, n, cols, part);                                        \
         }                                                                                                             \
     }
 #else
