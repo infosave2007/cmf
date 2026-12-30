@@ -155,6 +155,25 @@ impl Tier {
     }
 }
 
+/// MiniCPM-o's batched select writes eight routed ids and one shared id
+/// per row. Keep the original bucket numbers, including the separate 256.
+fn omni_buckets(picks: &[u32]) -> Option<[bool; 257]> {
+    if !picks.len().is_multiple_of(9) || !(2..=32).contains(&(picks.len() / 9)) {
+        return None;
+    }
+    let mut used = [false; 257];
+    for row in picks.chunks_exact(9) {
+        if row[8] != 256 {
+            return None;
+        }
+        for &e in &row[..8] {
+            *used[..256].get_mut(e as usize)? = true;
+        }
+    }
+    used[256] = true;
+    Some(used)
+}
+
 /// A model's stream: its pools, the RAM tier, the selection the expert
 /// kernels read and the readback of the picks.
 pub(crate) struct Stream {
@@ -431,6 +450,47 @@ impl Stream {
         Some(())
     }
 
+    fn batch_picks(&self, c: &Ctx, enc: &mut wgpu::CommandEncoder, msel: &wgpu::Buffer, off: usize, n: usize) -> Option<Vec<u32>> {
+        if n == 0 || n * 4 > self.warm_rb.size() as usize {
+            return None;
+        }
+        flush_pass(&*enc);
+        enc.copy_buffer_to_buffer(msel, (off * 4) as u64, &self.warm_rb, 0, (n * 4) as u64);
+        let done = std::mem::replace(enc, c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("batch-graph") }));
+        submit(c, finish_enc(done));
+        read_picks(c, &self.warm_rb, n)
+    }
+
+    /// A short MiniCPM-o batch on UMA. Reading the picks also fences the
+    /// previous layer's use of this same staging bank. Only the selected
+    /// buckets are read by the grouped and per-slot kernels; neither the
+    /// ids nor the weights in the selection buffer need rewriting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_selected(
+        &mut self,
+        c: &Ctx,
+        enc: &mut wgpu::CommandEncoder,
+        model: &CmfModel,
+        experts: &[(usize, usize, usize)],
+        dst: [&wgpu::Buffer; 3],
+        msel: &wgpu::Buffer,
+        rows: usize,
+    ) -> Option<Vec<u32>> {
+        if experts.len() != 257 || !(2..=32).contains(&rows) {
+            return None;
+        }
+        let picks = self.batch_picks(c, enc, msel, 0, rows * 9)?;
+        let used = omni_buckets(&picks)?;
+        self.tick += 1;
+        let (gu, dl) = (self.gu_len as u64, self.d_len as u64);
+        for (e, &ids) in experts.iter().enumerate() {
+            if used[e] {
+                self.bring(c, enc, model, experts[0].0, e, ids, dst, e as u64 * gu, e as u64 * dl)?;
+            }
+        }
+        Some(picks)
+    }
+
     /// A staged layer's pools seeded from its staging bank: the experts the
     /// chunk's last rows picked (`n` picks of `msel` from `off`, the last
     /// row's first), so the decode after a prompt starts on warm slots
@@ -439,15 +499,18 @@ impl Stream {
     /// (`enc`), before anything rewrites the staging bank; at most the
     /// layer's share of its pool (`CMF_WGPU_EXPERT_WARM=0` off).
     #[allow(clippy::too_many_arguments)]
-    pub fn warm(&mut self, c: &Ctx, enc: &mut wgpu::CommandEncoder, msel: &wgpu::Buffer, off: usize, n: usize, lk: usize, seg: usize, src: [&wgpu::Buffer; 3], n_bank: usize, n_moe: usize) -> Option<()> {
-        if n == 0 || n * 4 > self.warm_rb.size() as usize || std::env::var("CMF_WGPU_EXPERT_WARM").as_deref() == Ok("0") {
+    pub fn warm(&mut self, c: &Ctx, enc: &mut wgpu::CommandEncoder, msel: &wgpu::Buffer, off: usize, n: usize, lk: usize, seg: usize, src: [&wgpu::Buffer; 3], n_bank: usize, n_moe: usize, selected: Option<&[u32]>) -> Option<()> {
+        if std::env::var("CMF_WGPU_EXPERT_WARM").as_deref() == Ok("0") {
             return None;
         }
-        crate::gpu_wgpu::flush_pass(&*enc);
-        enc.copy_buffer_to_buffer(msel, (off * 4) as u64, &self.warm_rb, 0, (n * 4) as u64);
-        let done = std::mem::replace(enc, c.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("batch-graph") }));
-        submit(c, finish_enc(done));
-        let picks = read_picks(c, &self.warm_rb, n)?;
+        let readback;
+        let picks = if let Some(picks) = selected {
+            flush_pass(&*enc);
+            picks.get(off..off + n)?
+        } else {
+            readback = self.batch_picks(c, enc, msel, off, n)?;
+            &readback
+        };
         self.tick += 1;
         let tick = self.tick;
         let (gu, dl) = (self.gu_len as u64, self.d_len as u64);
@@ -645,4 +708,110 @@ pub(crate) fn read_picks(c: &Ctx, rb: &wgpu::Buffer, slots: usize) -> Option<Vec
     };
     rb.unmap();
     Some(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PICKS: [u32; 18] = [255, 1, 2, 3, 4, 5, 6, 0, 256, 6, 5, 4, 3, 2, 1, 255, 128, 256];
+
+    #[test]
+    fn omni_buckets_preserve_shared_and_deduplicate() {
+        let used = omni_buckets(&PICKS).unwrap();
+        assert_eq!(used.iter().filter(|&&v| v).count(), 10);
+        for (id, yes) in used.into_iter().enumerate() {
+            assert_eq!(yes, PICKS.contains(&(id as u32)));
+        }
+        let all: Vec<u32> = (0..32).flat_map(|r| (r * 8..r * 8 + 8).chain([256])).collect();
+        assert_eq!(omni_buckets(&all).unwrap(), [true; 257]);
+    }
+
+    #[test]
+    fn omni_buckets_reject_malformed_selections() {
+        for bad in [&PICKS[..9], &PICKS[..17], &PICKS.repeat(17)[..]] {
+            assert!(omni_buckets(bad).is_none());
+        }
+        for (slot, bad) in [(0, 256), (8, 255), (17, 257), (9, u32::MAX)] {
+            let mut picks = PICKS;
+            picks[slot] = bad;
+            assert!(omni_buckets(&picks).is_none());
+        }
+    }
+
+    /// Full then sparse upload to the same three Metal buffers. Poison all
+    /// buckets between submissions to expose stale or omitted reads.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Apple Metal (CMF_GPU=wgpu)"]
+    fn omni_selected_matches_full_metal() {
+        use cortiq_core::{CmfHeader, TensorDtype, TensorSpec, quant::expected_nbytes};
+        use wgpu::BufferUsages as U;
+        let c = ctx().expect("wgpu device");
+        assert!(!c.discrete && c.adapter_info.backend == wgpu::Backend::Metal);
+        let header: CmfHeader = serde_json::from_value(serde_json::json!({
+            "format": "cmf", "version": cortiq_core::CMF_VERSION,
+            "arch": {"arch_name":"tiny-moe", "hidden_size":64, "intermediate_size":32,
+                "num_layers":1, "num_attention_heads":2, "num_kv_heads":1, "head_dim":32,
+                "vocab_size":64, "layer_types":["FullAttention"], "rms_norm_eps":1e-6,
+                "max_position_embeddings":32}, "quant_type":"VBIT"
+        })).unwrap();
+        let specs: Vec<_> = (0..257 * 3).map(|i| {
+            let shape = if i % 3 == 2 { vec![64, 32] } else { vec![32, 64] };
+            let dtype = TensorDtype::Q4TiledP;
+            let bytes = expected_nbytes(dtype, &shape).unwrap();
+            TensorSpec { name: format!("w{i}"), shape, dtype, data: (i + 1u32).to_le_bytes().repeat(bytes / 4) }
+        }).collect();
+        let dir = std::env::temp_dir().join(format!("cmf-omni-stream-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("test.cmf");
+        CmfModel::write(&path, &header, &specs, None, None).unwrap();
+        let model = CmfModel::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        let experts: Vec<_> = (0..257).map(|i| (3 * i, 3 * i + 1, 3 * i + 2)).collect();
+        let (gu, dl) = (specs[0].data.len(), specs[2].data.len());
+        let pool = stream(c, model.uid(), gu, dl, 64 * (2 * gu + dl) as u64).unwrap();
+        let mut s = pool.lock().unwrap();
+        let mk = |size: usize, usage| c.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: size as u64, usage, mapped_at_creation: false,
+        });
+        let bank = [gu, gu, dl].map(|n| mk(n * 257, U::STORAGE | U::COPY_DST | U::COPY_SRC));
+        let dst = bank.each_ref();
+        let msel = mk(PICKS.len() * 4, U::COPY_SRC | U::COPY_DST);
+        c.queue.write_buffer(&msel, 0, bytemuck::cast_slice(&PICKS));
+        let mut enc = c.device.create_command_encoder(&Default::default());
+        s.stage(c, &mut enc, &model, 0, &experts, dst, None).unwrap();
+        let snapshot = |enc: &mut wgpu::CommandEncoder| dst.map(|b| {
+            let rb = mk(b.size() as usize, U::MAP_READ | U::COPY_DST);
+            enc.copy_buffer_to_buffer(b, 0, &rb, 0, b.size());
+            rb
+        });
+        let full = snapshot(&mut enc);
+        for b in dst {
+            enc.clear_buffer(b, 0, None);
+        }
+        let picks = s.stage_selected(c, &mut enc, &model, &experts, dst, &msel, 2).unwrap();
+        assert_eq!(picks, PICKS);
+        enc.clear_buffer(&msel, 0, None); // warm must reuse picks, not read msel again
+        s.warm(c, &mut enc, &msel, 0, picks.len(), 0, 0, dst, 257, 1, Some(&picks)).unwrap();
+        let sparse = snapshot(&mut enc);
+        submit(c, finish_enc(enc));
+        for (plane, n) in [gu, gu, dl].into_iter().enumerate() {
+            let n = n / 4;
+            let want = read_picks(c, &full[plane], n * 257).unwrap();
+            let got = read_picks(c, &sparse[plane], n * 257).unwrap();
+            for e in 0..257 {
+                let chosen = PICKS.contains(&(e as u32));
+                assert_eq!(s.segs[0].at.contains_key(&(0, e)), chosen);
+                let r = e * n..(e + 1) * n;
+                assert!(want[r.clone()].iter().all(|&w| w == (3 * e + plane + 1) as u32));
+                if chosen {
+                    assert_eq!(got[r.clone()], want[r]);
+                } else {
+                    assert!(got[r].iter().all(|&w| w == 0));
+                }
+            }
+        }
+    }
 }

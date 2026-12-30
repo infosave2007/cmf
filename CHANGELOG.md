@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- MiniCPM-o 5.5: Metal via wgpu on Apple silicon can use a single recurrent state for media and
+  single-token speech decisions. Short streamed Q4TP batches stage just the selected experts.
+- `cortiq_chat_media` in the C library: inline JPEG/PNG and WAV inputs, text and optional
+  24 kHz speech. iOS bounds the default Metal weight cache by app memory headroom and avoids
+  copying the full CMF to the heap when mapping fails. [Apple notes](docs/MINICPM_O_55.md#apple-silicon).
+
 ### Changed
 - NemoChonk on V100: grouped Q4 expert jobs with 1, 2 or 4 token rows skip tail checks on complete tiles. For a single
   row the kernel also skips unused accumulations and warp reductions. On AVX2, two overlapping reads unpack eight Q4TP

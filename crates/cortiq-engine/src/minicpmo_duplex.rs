@@ -25,6 +25,19 @@ pub fn supported(model: &CmfModel) -> bool {
             .is_some()
 }
 
+/// A model with a voice pack may still be on an incompatible device path.
+/// Check this before the browser asks for microphone or camera access.
+pub fn backend_supported() -> bool {
+    !gpu::enabled_here()
+        || ((gpu::cuda_active() || gpu::wgpu_active())
+            && gpu::wgpu_graph_on(gpu::GraphPhase::Decode)
+            && gpu::wgpu_graph_on(gpu::GraphPhase::Prefill)
+            && std::env::var("CMF_BATCH_K")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .is_none_or(|k| k >= 2))
+}
+
 struct Tokens {
     unit: u32,
     end: u32,
@@ -167,12 +180,8 @@ impl<'p> Duplex<'p> {
             presence_penalty: 0.,
             ..Default::default()
         };
-        if gpu::enabled_here()
-            && (!(gpu::cuda_active() || gpu::wgpu_active())
-                || pipe.generation_batch_k() < 2
-                || !gpu::wgpu_graph_on(gpu::GraphPhase::Decode)
-                || !gpu::wgpu_graph_on(gpu::GraphPhase::Prefill)
-                || pipe.graph_refused())
+        if !backend_supported()
+            || (gpu::enabled_here() && (pipe.generation_batch_k() < 2 || pipe.graph_refused()))
         {
             return Err(
                 "MiniCPM-o live requires matching GPU prefill and decode graphs or CPU execution"
