@@ -63,6 +63,12 @@ Keep the answer short
 enough to reach the end marker. The synthesis limit is 2,048 acoustic codes at 25 Hz.
 No MTP head is inferred from the wrapper's config: the original weight index has none.
 
+**Speech languages.** The [upstream model card](https://huggingface.co/openbmb/MiniCPM-o-5_5)
+lists English and Chinese. Text generation and speech synthesis use separate decoders.
+Correct text in another language does not imply intelligible audio: in tests, Russian
+and Turkish replies had correct text but unreliable pronunciation. For these languages,
+prefer text output. Changing the interface language does not change the speech decoder.
+
 ### Apple silicon
 
 On Apple silicon, build the CLI with `--features gpu`. For a duplex CMF, `run` and `serve`
@@ -70,7 +76,9 @@ select **Metal through wgpu** unless `CMF_GPU` is set. This path keeps camera po
 attention KV and the recurrent GDN state on the same backend when switching between
 media batches and speech decisions. Forcing the native-only Metal backend does not
 provide that combination. With a streamed Q4TP expert bank, short batches stage each
-selected expert once instead of copying every expert in the layer.
+selected expert once instead of copying every expert in the layer. With 2–32 input
+rows, experts already in the Metal pool are copied on-device. Only misses need
+another read of the mapped model and a host upload.
 
 For iOS, link [cortiq-ffi](../crates/cortiq-ffi/README.md#ios) and use
 `cortiq_chat_media` for a bounded local turn, including optional 24 kHz speech.
@@ -85,6 +93,11 @@ Run the small decoder parity and expert-staging tests on a Mac with a Metal adap
 CMF_GPU=wgpu cargo test -p cortiq-engine --features gpu --lib -- --ignored --test-threads=1 \
   minicpmo_metal_live_prefill_decode_parity omni_selected_matches_full_metal
 ```
+
+To time the staging step alone, set `CMF_METAL_STAGE_BENCH=1` on that command.
+This opt-in test uses a synthetic full-size Q4TP layer (2048 × 512), ten warm
+experts and one miss. It alternates upload and reuse with identical synchronization.
+It needs several GiB of free memory and does not measure end-to-end tokens/s.
 
 ### OpenAI-compatible API
 
