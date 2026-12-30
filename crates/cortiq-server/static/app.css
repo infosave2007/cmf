@@ -151,6 +151,7 @@ td .err { color: var(--bad); }
 #chat { padding-bottom: 16px; align-content: stretch; }
 .chat { display: flex; flex-direction: column; width: 100%; max-width: 860px; margin: 0 auto; min-height: calc(100dvh - 106px); }
 .chat-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+#chat-spoken-row { align-self: center; cursor: pointer; }
 .panel { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
 .panel label { display: grid; gap: 4px; font-size: 13.5px; color: var(--ink-2); align-content: start; }
 .panel .wide { grid-column: 1 / -1; }
@@ -283,6 +284,18 @@ dialog { color: var(--ink); background: var(--surface); border: 1px solid var(--
 dialog::backdrop { background: rgba(10, 8, 18, .6); }
 .window { width: min(760px, calc(100vw - 24px)); }
 .window > p { margin-top: 10px; }
+#chat-live { gap: 7px; }
+#call { width: min(540px, calc(100vw - 24px)); }
+#call .actions, .call-sound { margin-top: 16px; align-items: center; }
+#call .btn { white-space: normal; }
+#call .actions .btn { flex: 1; }
+#call-camera[aria-pressed="true"] { color: var(--good); background: var(--good-soft); border-color: currentColor; }
+#call-preview { width: min(100%, 240px); max-height: 20dvh; display: block; margin: 12px auto; object-fit: contain; transform: scaleX(-1); }
+#call-error { color: var(--bad); overflow-wrap: anywhere; }
+.call-sound { display: flex; justify-content: space-between; gap: 12px; font-weight: 600; color: var(--accent); }
+#call-level { width: 30%; }
+#call-lines { margin-top: 12px; max-height: 32dvh; overflow-y: auto; overscroll-behavior: contain; }
+#call-lines p { margin: 0 8px 8px 0; background: var(--raised); border-radius: 12px; padding: 10px 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 #cut-stage { display: block; width: 100%; height: min(56dvh, 560px); object-fit: contain; border-radius: 10px; touch-action: none; cursor: crosshair; }
 .push { flex: 1; }
 #cut-note.err { color: var(--bad); }

@@ -85,9 +85,30 @@ fn derr(e: cu::DriverError) -> String {
     msg
 }
 
-/// `CMF_GPU=cuda` selects this backend (the facade asks before `enabled()`).
+// CLI startup hint, before selecting a backend for a single local model.
+// Do not mutate the environment of the async runtime (or its children).
+static OMNI_PREFERRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Live camera, AP and causal speech share one device. Prefer CUDA when
+/// there is a working native backend and enough memory for the hybrid plan.
+/// A driver alone is not sufficient: NVRTC/cuBLAS may be absent.
+pub fn prefer_omni() {
+    if std::env::var_os("CMF_GPU").is_some() || device_count() != 1 {
+        return;
+    }
+    if ctx().is_some() && CC_MAJOR.load(Ordering::Relaxed) >= 8
+        && card_total() >= 11 << 30 && card_free() >= 10 << 30
+    {
+        OMNI_PREFERRED.store(true, Ordering::Release);
+    }
+}
+
 pub fn selected() -> bool {
-    matches!(std::env::var("CMF_GPU").as_deref(), Ok("cuda"))
+    match std::env::var("CMF_GPU") {
+        Ok(name) => name == "cuda",
+        Err(std::env::VarError::NotPresent) => OMNI_PREFERRED.load(Ordering::Acquire),
+        Err(_) => false,
+    }
 }
 
 /// Selected, not poisoned by a fatal error, and the context came up.
@@ -1138,6 +1159,8 @@ pub(crate) mod qwen4;
 /// contracts; declared after `kargs!`, which it uses.
 mod hyb;
 mod libs;
+mod mrope;
+pub(crate) use mrope::batch_mrope;
 
 /// Nemotron-H (Cascade-3) a position at a time on the card; declared after
 /// `kargs!`, which it uses.
@@ -3789,6 +3812,27 @@ pub fn forward_batch_graph_at(
     spec: Option<crate::gpu::SpecTail<'_>>,
     layers_run: Option<&mut usize>,
 ) -> BatchGraphOutcome {
+    // The hybrid's full-attention kernels read a table of turns per row.
+    // Every card span must stay on the hybrid arm at decode too (same KV
+    // layout). Decline before writing a single row if a layer could instead
+    // take the dense graph's scalar-position path.
+    if mrope::armed()
+        && (spec.is_some()
+            || o1.iter().any(Option::is_some)
+            || !mrope::covers(positions, rd)
+            || layers.is_empty()
+            || !layers.iter().all(|l| match &l.attn {
+                GraphAttn::Gdn { .. } => true,
+                GraphAttn::Full { geom, .. } => {
+                    hyb::wants(std::slice::from_ref(l), nh, nkv, hd)
+                        && geom.as_ref().is_none_or(|g| g.rd == rd && g.dash.is_none() && g.route.is_none())
+                }
+                _ => false,
+            }))
+    {
+        decline("batch", "MRoPE outside the hybrid full-attention prompt contract");
+        return BatchGraphOutcome::Declined;
+    }
     // a stack over several cards: the chunk's rows card after card (a looped stack, an mHC stack and a sealed far field
     // stay on one card)
     let plain = crate::gpu::batch_loop_norm().is_none() && !o1.iter().any(Option::is_some) && !layers.iter().any(|l| l.mhc.is_some());

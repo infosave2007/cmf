@@ -2123,6 +2123,9 @@ impl Pipeline {
                     [g(0), g(1), g(2)]
                 });
         }
+        if crate::minicpmo::is_omni(model) {
+            pipeline.mrope_sections = Some([11, 11, 10]);
+        }
         let rotary = ((arch.head_dim as f32 * arch.partial_rotary_factor) as usize).max(2);
         pipeline.set_rotary(rotary, arch.rope_theta as f32);
         pipeline.attention_heads_per_layer = arch.attention_heads_per_layer.clone();

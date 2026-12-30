@@ -588,6 +588,17 @@ let abort = null;
 
 try { chat = JSON.parse(keepTab("chat") || "[]"); } catch { chat = []; }
 
+// Local to this page. Neither the WAV nor a stale blob URL belongs in
+// history, the exported transcript or a later model request.
+const replyAudio = new WeakMap();
+const canSpeak = () => Boolean(info && info.capabilities && info.capabilities.spoken_replies);
+const wantsSpeech = () => canSpeak() && $("chat-spoken").checked;
+function forgetAudio(m) {
+  const url = replyAudio.get(m);
+  if (url) URL.revokeObjectURL(url);
+  replyAudio.delete(m);
+}
+
 /** The text of `s` with `code`, **bold**, *italic* and links, as nodes. */
 function inline(s) {
   const out = [];
@@ -694,7 +705,10 @@ function botNode(m, writing) {
     box.append(el("details", { class: "think", open }, title, el("div", {}, m.reasoning.trim())));
   }
   if (m.content) box.append(el("div", { class: "body" }, ...markdown(m.content)));
-  else if (writing && !m.reasoning) box.append(el("p", { class: "wait" }, t("chat.reading")));
+  else if (writing && !m.reasoning) box.append(el("p", { class: "wait" }, t(replyAudio.has(m) ? "chat.speaking" : "chat.reading")));
+  const wav = replyAudio.get(m);
+  if (wav) box.append(el("audio", { src: wav, controls: true, preload: "metadata", "aria-label": t("chat.spoken"),
+    onerror: (e) => e.target.replaceWith(el("p", { class: "err" }, t("chat.noVoice"))) }));
   if (m.error) box.append(el("p", { class: "err" }, t("chat.error", { e: m.error })));
   if (m.made) box.append(...m.made.map(studio.card));
   if (m.voice) box.append(studio.card(m.voice));
@@ -709,7 +723,7 @@ function botNode(m, writing) {
     ].filter(Boolean).join(" · ");
     box.append(el("div", { class: "foot" }, el("span", { class: "muted" }, facts),
       m.content && copyButton(m.content, t("nav.chat")),
-      m.content && !m.voice && studio.speaker() && el("button", { class: "copy", type: "button", onclick: () => studio.aloud(m) }, t("make.listen")),
+      m.content && !wav && !m.voice && studio.speaker() && el("button", { class: "copy", type: "button", onclick: () => studio.aloud(m) }, t("make.listen")),
       m === chat[chat.length - 1] && el("button", { class: "copy", type: "button", onclick: again }, t("chat.again"))));
   }
   return box;
@@ -747,6 +761,14 @@ let files = [];        // {name, text}, a picture {name, url, clear, cut, ref}, 
 let fileTrouble = "";
 
 const canSee = () => Boolean(info && info.capabilities && info.capabilities.vision);
+
+// When a model can inspect both kinds of attachment itself, prefer a
+// direct response. An explicit setting still takes priority for text replies.
+function nativeMediaTurn() {
+  if (!canSee() || !studio.hears()) return false;
+  const last = chat[chat.length - 1];
+  return files.some((f) => f.url) || Boolean(last?.role === "user" && (last.pictures?.length || last.sounds?.length));
+}
 
 /** A picture as a data URL: upright, no side over 2048 points (a model scales a larger one down), on white where it is transparent; `clear` keeps the transparency. */
 async function readPicture(f) {
@@ -847,7 +869,7 @@ function saveChat() {
 
 function again() {
   if (abort) return;
-  while (chat.length && chat[chat.length - 1].role !== "user") chat.pop();
+  while (chat.length && chat[chat.length - 1].role !== "user") forgetAudio(chat.pop());
   reply();
 }
 
@@ -894,15 +916,17 @@ function requestBody() {
   body.max_tokens = limit > 0 ? limit : info ? info.connection.max_output_tokens : 2048;
   const temp = parseFloat($("set-temperature").value);
   if (temp >= 0) body.temperature = temp;
+  if (wantsSpeech()) return { ...body, stream: false, modalities: ["text", "audio"],
+    audio: { voice: "default", format: "wav" }, enable_thinking: false };
   const think = $("set-thinking").value;
   if (think) body.enable_thinking = think === "on";
+  else if (nativeMediaTurn()) body.enable_thinking = false;
   const tools = studio.tools();
   if (tools) body.tools = tools;
   return body;
 }
 
-/** A streamed chat request: `each` gets every event of the answer. */
-async function streamChat(body, client, signal, each) {
+async function postChat(body, client, signal) {
   const r = await fetch("/v1/chat/completions", {
     method: "POST", signal, headers: { "Content-Type": "application/json", "x-cortiq-client": client }, body: JSON.stringify(body),
   });
@@ -913,6 +937,12 @@ async function streamChat(body, client, signal, each) {
     throw new Error(why || `HTTP ${r.status}`);
   }
   poll();
+  return r;
+}
+
+/** A streamed chat request: `each` gets every event of the answer. */
+async function streamChat(body, client, signal, each) {
+  const r = await postChat(body, client, signal);
   const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
   let rest = "";
   for (;;) {
@@ -926,6 +956,25 @@ async function streamChat(body, client, signal, each) {
       if (data && data !== "[DONE]") each(JSON.parse(data));
     }
   }
+}
+
+/** The voice pack returns one complete answer, not a second TTS job. */
+async function spokenChat(body, signal, m) {
+  const response = await postChat(body, "Cortiq web chat", signal);
+  const j = await response.json();
+  if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+  const choice = j.choices?.[0], message = choice?.message, audio = message?.audio;
+  const text = message?.content || audio?.transcript;
+  if (typeof text === "string") m.content = text;
+  m.stats.finish = choice?.finish_reason;
+  if (j.usage) { m.stats.tokens = j.usage.completion_tokens; m.stats.held = j.usage.total_tokens; }
+  if (!m.content || typeof audio?.data !== "string") throw new Error(t("chat.noVoice"));
+  let raw;
+  try { raw = atob(audio.data); } catch { throw new Error(t("chat.noVoice")); }
+  if (raw.length < 44 || !raw.startsWith("RIFF") || raw.slice(8, 12) !== "WAVE") throw new Error(t("chat.noVoice"));
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = raw.charCodeAt(i);
+  replyAudio.set(m, URL.createObjectURL(new Blob([bytes], { type: "audio/wav" })));
 }
 
 async function reply() {
@@ -948,6 +997,7 @@ async function reply() {
 async function answer() {
   const m = { role: "assistant", content: "", reasoning: "", stats: {} };
   const body = requestBody(), calls = [];
+  if (body.audio) replyAudio.set(m, null);
   chat.push(m);
   drawChat();
   toEnd();
@@ -969,7 +1019,8 @@ async function answer() {
   const t0 = performance.now();
   let first = 0, chunks = 0;
   try {
-    await streamChat(body, "Cortiq web chat", abort.signal, (j) => {
+    if (body.audio) await spokenChat(body, abort.signal, m);
+    else await streamChat(body, "Cortiq web chat", abort.signal, (j) => {
       const c = (j.choices || [])[0];
       if (c) {
         const d = c.delta || {};
@@ -1002,7 +1053,7 @@ async function answer() {
       refresh();
     });
   } catch (e) {
-    if (e.name === "AbortError") { m.stopped = true; m.stats.tokens = m.stats.tokens || chunks; }
+    if (e.name === "AbortError" || abort.signal.aborted) { m.stopped = true; m.stats.tokens = m.stats.tokens || chunks; }
     // The browser's own words for a broken connection say nothing to a person.
     else m.error = e instanceof TypeError ? t("chat.lost") : e.message;
   }
@@ -1024,11 +1075,12 @@ function render() {
   if (!texts.en) return;
   renderTop();
   if (!info || !log) return;
-  $("attach").title = t(canSee() || studio.takes("image") ? "chat.attachPicture" : "chat.attach");
+  $("attach").title = t(canSee() && studio.hears() ? "chat.attachMedia" : canSee() || studio.takes("image") ? "chat.attachPicture" : "chat.attach");
   $("attach").setAttribute("aria-label", $("attach").title);
   $("set-max").placeholder = info.connection.max_output_tokens;
   drawRoom();
   studio.draw();
+  if (view !== "chat" || $("chat-live").hidden) liveChat.close();
   if (view === "overview") renderOverview();
   if (view === "monitor") renderMonitor();
   if (view === "connect") renderConnect();
@@ -1067,6 +1119,7 @@ function wire() {
   serverSettings.wire();
   autoTune.wire();
   studio.wire();
+  liveChat.wire();
   window.addEventListener("scroll", () => { atEnd = nearEnd(); }, { passive: true });
   let tall = 0;
   new ResizeObserver(() => {
@@ -1080,6 +1133,7 @@ function wire() {
     $(id).addEventListener("change", (e) => keep(id, e.target.value || null));
   }
   $("chat-panel").addEventListener("submit", (e) => e.preventDefault());
+  $("chat-spoken").addEventListener("change", () => studio.draw());
   $("chat-settings").addEventListener("click", (e) => {
     const p = $("chat-panel");
     p.hidden = !p.hidden;
@@ -1088,6 +1142,7 @@ function wire() {
   $("chat-new").addEventListener("click", () => {
     if (abort) abort.abort();
     studio.stopAll();
+    chat.forEach(forgetAudio);
     chat = [];
     saveChat();
     drawChat();

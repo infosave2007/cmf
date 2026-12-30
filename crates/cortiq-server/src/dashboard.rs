@@ -14,6 +14,8 @@ pub const PAGES: [&str; 7] = ["/", "/dashboard", "/chat", "/test", "/settings", 
 const INDEX: &str = include_str!("../static/index.html");
 const CSS: &str = include_str!("../static/app.css");
 const JS: &str = include_str!("../static/app.js");
+const LIVE_JS: &str = include_str!("../static/live.js");
+const LIVE_CAPTURE_JS: &str = include_str!("../static/live-capture.js");
 const TEST_JS: &str = include_str!("../static/test.js");
 const SETTINGS_JS: &str = include_str!("../static/settings.js");
 const TUNING_JS: &str = include_str!("../static/tuning.js");
@@ -40,6 +42,8 @@ pub(crate) fn page_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
     }
     r.route("/assets/app.css", get(|| async { file("text/css; charset=utf-8", CSS) }))
         .route("/assets/app.js", get(|| async { file("text/javascript; charset=utf-8", JS) }))
+        .route("/assets/live.js", get(|| async { file("text/javascript; charset=utf-8", LIVE_JS) }))
+        .route("/assets/live-capture.js", get(|| async { file("text/javascript; charset=utf-8", LIVE_CAPTURE_JS) }))
         .route("/assets/test.js", get(|| async { file("text/javascript; charset=utf-8", TEST_JS) }))
         .route("/assets/settings.js", get(|| async { file("text/javascript; charset=utf-8", SETTINGS_JS) }))
         .route("/assets/tuning.js", get(|| async { file("text/javascript; charset=utf-8", TUNING_JS) }))
@@ -153,7 +157,7 @@ mod tests {
             used.extend(INDEX.split(attr).skip(1).map(|p| p.split('"').next().unwrap().to_string()));
         }
         // Script keys are written whole, in quotes, and have a dot.
-        let js = [JS, TEST_JS, SETTINGS_JS, TUNING_JS, STUDIO_JS, VIEWERS_JS, CUTOUT_JS].concat();
+        let js = [JS, LIVE_JS, TEST_JS, SETTINGS_JS, TUNING_JS, STUDIO_JS, VIEWERS_JS, CUTOUT_JS].concat();
         for part in js.split(['"', '\'', '`']) {
             if en.contains_key(part) {
                 used.insert(part.to_string());
