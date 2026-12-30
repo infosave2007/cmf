@@ -7673,21 +7673,20 @@ unsafe fn q4tp_scales_lanes(
             let v = vs4[l];
             let codes = &v.codes[r * v.stride..(r + 1) * v.stride];
             let dst = &mut out[(done + l) * gpr..(done + l + 1) * gpr];
-            let mut chunks = dst.chunks_exact_mut(8);
-            let mut ci = 0usize;
-            for c in &mut chunks {
-                let w = u64::from(codes[ci])
-                    | u64::from(codes[ci + 1]) << 8
-                    | u64::from(codes[ci + 2]) << 16
-                    | u64::from(codes[ci + 3]) << 24
-                    | u64::from(codes[ci + 4]) << 32;
-                for (k, o) in c.iter_mut().enumerate() {
-                    *o = tabc[(((w >> (5 * k)) & 31) as usize) * 4 + l];
+            // Eight 5-bit codes fit in two overlapping 32-bit loads, even
+            // at the end of the last row. Code 4 starts at bit 20 - 8 of hi.
+            // Count full blocks by groups, not bytes: seven codes also take five bytes.
+            let (chunks, rest) = dst.as_chunks_mut::<8>();
+            let (blocks, tail) = codes.split_at(chunks.len() * 5);
+            for (c, code) in chunks.iter_mut().zip(blocks.as_chunks::<5>().0) {
+                let lo = u32::from_le_bytes(code[..4].try_into().unwrap());
+                let hi = u32::from_le_bytes(code[1..].try_into().unwrap());
+                for k in 0..4 {
+                    c[k] = tabc[(((lo >> (5 * k)) & 31) as usize) * 4 + l];
+                    c[k + 4] = tabc[(((hi >> (12 + 5 * k)) & 31) as usize) * 4 + l];
                 }
-                ci += 5;
             }
-            let tail = &codes[ci..];
-            for (k, o) in chunks.into_remainder().iter_mut().enumerate() {
+            for (k, o) in rest.iter_mut().enumerate() {
                 *o = tabc[q4tp_code(tail, k) * 4 + l];
             }
         }
@@ -20289,6 +20288,28 @@ mod tests {
             }
         }
         b
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn q4tp_scale_blocks_match_individual_rows_with_every_tail() {
+        if !avx2_enabled() {
+            return;
+        }
+        let rows = [3, 1, 0, 2];
+        for gpr in 1..=24 {
+            let cols = gpr * GROUP_SIZE;
+            let bytes = synth_q4tp(rows.len(), cols);
+            let v = Q4tpView::new(&bytes, rows.len(), cols);
+            let mut got = vec![f32::NAN; rows.len() * gpr];
+            // SAFETY: AVX2 checked, four valid rows and one output per group.
+            unsafe { q4tp_scales_lanes(&[&v; 4], &rows, gpr, &mut got) };
+            for (r, scales) in rows.into_iter().zip(got.chunks_exact(gpr)) {
+                let mut want = vec![0.0; gpr];
+                v.scales_into(r, gpr, &mut want);
+                assert!(scales.iter().zip(want).all(|(a, b)| a.to_bits() == b.to_bits()), "gpr={gpr} row={r}");
+            }
+        }
     }
 
     #[test]
