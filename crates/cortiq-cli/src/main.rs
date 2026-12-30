@@ -11483,6 +11483,13 @@ fn prefer_resident_gpu(model_path: &str) {
     if cortiq_engine::pipeline::duplex::supported(&model) {
         cortiq_engine::gpu_cuda::prefer_omni();
     }
+    // MiniCPM-o switches between live camera batches and single-token
+    // speech decisions. On Apple silicon the wgpu Metal path implements
+    // the same MRoPE canvas for both. Explicit CMF_GPU choices won above.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "gpu"))]
+    if cortiq_engine::pipeline::duplex::supported(&model) {
+        cortiq_engine::pipeline::GLOBAL_USE_GPU.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if arch == "cortiq_embryo" && std::env::var_os("CMF_EMBRYO_RESIDENT").is_none() {
         unsafe {
             #[cfg(not(target_os = "macos"))]

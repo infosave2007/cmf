@@ -22,6 +22,9 @@ pub mod masked;
 pub mod speech;
 #[path = "minicpmo_duplex.rs"]
 pub mod duplex;
+#[cfg(all(test, target_os = "macos", feature = "gpu"))]
+#[path = "minicpmo_metal_test.rs"]
+mod minicpmo_metal_test;
 use crate::kv_cache::KvCache;
 use crate::linear_core::{
     GdnCfg, GdnWeights, ShortConvCfg, ShortConvWeights, VmfPhaseCfg, VmfPhaseWeights, gdn_forward,
@@ -6059,6 +6062,21 @@ impl Pipeline {
             && crate::gpu::batched_attend_tiled()
     }
 
+    // MiniCPM-o interleaves batches of media embeddings with singleton
+    // decisions. Only the wgpu Metal graph implements both with live MRoPE;
+    // the native Metal path has its own, incompatible recurrent state.
+    #[cfg(target_os = "macos")]
+    fn omni_metal_batches(&self) -> bool {
+        self.gdn_cfg.is_some()
+            && !self.o1_active()
+            && self.model.as_deref().is_some_and(crate::minicpmo::is_omni)
+            && crate::gpu::enabled_here()
+            && crate::gpu::wgpu_active()
+            && crate::gpu::wgpu_graph_on(crate::gpu::GraphPhase::Prefill)
+            && crate::gpu::wgpu_graph_on(crate::gpu::GraphPhase::Decode)
+            && !self.graph_refused()
+    }
+
     pub fn generation_batch_k(&self) -> usize {
         if let Some(k) = std::env::var("CMF_BATCH_K")
             .ok()
@@ -6081,6 +6099,12 @@ impl Pipeline {
         #[cfg(target_os = "macos")]
         if self.o1_active() && self.o1_on_graph() && crate::gpu::q1_force() && crate::gpu::enabled_here() {
             return if crate::gpu_metal::ane::wanted() { 512 } else { 128 };
+        }
+        #[cfg(target_os = "macos")]
+        if self.omni_metal_batches() {
+            // Keep media chunks small on UMA; a chunk can route eight
+            // different experts per row, in addition to the shared one.
+            return 32;
         }
         // The sealed O(1) suffix of a bounded prompt (`CMF_O1_PREFILL`) on
         // the device route rides the batch graph, whose O(1) kernels take
@@ -17725,11 +17749,14 @@ impl Pipeline {
                 MetalPrefillOutcome::Declined => {}
             }
         }
-        #[cfg(not(target_os = "macos"))]
-        if task_mask.is_none()
-            && !self.o1_active()
-            && bk > 1
-            && (self.batch_prefix_prefill()
+        let use_batch_graph = || {
+            #[cfg(target_os = "macos")]
+            {
+                matches!(input, PrefillIn::Hidden(_)) && self.omni_metal_batches()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.batch_prefix_prefill()
                 // Ripple: scoring reads its chunks through the batch graph
                 // too (the host walk attends 80 heads a row on the CPU).
                 || (self.value_blend.is_some() && self.g4_batch_prefill())
@@ -17738,8 +17765,10 @@ impl Pipeline {
                 || (matches!(input, PrefillIn::Hidden(_)) && self.generation_batch_k() > 0)
                 || (self.verify_exact_moe
                     && crate::gpu::enabled_here()
-                    && crate::gpu::wgpu_graph_on(crate::gpu::GraphPhase::Decode)))
-        {
+                    && crate::gpu::wgpu_graph_on(crate::gpu::GraphPhase::Decode))
+            }
+        };
+        if task_mask.is_none() && !self.o1_active() && bk > 1 && use_batch_graph() {
             let mut hiddens = match input {
                 PrefillIn::Hidden(rows) => rows.to_vec(),
                 PrefillIn::Ids(ids) => ids.iter().flat_map(|&id| self.embed_single(id)).collect(),

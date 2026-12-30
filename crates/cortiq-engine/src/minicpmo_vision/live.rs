@@ -85,12 +85,7 @@ impl LiveVision {
 }
 
 fn decode(jpeg: &[u8]) -> Result<DynamicImage, String> {
-    let dim = image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg)
-        .into_dimensions()
-        .map_err(|e| e.to_string())?;
-    if dim.0 > 1024 || dim.1 > 1024 {
-        return Err("MiniCPM-o live: expected at most 1024×1024 JPEG".into());
-    }
+    crate::minicpmo::check_dimensions(jpeg, image::ImageFormat::Jpeg)?;
     image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).map_err(|e| e.to_string())
 }
 

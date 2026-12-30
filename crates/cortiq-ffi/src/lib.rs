@@ -21,6 +21,9 @@ use cortiq_engine::lookup::{self, LookupMode, LookupOutcome, LookupTables};
 use cortiq_engine::router::{self, RouteDecision, RouteOptions, RouteTarget};
 use cortiq_engine::{Pipeline, ProbePrefix, SamplerConfig};
 
+mod media;
+pub use media::{CortiqPcmCb, cortiq_chat_media};
+
 /// The routing step of a chat turn on a file with lookup records: the engine
 /// calls `SkillRouter::decide_lookup_turns` makes for `cortiq serve`, without
 /// the server. φ runs on a DEDICATED backbone pipeline: its prefill resets the
@@ -372,6 +375,29 @@ pub extern "C" fn cortiq_free(handle: *mut c_void) {
 /// (valid only during the call); return `true` to continue generating.
 pub type CortiqTokenCb = Option<extern "C" fn(token: *const c_char, user: *mut c_void) -> bool>;
 
+fn token_callback(cb: CortiqTokenCb, user: *mut c_void) -> Option<cortiq_engine::TokenCallback> {
+    // The raw pointer travels into the engine callback; the callback
+    // contract (called synchronously on this thread) makes that sound.
+    struct UserPtr(*mut c_void);
+    unsafe impl Send for UserPtr {}
+    impl UserPtr {
+        // Accessor keeps the closure capturing &UserPtr — 2021 disjoint
+        // capture would otherwise grab the raw pointer field itself.
+        fn get(&self) -> *mut c_void {
+            self.0
+        }
+    }
+    let user = UserPtr(user);
+    cb.map(|f| {
+        Box::new(move |piece: &str| -> bool {
+            match CString::new(piece.replace('\0', " ")) {
+                Ok(c) => f(c.as_ptr(), user.get()),
+                Err(_) => true,
+            }
+        }) as cortiq_engine::TokenCallback
+    })
+}
+
 enum GenInput {
     Chat(String),
     Raw(String),
@@ -576,26 +602,7 @@ fn run_generate_ids(
             return -1;
         }
     };
-    // The raw pointer travels into the engine callback; the callback
-    // contract (called synchronously on this thread) makes that sound.
-    struct UserPtr(*mut c_void);
-    unsafe impl Send for UserPtr {}
-    impl UserPtr {
-        // Accessor keeps the closure capturing &UserPtr — 2021 disjoint
-        // capture would otherwise grab the raw pointer field itself.
-        fn get(&self) -> *mut c_void {
-            self.0
-        }
-    }
-    let user = UserPtr(user);
-    let on_token: Option<cortiq_engine::TokenCallback> = cb.map(|f| {
-        Box::new(move |piece: &str| -> bool {
-            match CString::new(piece.replace('\0', " ")) {
-                Ok(c) => f(c.as_ptr(), user.get()),
-                Err(_) => true,
-            }
-        }) as cortiq_engine::TokenCallback
-    });
+    let on_token = token_callback(cb, user);
     let thinking = match ctx.enable_thinking.lock() {
         Ok(g) => *g,
         Err(_) => None,

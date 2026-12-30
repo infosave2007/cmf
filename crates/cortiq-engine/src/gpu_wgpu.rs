@@ -23038,7 +23038,32 @@ fn uma_budget(_adapter: &wgpu::Adapter) -> Option<u64> {
     Some(ws - ws / 8)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+// Metal on iOS shares the app's dirty-memory limit with the host KV,
+// the audio and vision towers, the UI and transient submission buffers.
+// Size the initial weight cache from remaining app headroom, not device RAM.
+#[cfg(any(test, target_os = "ios"))]
+fn ios_weight_budget(available: u64) -> u64 {
+    // Leave at least half to other allocations, and never count the
+    // last 512 MiB. A zero reading is not an unlimited budget.
+    (available / 2).min(available.saturating_sub(512 << 20))
+}
+
+#[cfg(target_os = "ios")]
+fn uma_budget(_adapter: &wgpu::Adapter) -> Option<u64> {
+    // os/proc.h: available since iOS 13. Look up the symbol at runtime
+    // so an older deployment target can still load the static library.
+    let available = unsafe {
+        let ptr = libc::dlsym(libc::RTLD_DEFAULT, c"os_proc_available_memory".as_ptr());
+        if ptr.is_null() {
+            return Some(0);
+        }
+        let query: unsafe extern "C" fn() -> usize = std::mem::transmute(ptr);
+        query() as u64
+    };
+    Some(ios_weight_budget(available))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
 fn uma_budget(_adapter: &wgpu::Adapter) -> Option<u64> {
     None
 }
@@ -23058,6 +23083,14 @@ fn uma_share(mem: u64, heap: Option<u64>) -> u64 {
 #[cfg(test)]
 mod uma_budget_tests {
     use super::uma_share;
+
+    #[test]
+    fn ios_weight_cache_respects_app_headroom() {
+        let mib = 1 << 20;
+        for (available, budget) in [(0, 0), (384, 0), (768, 256), (1024, 512), (6144, 3072)] {
+            assert_eq!(super::ios_weight_budget(available * mib), budget * mib);
+        }
+    }
 
     #[test]
     fn uma_share_takes_the_shared_heap_or_the_memory() {
@@ -23479,6 +23512,10 @@ fn init(dev: usize) -> Result<Ctx, String> {
             // finite share of it (`uma_budget`)
             uma_budget(&adapter).unwrap_or(u64::MAX)
         });
+    #[cfg(target_os = "ios")]
+    if vram_budget == 0 {
+        return Err("Metal: insufficient app memory for a weight cache".into());
+    }
     // The probe cache is keyed by this: a verdict belongs to one piece
     // of silicon on one backend, and must not be adopted by another.
     crate::gpu::probe_set_device(&format!("{}/{:?}", info.name, info.backend));
@@ -27843,7 +27880,7 @@ fn sys_experts_on(c: &Ctx) -> bool {
 /// through slots fed from the file's mapping (`CMF_WGPU_EXPERT_STREAM=0`
 /// keeps the old prefix).
 fn uma_stream_on(c: &Ctx) -> bool {
-    !c.discrete && cfg!(target_os = "macos") && moe_stream::on()
+    !c.discrete && cfg!(any(target_os = "macos", target_os = "ios")) && moe_stream::on()
 }
 
 /// A layer's routed experts read in place from the file on Apple silicon
@@ -27963,6 +28000,13 @@ fn expert_plan(
     }
     let uma = uma_stream_on(c);
     if !sys_experts_on(c) && !uma {
+        return None;
+    }
+    // Q8_2F can use discrete system-memory banks, but not the packed
+    // expert stream. On UMA keep the resident prefix budget identical
+    // in the batch and token graphs instead of discounting unstreamable
+    // weights during prefill.
+    if uma && routed.iter().any(|l| matches!(&l.ffn, crate::gpu::GraphFfn::Moe { q82: true, .. })) {
         return None;
     }
     let first = layers.iter().find_map(|l| match &l.ffn {
@@ -42861,7 +42905,22 @@ pub fn forward_batch_graph_at(
                     ematb(&mut enc, dn, &n1, &lat_in, *ld, hidden);
                 }
                 let (ein, eout) = if hy_lat.is_some() { (&lat_in, &lat_out) } else { (&n1, &ob) };
-                if let Some(ex) = stream {
+                let stream_for = |ex: &[(usize, usize, usize)]| {
+                    let &(g, _, d) = ex.first()?;
+                    let len = |i: usize| model.tensors.get(i).map_or(0, |e| e.nbytes as usize);
+                    moe_stream::stream(c, model.uid(), len(g), len(d), bplan.as_ref().map_or(0, |p| p.pool_bytes))
+                };
+                // A short MiniCPM-o batch on Apple UMA can wait until the
+                // batched select below instead of uploading all 257 experts.
+                let gather = stream.as_deref().filter(|_| {
+                    cfg!(target_os = "macos") && !c.discrete && c.adapter_info.backend == wgpu::Backend::Metal
+                        && c.adapter_info.name.starts_with("Apple") && (2..=32).contains(&k)
+                        && *q4tp && !*gu_q2 && !*sys && *n_exp == 256 && *top_k == 8 && *has_shared
+                        && router.kind == 4 && sgate.kind == 4 && preview.is_none()
+                        && crate::minicpmo::is_omni(model)
+                });
+                let mut staged_picks = None;
+                if let Some(ex) = stream && gather.is_none() {
                     // the experts from the file into the staging bank: after
                     // the work so far (the last layer's kernels read it), the
                     // host's copies bounded by waiting for it
@@ -42872,16 +42931,12 @@ pub fn forward_batch_graph_at(
                     );
                     submit(c, finish_enc(done));
                     let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
-                    let len = |i: usize| model.tensors.get(i).map_or(0, |e| e.nbytes as usize);
-                    let st = ex.first().and_then(|&(g, _, d)| {
-                        moe_stream::stream(c, model.uid(), len(g), len(d), bplan.as_ref().map_or(0, |p| p.pool_bytes))
-                    });
                     // the next streamed layer's experts, read ahead meanwhile
                     let next = lws[li + 1..].iter().find_map(|w| match &w.ffn {
                         BFfn::Moe { stream: Some(x), .. } => Some(x.as_slice()),
                         _ => None,
                     });
-                    let staged = st.and_then(|st| st.lock().unwrap().stage(c, &mut enc, model, ex[0].0, ex, [gate_all, up_all, down_all], next));
+                    let staged = stream_for(ex).and_then(|st| st.lock().unwrap().stage(c, &mut enc, model, ex[0].0, ex, [gate_all, up_all, down_all], next));
                     if staged.is_none() {
                         bgraph_refused("a streamed MoE layer's experts");
                         return batch_outcome(true, false);
@@ -43106,6 +43161,17 @@ pub fn forward_batch_graph_at(
                     pass.set_pipeline(sel2.map_or(&c.moe_select_b, |p| &p.batch));
                     pass.set_bind_group(0, &bg_sel, &[]);
                     pass.dispatch_workgroups(k as u32, 1, 1);
+                    if let Some(ex) = gather {
+                        drop(pass);
+                        staged_picks = stream_for(ex).and_then(|st| {
+                            st.lock().unwrap().stage_selected(c, &mut enc, model, ex, [gate_all, up_all, down_all], msel, k)
+                        });
+                        if staged_picks.is_none() {
+                            bgraph_refused("MiniCPM-o streamed expert selection");
+                            return batch_outcome(true, false);
+                        }
+                        pass = begin_pass(&mut enc);
+                    }
                     if let Some((pg, buckets)) = moeg {
                         let n_ent = k * slots;
                         // `goff` needs the terminal offset too: [0..buckets]
@@ -43252,16 +43318,12 @@ pub fn forward_batch_graph_at(
                 if let Some(ex) = stream {
                     let rows = if continue_ffn { 1 } else { k.min(64) };
                     let first = if continue_ffn { 0 } else { k - rows };
-                    let len = |i: usize| model.tensors.get(i).map_or(0, |e| e.nbytes as usize);
-                    let st = ex.first().and_then(|&(g, _, d)| {
-                        moe_stream::stream(c, model.uid(), len(g), len(d), bplan.as_ref().map_or(0, |p| p.pool_bytes))
-                    });
-                    if let Some(st) = st {
+                    if let Some(st) = stream_for(ex) {
                         let ord = lws[..li].iter().filter(|w| matches!(&w.ffn, BFfn::Moe { stream: Some(_), .. })).count();
                         let n_moe = layers.iter().filter(|l| layer_bank(model, l).0 > 0).count();
                         let mut s = st.lock().unwrap();
                         let seg = s.seg_for(ord, n_moe);
-                        let _ = s.warm(c, &mut enc, msel, first * slots, rows * slots, ex[0].0, seg, [gate_all, up_all, down_all], ex.len(), n_moe);
+                        let _ = s.warm(c, &mut enc, msel, first * slots, rows * slots, ex[0].0, seg, [gate_all, up_all, down_all], ex.len(), n_moe, staged_picks.as_deref());
                     }
                 }
             }
