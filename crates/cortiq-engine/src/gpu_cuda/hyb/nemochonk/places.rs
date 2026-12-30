@@ -114,6 +114,24 @@ fn cold_line(cold: &[Vec<f32>], scores: &mut Vec<f32>) -> f32 {
     }
 }
 
+/// Avoid evicting a resident for a one-off miss the topic did not predict.
+/// With no forecast yet, keep admitting first uses. Picks include the prompt
+/// and all rows of the current batch, even though `missed` is deduplicated.
+fn admit(uses: u32, forecast: Option<f32>, room: bool, min_hits: u32) -> bool {
+    room || uses >= min_hits || forecast.is_none_or(|score| score > topics::LEAST)
+}
+
+#[test]
+fn only_cold_unpredicted_singletons_wait_for_another_pick() {
+    assert!(admit(1, Some(0.0), false, 1));
+    assert!(admit(1, None, false, 2));
+    assert!(admit(1, Some(0.0), true, 2));
+    assert!(admit(1, Some(topics::LEAST * 2.0), false, 2));
+    assert!(!admit(1, Some(topics::LEAST), false, 2));
+    assert!(!admit(1, Some(0.0), false, 2));
+    assert!(admit(2, Some(0.0), false, 2));
+}
+
 /// Layer `li` has counted the uses of its part of a step, in which it missed `missed`.
 pub(super) fn turn(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, li: usize, missed: &[usize]) -> Res<()> {
     let (Some(promoter), FfnD::Moe(m), FfnBlock::Moe(m_cpu)) = (&d.promoter, &d.layers[li].ffn, &layers[li].ffn) else {
@@ -148,7 +166,9 @@ pub(super) fn turn(c: &Ctx, d: &Dev, layers: &[Layer], cfg: &Cfg, li: usize, mis
         }
         let off = |e: usize| cache.exp_to_slot[e].is_none() && !cache.inflight_exps[e] && in_background(&m_cpu.experts[e]);
         let want = |e: usize, asked| Want { score: cache.score(e), li, e, need: cache.need[e], asked };
-        p.wants.extend(missed.iter().filter(|&&e| off(e)).map(|&e| want(e, true)));
+        let min_hits = if c.is_volta() { cache_admit_hits() } else { 1 };
+        let ask = |e: usize| off(e) && admit(cache.hit_count[e], cache.ahead.get(e).copied(), cache.has_room(e), min_hits);
+        p.wants.extend(missed.iter().filter(|&&e| ask(e)).map(|&e| want(e, true)));
         let expected = (0..if ahead() > 0 { cache.ahead.len() } else { 0 }).filter(|&e| cache.ahead[e] > topics::LEAST && off(e) && !missed.contains(&e));
         p.wants.extend(expected.map(|e| want(e, false)));
     }
