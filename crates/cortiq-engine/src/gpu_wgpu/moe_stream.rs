@@ -475,6 +475,7 @@ impl Stream {
         dst: [&wgpu::Buffer; 3],
         msel: &wgpu::Buffer,
         rows: usize,
+        seg: usize,
     ) -> Option<Vec<u32>> {
         if experts.len() != 257 || !(2..=32).contains(&rows) {
             return None;
@@ -483,9 +484,22 @@ impl Stream {
         let used = omni_buckets(&picks)?;
         self.tick += 1;
         let (gu, dl) = (self.gu_len as u64, self.d_len as u64);
+        let lk = experts[0].0;
         for (e, &ids) in experts.iter().enumerate() {
-            if used[e] {
-                self.bring(c, enc, model, experts[0].0, e, ids, dst, e as u64 * gu, e as u64 * dl)?;
+            if !used[e] {
+                continue;
+            }
+            // batch_picks fenced prior pool fills. Blit a resident expert
+            // before warm can reuse its slot, without touching the mapping
+            // or allocating three host-side upload buffers for it.
+            let sg = self.segs.get(seg)?;
+            if let Some(&slot) = sg.at.get(&(lk, e)) {
+                debug_assert_eq!(sg.owner[slot], Some((lk, e)));
+                for (src, out, len) in [(&sg.g, dst[0], gu), (&sg.u, dst[1], gu), (&sg.d, dst[2], dl)] {
+                    enc.copy_buffer_to_buffer(src, slot as u64 * len, out, e as u64 * len, len);
+                }
+            } else {
+                self.bring(c, enc, model, lk, e, ids, dst, e as u64 * gu, e as u64 * dl)?;
             }
         }
         Some(picks)
@@ -608,14 +622,19 @@ pub(crate) fn stream(c: &Ctx, uid: u64, gu_len: usize, d_len: usize, bytes: u64)
         c.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size as u64, usage, mapped_at_creation: false })
     };
     let st = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+    let pool_usage = if !c.discrete && c.adapter_info.backend == wgpu::Backend::Metal {
+        st | wgpu::BufferUsages::COPY_SRC
+    } else {
+        st
+    };
     let mut segs = Vec::new();
     let mut left = total;
     while left > 0 {
         let n = left.min(per_seg);
         segs.push(Seg {
-            g: mk("moe-pool-g", n * gu_len, st),
-            u: mk("moe-pool-u", n * gu_len, st),
-            d: mk("moe-pool-d", n * d_len, st),
+            g: mk("moe-pool-g", n * gu_len, pool_usage),
+            u: mk("moe-pool-u", n * gu_len, pool_usage),
+            d: mk("moe-pool-d", n * d_len, pool_usage),
             owner: vec![None; n],
             last: vec![0; n],
             at: HashMap::new(),
@@ -756,8 +775,10 @@ mod tests {
                 "vocab_size":64, "layer_types":["FullAttention"], "rms_norm_eps":1e-6,
                 "max_position_embeddings":32}, "quant_type":"VBIT"
         })).unwrap();
+        let bench = std::env::var("CMF_METAL_STAGE_BENCH").as_deref() == Ok("1");
+        let (h, m) = if bench { (2048, 512) } else { (64, 32) };
         let specs: Vec<_> = (0..257 * 3).map(|i| {
-            let shape = if i % 3 == 2 { vec![64, 32] } else { vec![32, 64] };
+            let shape = if i % 3 == 2 { vec![h, m] } else { vec![m, h] };
             let dtype = TensorDtype::Q4TiledP;
             let bytes = expected_nbytes(dtype, &shape).unwrap();
             TensorSpec { name: format!("w{i}"), shape, dtype, data: (i + 1u32).to_le_bytes().repeat(bytes / 4) }
@@ -791,20 +812,65 @@ mod tests {
         for b in dst {
             enc.clear_buffer(b, 0, None);
         }
-        let picks = s.stage_selected(c, &mut enc, &model, &experts, dst, &msel, 2).unwrap();
+        let picks = s.stage_selected(c, &mut enc, &model, &experts, dst, &msel, 2, 0).unwrap();
         assert_eq!(picks, PICKS);
         enc.clear_buffer(&msel, 0, None); // warm must reuse picks, not read msel again
         s.warm(c, &mut enc, &msel, 0, picks.len(), 0, 0, dst, 257, 1, Some(&picks)).unwrap();
         let sparse = snapshot(&mut enc);
+        // A second batch mixes a new route with hot experts. Poison the
+        // bank and make uploads of cached tensors impossible (keep lk).
+        for b in dst {
+            enc.clear_buffer(b, 0, None);
+        }
+        let mut mixed = PICKS;
+        mixed[1] = 127;
+        let mut guarded = experts.clone();
+        for &e in &PICKS {
+            guarded[e as usize].1 = usize::MAX;
+        }
+        let next_sel = mk(mixed.len() * 4, U::COPY_SRC | U::COPY_DST);
+        c.queue.write_buffer(&next_sel, 0, bytemuck::cast_slice(&mixed));
+        assert_eq!(s.stage_selected(c, &mut enc, &model, &guarded, dst, &next_sel, 2, 0).unwrap(), mixed);
+        let reused = snapshot(&mut enc);
         submit(c, finish_enc(enc));
+        if bench {
+            // Compare identical picks and fences, alternating order. Hide
+            // only the directory on the upload arm, not its mapped pages.
+            let mut times = [Vec::new(), Vec::new()];
+            for i in 0..22 {
+                for j in 0..2 {
+                    let reuse = (i + j) % 2;
+                    let saved = (reuse == 0).then(|| std::mem::take(&mut s.segs[0].at));
+                    let start = std::time::Instant::now();
+                    let mut enc = c.device.create_command_encoder(&Default::default());
+                    s.stage_selected(c, &mut enc, &model, &experts, dst, &next_sel, 2, 0).unwrap();
+                    submit(c, finish_enc(enc));
+                    c.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    if i >= 2 {
+                        times[reuse].push(start.elapsed().as_micros());
+                    }
+                    if let Some(at) = saved {
+                        s.segs[0].at = at;
+                    }
+                }
+            }
+            let [upload, reuse] = times.map(|mut t| { t.sort_unstable(); t[t.len()/2] });
+            eprintln!("Metal staging benchmark, 10 hits + 1 miss: upload {upload} us, reuse {reuse} us ({} bytes/expert)", 2 * gu + dl);
+        }
         for (plane, n) in [gu, gu, dl].into_iter().enumerate() {
             let n = n / 4;
             let want = read_picks(c, &full[plane], n * 257).unwrap();
             let got = read_picks(c, &sparse[plane], n * 257).unwrap();
+            let hot = read_picks(c, &reused[plane], n * 257).unwrap();
             for e in 0..257 {
                 let chosen = PICKS.contains(&(e as u32));
                 assert_eq!(s.segs[0].at.contains_key(&(0, e)), chosen);
                 let r = e * n..(e + 1) * n;
+                if mixed.contains(&(e as u32)) {
+                    assert_eq!(hot[r.clone()], want[r.clone()]);
+                } else {
+                    assert!(hot[r.clone()].iter().all(|&w| w == 0));
+                }
                 assert!(want[r.clone()].iter().all(|&w| w == (3 * e + plane + 1) as u32));
                 if chosen {
                     assert_eq!(got[r.clone()], want[r]);
