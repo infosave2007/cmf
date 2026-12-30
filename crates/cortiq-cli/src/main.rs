@@ -44,6 +44,7 @@ mod hy4alias;
 #[cfg(feature = "gpu")]
 mod nemotron_gptq;
 mod growth;
+mod hf_cmf;
 mod http_range;
 mod imagepack;
 mod ksrpack;
@@ -413,7 +414,7 @@ enum Commands {
     /// Start the inference server with web dashboard (on a decision file:
     /// the decisions API, see `cortiq decision`)
     Serve {
-        /// Path to .cmf model file
+        /// Local .cmf or public hf://owner/repo[/model.cmf] (prefers a unique q4tp)
         model: String,
         /// Port to listen on
         #[arg(short, long, default_value = "8080")]
@@ -2129,7 +2130,7 @@ enum Commands {
     /// Chat with a model (applies the file's chat template), or one-shot
     /// with --prompt
     Run {
-        /// Path to .cmf model file
+        /// Local .cmf or public hf://owner/repo[/model.cmf] (prefers a unique q4tp)
         model: String,
         /// Task mask to use
         #[arg(short, long, default_value = "general")]
@@ -2140,18 +2141,18 @@ enum Commands {
         /// The prompt from a file, for one longer than a command line holds
         #[arg(long = "prompt-file", value_name = "FILE", conflicts_with = "prompt")]
         prompt_file: Option<std::path::PathBuf>,
-        /// Image path, data URL, or HTTP(S) URL for a V4.1, MiMo or LFM3-VL
+        /// Image path, data URL, or HTTP(S) URL for a MiniCPM-o 5.5, V4.1, MiMo or LFM3-VL
         /// prompt. Repeat the flag for several images (MiMo and V4.1 place
         /// them after the text, LFM3-VL before it).
         #[arg(long = "image")]
         images: Vec<String>,
-        /// MiMo or LFM3-VL video: local Y4M file or directory of image frames.
+        /// MiMo, MiniCPM-o 5.5 or LFM3-VL: Y4M or frame directory. MiniCPM-o also accepts MP4 via ffmpeg.
         #[arg(long = "video")]
         videos: Vec<String>,
         /// Frame rate of a frame directory (MiMo, LFM3-VL video).
         #[arg(long)]
         video_fps: Option<f64>,
-        /// MiMo or LFM3-Audio clip: WAV (other formats through ffmpeg),
+        /// MiniCPM-o 5.5, MiMo or LFM3-Audio clip: WAV (other formats through ffmpeg),
         /// data URL, or HTTP(S) URL; repeat for multiple clips.
         #[arg(long = "audio")]
         audios: Vec<String>,
@@ -2159,7 +2160,7 @@ enum Commands {
         /// "Perform ASR in English.").
         #[arg(long)]
         system: Option<String>,
-        /// LFM3-Audio: answer in speech and write it here (24 kHz WAV);
+        /// MiniCPM-o 5.5 or LFM3-Audio: answer in speech (24 kHz WAV). For LFM3,
         /// the TTS system message picks the language and voice:
         /// "Perform TTS in American English using a female voice.".
         #[arg(long, value_name = "WAV")]
@@ -5174,6 +5175,11 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 shadow_timeout_s,
                 oracle,
             };
+            // A dashboard restart reuses argv, but prepare replaces its model
+            // with the local path from the keeper's plan.
+            if std::env::var("CMF_SERVE_ROLE").as_deref() != Ok("child") {
+                model = hf_cmf::resolve(model)?;
+            }
             let start = serve_settings::prepare(&mut model, &mut skill, &mut o1, !no_saved);
             let o1 = O1Flags {
                 spec: o1,
@@ -6401,6 +6407,7 @@ async fn cortiq_main() -> anyhow::Result<()> {
                 sink: o1_sink,
                 rect: None,
             };
+            let model = hf_cmf::resolve(model)?;
             prefer_resident_gpu(&model);
             cmd_run(
                 &model,
@@ -11472,6 +11479,10 @@ fn prefer_resident_gpu(model_path: &str) {
     }
     let Ok(model) = CmfModel::open_sharded(model_path) else { return };
     let arch = model.header.arch.arch_name.as_str();
+    #[cfg(feature = "cuda")]
+    if cortiq_engine::pipeline::duplex::supported(&model) {
+        cortiq_engine::gpu_cuda::prefer_omni();
+    }
     if arch == "cortiq_embryo" && std::env::var_os("CMF_EMBRYO_RESIDENT").is_none() {
         unsafe {
             #[cfg(not(target_os = "macos"))]
@@ -11820,6 +11831,10 @@ async fn cmd_run(
     }
     let is_dsv41 = model.arch().arch_name == "deepseek_v41";
     let is_mimo = model.arch().arch_name == "mimo_v2";
+    let omni_speech = cortiq_engine::minicpmo::is_omni(&model) && speech_out.is_some();
+    anyhow::ensure!(!omni_speech || prompt.is_some(), "MiniCPM-o --speech-out requires --prompt");
+    let omni_media = omni_speech || (cortiq_engine::minicpmo::is_omni(&model)
+        && (!images.is_empty() || !videos.is_empty() || !audios.is_empty()));
     let mimo_media = is_mimo && (!images.is_empty() || !videos.is_empty() || !audios.is_empty());
     let lfm3_vl = cortiq_engine::lfm3_vl::has_vision(&model);
     let lfm3_audio = cortiq_engine::lfm3_audio::has_audio(&model);
@@ -11842,7 +11857,7 @@ async fn cmd_run(
     let ocr_media = cortiq_engine::minicpm_ocr::has_vision(&model) && !images.is_empty();
     // Unlimited-OCR: images and an optional instruction, no chat template.
     let uocr_media = cortiq_engine::uocr::is_uocr(&model) && !images.is_empty();
-    let ov2_media_or_sn = ov2_media || sn_media || ocr_media || uocr_media || q4_media || nc_media || mg_media || glm_media;
+    let ov2_media_or_sn = omni_media || ov2_media || sn_media || ocr_media || uocr_media || q4_media || nc_media || mg_media || glm_media;
     // A text answer from a speech model: no speech or mixed turn.
     if lfm3_audio {
         let ids = cortiq_engine::lfm3_audio::text_only_suppress(&pipeline.tokenizer);
@@ -11864,15 +11879,15 @@ async fn cmd_run(
         "--reasoning-effort requires DeepSeek-V4.1 or a chat template that reads `reasoning_effort`"
     );
     anyhow::ensure!(is_dsv41 || is_mimo || lfm3_media || ov2_media_or_sn || images.is_empty(),
-        "--image requires DeepSeek-V4.1, MiMo, an LFM3-VL, Mage-VL, SenseNova-Loop, MiniCPM-OCR, Unlimited-OCR file, or Qwen4-35B-A3B, NemoChonk or Muse Glimmer with its vision sidecar");
+        "--image requires DeepSeek-V4.1, MiniCPM-o 5.5, MiMo, an LFM3-VL, Mage-VL, SenseNova-Loop, MiniCPM-OCR, Unlimited-OCR file, or Qwen4-35B-A3B, NemoChonk or Muse Glimmer with its vision sidecar");
     anyhow::ensure!(!ov2_media_or_sn || (!raw && state.is_none() && peer.is_none() && gpus.is_none()
         && std::env::var_os("CMF_PROMPT_IDS").is_none()),
         "these images require a fresh local chat prompt (no --raw/--state/--peer/--gpus/CMF_PROMPT_IDS)");
-    anyhow::ensure!(is_mimo || ((audios.is_empty() || lfm3_audio) && media_options.companion.is_none()
+    anyhow::ensure!(is_mimo || (omni_media && media_options.companion.is_none() && media_options.image_max_pixels.is_none()) || ((audios.is_empty() || lfm3_audio) && media_options.companion.is_none()
         && ((videos.is_empty() && media_options.video_fps.is_none() && media_options.image_max_pixels.is_none())
             || lfm3_vl
             || (ov2_media_or_sn && videos.is_empty() && media_options.video_fps.is_none()))),
-        "--video/--audio/--mm and MiMo processing options require MiMo (--video and its options: or LFM3-VL; --audio: or LFM3-Audio)");
+        "--video/--audio/--mm and MiMo processing options require MiMo (--video/--audio also support MiniCPM-o 5.5; --video: LFM3-VL; --audio: LFM3-Audio)");
     anyhow::ensure!(!lfm3_audio_media || (!raw && state.is_none() && peer.is_none() && gpus.is_none()
         && std::env::var_os("CMF_PROMPT_IDS").is_none()),
         "LFM3-Audio clips require a fresh local chat prompt (no --raw/--state/--peer/--gpus/CMF_PROMPT_IDS)");
@@ -12522,7 +12537,21 @@ async fn cmd_run(
             Some(cortiq_engine::minicpm_ocr::prepare(&model, &pipeline, &messages, None, thinking)
                 .map_err(anyhow::Error::msg)?)
         } else { None };
-        let sn_inputs = if sn_media {
+        let sn_inputs = if omni_media {
+            let mut content: Vec<_> = images.iter()
+                .map(|path| serde_json::json!({"type":"image_url", "image_url":{"url":path}})).collect();
+            content.extend(videos.iter().map(|path| serde_json::json!({"type":"video", "video":path})));
+            content.extend(audios.iter().map(|path| serde_json::json!({"type":"audio", "audio":path})));
+            if !p.trim().is_empty() {
+                content.push(serde_json::json!({"type":"text", "text":p}));
+            }
+            let mut messages: Vec<_> = system.map(|s| serde_json::json!({"role":"system", "content":s})).into_iter().collect();
+            messages.push(serde_json::json!({"role":"user", "content":content}));
+            let mut prepared = cortiq_engine::minicpmo::prepare(&pipeline, &messages, None, thinking, true, media_options.video_fps, omni_speech)
+                .map_err(anyhow::Error::msg)?;
+            pipeline.prompt_mrope = prepared.mrope.take();
+            Some(prepared)
+        } else if sn_media {
             let mut content: Vec<serde_json::Value> = images.iter()
                 .map(|path| serde_json::json!({"type":"image_url", "image_url":{"url":path}}))
                 .collect();
@@ -12660,6 +12689,17 @@ async fn cmd_run(
             .or_else(|| sn_inputs.as_ref().and_then(|p| p.rows.as_deref()))
             .or_else(|| ocr_inputs.as_ref().and_then(|p| p.rows.as_deref()))
             .or_else(|| uocr_inputs.as_ref().map(|p| p.rows.as_slice()));
+        if let Some((path, _)) = speech_out.filter(|_| omni_speech) {
+            let t0 = std::time::Instant::now();
+            let rows = media_rows.ok_or_else(|| anyhow::anyhow!("MiniCPM-o: missing voice prompt"))?;
+            let (answer, wave, _) = cortiq_engine::minicpmo::speak(&mut pipeline, &ids, rows,
+                max_tokens, mask.as_ref(), seed.unwrap_or(1)).map_err(anyhow::Error::msg)?;
+            cortiq_engine::lfm3_speech::write_wav(path, &wave, 24_000)?;
+            println!("{}", answer.trim());
+            eprintln!("[{:.2} s of speech · generated in {:.1} s · {}]",
+                wave.len() as f64 / 24_000.0, t0.elapsed().as_secs_f64(), path.display());
+            return Ok(());
+        }
         // LFM3-Audio speech answer: the assistant turn opens with
         // <|audio_start|>, frames until the end-of-audio frame, the codec.
         if let Some((path, speech_mode)) = speech_out {

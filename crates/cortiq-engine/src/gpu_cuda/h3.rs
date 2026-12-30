@@ -332,6 +332,37 @@ impl H3State {
         Ok(p)
     }
 
+    /// Additional device memory needed if a text session later starts an
+    /// omni call. The audio encoder uses expanded f32 planes, whereas
+    /// Token2wav's mapped f32 projections use the independent NT cache.
+    /// card_free already accounts for any warm entries in either cache.
+    pub(super) fn omni_cache_room(&self, model: &CmfModel) -> usize {
+        let mut planes = 0usize;
+        let mut nt = 0usize;
+        for (idx, e) in model.tensors.iter().enumerate() {
+            if e.shape.len() < 2 || !e.name.ends_with(".weight") {
+                continue;
+            }
+            let bytes = e.nbytes as usize;
+            if e.dtype == TensorDtype::F16
+                && (e.name.starts_with("apm.layers.") || e.name.starts_with("audio_projection_layer.")
+                    || audio_conv_cols(&e.name, &e.shape).is_some())
+                && !self.planes.contains_key(&(model.uid(), idx))
+            {
+                // plane_of expands F16 to F32 with a 64-byte vector pad.
+                planes += (2 * bytes + 64).next_multiple_of(2 << 20);
+            } else if e.dtype == TensorDtype::F32
+                && (e.name.starts_with("token2wav.flow.decoder.estimator.") || e.name.starts_with("token2wav.flow.encoder."))
+            {
+                let addr = model.entry_bytes(e).as_ptr() as usize;
+                if !self.nt_w.contains_key(&(addr, bytes / 4)) {
+                    nt += bytes.next_multiple_of(2 << 20);
+                }
+            }
+        }
+        planes + nt
+    }
+
     fn release(&mut self) {
         self.mats.clear();
         self.mats_bytes = 0;
@@ -415,6 +446,17 @@ fn ceiling() -> Option<u64> {
     std::env::var("CMF_GPU_VRAM_MB").ok().and_then(|v| v.parse::<u64>().ok()).map(|mb| mb << 20)
 }
 
+/// MiniCPM-o's two Whisper convolutions use [channel, tap] im2col rows.
+/// Their contiguous F16 filters can use the same model-keyed plane cache
+/// as the linear layers. Do not flatten arbitrary non-matrix tensors.
+fn audio_conv_cols(name: &str, shape: &[usize]) -> Option<usize> {
+    match (name, shape) {
+        ("apm.conv1.weight", [1024, 80, 3]) => Some(80 * 3),
+        ("apm.conv2.weight", [1024, 1024, 3]) => Some(1024 * 3),
+        _ => None,
+    }
+}
+
 /// A tensor the chain can read: its codec kind, shape and bytes.
 fn packed(model: &Arc<CmfModel>, idx: usize) -> Res<(u8, usize, usize, &[u8])> {
     let e = model.tensors.get(idx).ok_or("tensor index out of range")?;
@@ -427,10 +469,12 @@ fn packed(model: &Arc<CmfModel>, idx: usize) -> Res<(u8, usize, usize, &[u8])> {
         TensorDtype::F16 => crate::gpu::GRAPH_KIND_F16,
         d => return Err(format!("{}: codec {d:?} has no CUDA plane", e.name)),
     };
-    if e.shape.len() != 2 {
-        return Err(format!("{}: not a matrix", e.name));
-    }
-    Ok((kind, e.shape[0], e.shape[1], model.entry_bytes(e)))
+    let cols = match e.shape.as_slice() {
+        [_, cols] => Some(*cols),
+        shape if e.dtype == TensorDtype::F16 => audio_conv_cols(&e.name, shape),
+        _ => None,
+    }.ok_or_else(|| format!("{}: not a matrix", e.name))?;
+    Ok((kind, e.shape[0], cols, model.entry_bytes(e)))
 }
 
 /// What a weight takes on the card in its codec (`dev_mat`'s buffers; the
@@ -1546,14 +1590,16 @@ unsafe fn plane_of(c: &Ctx, st: &mut State, model: &Arc<CmfModel>, idx: usize) -
             }
             let buf = Buf::new(need as usize)?;
             let p = buf.ptr;
-            st.h3.plane_bytes += buf.bytes as u64;
-            st.h3.planes.insert(key, (buf, tick));
             unsafe { expand(c, st, model, idx, p, false, false)? };
             if prof_on() {
                 let te = std::time::Instant::now();
                 c.sync()?;
                 mm_add(2, te);
             }
+            // A failed staging allocation/launch must not leave an empty
+            // plane behind for the next invocation to treat as a hit.
+            st.h3.plane_bytes += buf.bytes as u64;
+            st.h3.planes.insert(key, (buf, tick));
             p
         }
     })
@@ -2411,6 +2457,14 @@ pub fn h3_resident_bytes() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omni_conv_planes_follow_channel_tap_layout() {
+        assert_eq!(audio_conv_cols("apm.conv1.weight", &[1024, 80, 3]), Some(240));
+        assert_eq!(audio_conv_cols("apm.conv2.weight", &[1024, 1024, 3]), Some(3072));
+        assert_eq!(audio_conv_cols("apm.conv1.weight", &[1024, 3, 80]), None);
+        assert_eq!(audio_conv_cols("other.conv2.weight", &[1024, 1024, 3]), None);
+    }
 
     /// The card's 1-D convolution against the loop it replaces: dilation,
     /// zero padding on both sides, and a column chunk boundary inside the

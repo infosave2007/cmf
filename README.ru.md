@@ -109,6 +109,10 @@ cortiq convert --model Qwen/Qwen3-0.6B --quant q8 --output qwen.cmf
 cortiq run qwen.cmf --prompt "Столица Франции?" --greedy --no-think
 ```
 
+Если CMF уже опубликован на Hugging Face, используйте `cortiq run hf://owner/repo` или
+`cortiq serve hf://owner/repo`. При нескольких вариантах выбирается единственный `q4tp`.
+Для точного выбора задайте `hf://owner/repo/model.cmf`. [Проверка загрузки и мультимодальный чат с MiniCPM-o 5.5](docs/MINICPM_O_55.md).
+
 Для GGUF:
 
 ```sh

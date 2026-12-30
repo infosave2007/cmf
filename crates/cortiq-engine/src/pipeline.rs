@@ -20,6 +20,8 @@ pub mod clover;
 pub mod masked;
 #[path = "pipeline_speech.rs"]
 pub mod speech;
+#[path = "minicpmo_duplex.rs"]
+pub mod duplex;
 use crate::kv_cache::KvCache;
 use crate::linear_core::{
     GdnCfg, GdnWeights, ShortConvCfg, ShortConvWeights, VmfPhaseCfg, VmfPhaseWeights, gdn_forward,
@@ -164,6 +166,8 @@ pub struct Pipeline {
     /// the prefill ends.
     pub mrope_sections: Option<[usize; 3]>,
     pub prompt_mrope: Option<Vec<[i64; 3]>>,
+    /// Only a spoken MiniCPM-o request needs the states aligned with generated text.
+    pub(crate) speech_states: Option<Vec<f32>>,
     /// Qwen4-35B-A3B's images of the request in flight (`generate_qwen4_media`): the stack's own prefill takes
     /// their rows and positions (`qwen4_exp::set_media`).
     qwen4_media: Option<std::sync::Arc<crate::qwen4_vision::Media>>,
@@ -5195,6 +5199,7 @@ impl Pipeline {
             mhc_rows_in: Vec::new(),
             mrope_sections: None,
             prompt_mrope: None,
+            speech_states: None,
             qwen4_media: None,
             nemochonk_media: None,
             glm_media: None,
@@ -7395,6 +7400,22 @@ impl Pipeline {
         task_mask: Option<&TaskMask>,
         on_token: Option<TokenCallback>,
     ) -> Result<GenerateResult, String> {
+        // The rotary table belongs to exactly one embedded prompt. A failed
+        // shape check, an unsupported execution mode or an early cancellation
+        // must not leave it on a server slot for the next text request.
+        let result = self.generate_embedded_inner(input_ids, prompt_rows, max_tokens, task_mask, on_token);
+        self.prompt_mrope = None;
+        result
+    }
+
+    fn generate_embedded_inner(
+        &mut self,
+        input_ids: &[u32],
+        prompt_rows: &[f32],
+        max_tokens: usize,
+        task_mask: Option<&TaskMask>,
+        on_token: Option<TokenCallback>,
+    ) -> Result<GenerateResult, String> {
         if input_ids.is_empty()
             || input_ids.len().checked_mul(self.hidden_size) != Some(prompt_rows.len())
         {
@@ -8230,6 +8251,7 @@ impl Pipeline {
         // is the logits readback (the layer sweep puts that fixed part at
         // 3.88 ms of an 18.5 ms frame).
         let fuse_lm = mtp.is_none()
+            && (self.speech_states.is_none() || crate::gpu::cuda_active())
             && router.is_none()
             && std::env::var("CMF_GPU_LMHEAD").as_deref() != Ok("0");
         self.graph_logits = None;
@@ -8241,7 +8263,12 @@ impl Pipeline {
             // The batched graph's row count when the prompt rides it.
             let chunk = if batch_k > 0 { batch_k } else { self.prefill_chunk().max(1) };
             while pos < input_ids.len() && !self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                let end = (pos + chunk).min(input_ids.len());
+                let mut end = (pos + chunk).min(input_ids.len());
+                // Avoid a singleton host tail after a device GDN prefix.
+                // The device owns recurrent state as well as the ordinary KV.
+                if chunk > 2 && self.gdn_cfg.is_some() && end + 1 == input_ids.len() {
+                    end -= 1;
+                }
                 let hb = match self.prefill_input_rows(
                     PrefillIn::Hidden(&rows[pos * hs..end * hs]),
                     pos,
@@ -9750,6 +9777,13 @@ impl Pipeline {
                 // next_pos-1; the draft layers read it (idempotent).
                 self.mimo_note_rows(&hidden, next_pos - 1);
             }
+            // The previous token is the input of this forward, not the next sample.
+            // The prompt's last row (TTS BOS) and the sampled stop have no speech row.
+            if generated > 0 && let Some(states) = self.speech_states.as_mut() {
+                states.extend(inference::rms_norm(
+                    &hidden, &self.weights.final_norm, self.rms_eps, self.norm_style,
+                ));
+            }
             let forced = self.spec_forced.take();
             let mut logits = match (forced, self.graph_logits.take()) {
                 (Some(_), _) => Vec::new(),
@@ -10752,6 +10786,7 @@ impl Pipeline {
                         .unwrap_or(0);
                     if pure_greedy
                         && burst_k >= 1
+                        && self.speech_states.is_none()
                         && fuse_lm
                         && self.call_guard.is_none()
                         && task_mask.is_none()
@@ -17741,6 +17776,13 @@ impl Pipeline {
                     return Err("batched prefix prefill failed after admission".into());
                 }
                 crate::gpu::BatchGraphOutcome::Declined => {
+                    // A streaming hybrid cannot continue on a stale host GDN
+                    // state. KV readback alone does not restore its recurrence.
+                    if pos > 0 && self.speech_states.is_some() && self.gdn_cfg.is_some()
+                        && (0..self.num_layers).any(|i| crate::gpu::graph_state_resident(self.graph_kv_id, i))
+                    {
+                        return Err("MiniCPM-o speech: cannot move an active device sequence to CPU".into());
+                    }
                     // Rows an earlier chunk left on the device only.
                     #[cfg(feature = "gpu")]
                     self.pull_lagging_host_kv(0, self.num_layers, pos);
@@ -20621,11 +20663,27 @@ impl Pipeline {
         upto_excl: usize,
     ) -> Option<Result<Vec<f32>, ()>> {
         crate::gpu::graph_kv16_note(self.graph_kv_id, self.kv16_allowed());
-        // SenseNova-Loop: MRoPE prompt rows rotate on the host; the graph's
-        // mHC kernels take two streams only, and a graph must not enter an
-        // mHC range midway (its streams would be the host's).
-        if self.prompt_mrope.is_some()
-            || self.mhc.as_deref().is_some_and(|m| {
+        // A live canvas does not get shifted at the end of the prompt.
+        // Apply its actual coordinate also on each singleton device step.
+        // Other MRoPE stacks retain their existing host-only token path.
+        let canvas = self.prompt_mrope.as_deref();
+        if canvas.is_some() && (steps != 1 || self.speech_states.is_none()
+            || !(crate::gpu::cuda_active() || crate::gpu::wgpu_active())
+            || !self.model.as_deref().is_some_and(crate::minicpmo::is_omni))
+        {
+            return None;
+        }
+        #[cfg(feature = "cuda")]
+        let _live_cuda = match canvas.filter(|_| crate::gpu::cuda_active()) {
+            Some(pos) => Some(crate::gpu_cuda::batch_mrope(pos, self.mrope_sections?, &[position])?),
+            None => None,
+        };
+        #[cfg(feature = "gpu")]
+        let _live_wgpu = match canvas.filter(|_| crate::gpu::wgpu_active()) {
+            Some(pos) => Some(crate::gpu_wgpu::token_mrope(pos, self.mrope_sections?, position)?),
+            None => None,
+        };
+        if self.mhc.as_deref().is_some_and(|m| {
                 from < self.num_layers && m.on(self.phys_layer(from)) && !m.enters(self.phys_layer(from))
             })
             || self.mhc.as_ref().is_some_and(|m| m.s.streams != 2 || m.s.fixed_identity)
@@ -21276,7 +21334,7 @@ impl Pipeline {
         // post-stack hidden alongside those logits; request the existing
         // second readback only for that explicit probe instead of dumping
         // the input copy left in `h` by a folded-head graph.
-        let dump_hidden = std::env::var_os("CMF_LOGIT_DUMP").is_some();
+        let dump_hidden = self.speech_states.is_some() || std::env::var_os("CMF_LOGIT_DUMP").is_some();
         let mut taps = if steps == 1 { self.dflash_taps_wanted(from, upto_excl) } else { Vec::new() };
         let n_dflash = taps.len();
         // Dynamic skill routing reads φ, the residual after the router's
@@ -23523,9 +23581,19 @@ impl Pipeline {
         // batched int8 GEMM.
         #[cfg(feature = "gpu")]
         crate::gpu_wgpu::set_batch_q82_mm(self.mhc.is_some() || self.onevision2_prefill());
-        // SenseNova-Loop image prompt: each row's absolute MRoPE angles.
+        // Image prompts: each row's absolute MRoPE angles. The CUDA
+        // hybrid path builds its own sin/cos table rather than using wgpu's.
+        #[cfg(feature = "cuda")]
+        let _cuda_mrope = if crate::gpu::cuda_active() && let Some(pos) = self.prompt_mrope.as_deref() {
+            let Some(guard) = self.mrope_sections.and_then(|s| crate::gpu_cuda::batch_mrope(pos, s, positions)) else {
+                return crate::gpu::BatchGraphOutcome::Declined;
+            };
+            Some(guard)
+        } else {
+            None
+        };
         #[cfg(feature = "gpu")]
-        let _mrope = self.prompt_mrope.as_deref().zip(self.mrope_sections).map(|(pos, sections)| {
+        let _mrope = self.prompt_mrope.as_deref().filter(|_| !crate::gpu::cuda_active()).zip(self.mrope_sections).map(|(pos, sections)| {
             let half = rd / 2;
             let mut tab = vec![0f32; k * 64];
             for (i, &p) in positions.iter().enumerate() {
@@ -25658,6 +25726,12 @@ impl Pipeline {
             // a refusal is about the weights and will never change —
             // remember it instead of walking every layer again next
             // token.
+            if declined && self.speech_states.is_some() && self.gdn_cfg.is_some()
+                && (0..self.num_layers).any(|i| crate::gpu::graph_state_resident(self.graph_kv_id, i))
+            {
+                self.graph_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                return vec![0.; self.hidden_size];
+            }
             if declined && !self.o1_active() && self.attn_softcap == 0.0 {
                 self.mark_graph_refused();
             }
@@ -31958,7 +32032,9 @@ mod tests {
         assert!(p.kv_history.is_empty());
         let mut bad = rows;
         bad[0] = f32::NAN;
+        p.prompt_mrope = Some(vec![[0; 3]; a.len()]);
         assert!(p.generate_from_embeds(&a, &bad, 1, None, None).is_err());
+        assert!(p.prompt_mrope.is_none());
     }
 
     fn f32_bits(v: &[f32]) -> Vec<u32> {

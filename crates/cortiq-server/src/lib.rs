@@ -14,6 +14,7 @@ pub mod monitor;
 pub mod ood;
 pub mod openai;
 pub mod responses;
+mod realtime;
 pub mod route;
 pub mod settings;
 pub mod streaming;
@@ -296,7 +297,8 @@ fn capabilities(st: &AppState) -> serde_json::Value {
     let nc_vis = cortiq_engine::nemochonk_vision::has_vision(st.runtime.model());
     let mg_vis = cortiq_engine::muse_vision::has_vision(st.runtime.model());
     let glm_vis = cortiq_engine::glm_loop_vision::has_vision(st.runtime.model());
-    let other_vis = cortiq_engine::lfm3_vl::has_vision(st.runtime.model()) || cortiq_engine::sensenova::has_vision(st.runtime.model());
+    let omni = st.remote.is_none() && cortiq_engine::minicpmo::is_omni(st.runtime.model());
+    let other_vis = omni || cortiq_engine::lfm3_vl::has_vision(st.runtime.model()) || cortiq_engine::sensenova::has_vision(st.runtime.model());
     let template = |word: &str| st.tokenizer.chat_template.as_deref().is_some_and(|t| t.contains(word));
     let tekken_chat = st.tokenizer.is_tekken() && st.tokenizer.token_to_id("[INST]").is_some();
     let tekken_tools = tekken_chat && st.tokenizer.token_to_id("[TOOL_CALLS]").is_some();
@@ -311,7 +313,9 @@ fn capabilities(st: &AppState) -> serde_json::Value {
         "responses": true,
         "vision": dsv41 || qwen4_vis || nc_vis || mg_vis || glm_vis || other_vis,
         // A recording goes to the model itself (`input_audio`).
-        "hearing": cortiq_engine::lfm3_audio::has_audio(st.runtime.model()),
+        "hearing": omni || cortiq_engine::lfm3_audio::has_audio(st.runtime.model()),
+        "live_duplex": realtime::available(st),
+        "spoken_replies": omni && st.routing.is_none() && cortiq_engine::minicpmo::can_speak(st.runtime.model()),
         "reasoning_effort": dsv41 || tekken_effort,
         // `enable_thinking: false` is an answer at once, not a reasoning
         // model with its first word taken away.
@@ -423,6 +427,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(healthz))
         .route("/health", get(health))
         .route("/props", get(props))
+        .route("/v1/realtime", get(realtime::upgrade))
         .merge(openai::routes().merge(responses::routes()).layer(axum::extract::DefaultBodyLimit::max(REQUEST_BODY)))
         .merge(api::routes())
         .merge(dashboard::routes())

@@ -79,6 +79,8 @@ mod few_rows;
 mod q2_batch;
 /// Token-axis batch kernels of the dense GDN hybrids (gated attention).
 pub(crate) mod dense_batch;
+mod mrope;
+pub(crate) use mrope::token_mrope;
 /// Sealed O(1) layers on the batch graph: the whole prompt chunk at once.
 pub(crate) mod o1_batch;
 pub(crate) mod o1_stages;
@@ -22299,6 +22301,8 @@ impl Scratch {
 struct GraphScratch {
     h: Option<(wgpu::Buffer, u64)>,
     n1: Option<(wgpu::Buffer, u64)>,
+    /// One live MiniCPM-o canvas row, shared by all Full layers of the step.
+    mrope: Option<(wgpu::Buffer, u64)>,
     qraw: Option<(wgpu::Buffer, u64)>,
     kb: Option<(wgpu::Buffer, u64)>,
     vb: Option<(wgpu::Buffer, u64)>,
@@ -27354,6 +27358,7 @@ fn moe_expert_bufs_q82(
     experts: &[(usize, usize, usize)],
     inter: usize,
     hidden: usize,
+    to_sys: bool,
 ) -> Option<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer)> {
     if !moe_q82::fits(hidden, inter) {
         graph_refused("moe_expert_bufs_q82: geometry outside the q8_2f expert kernels");
@@ -27372,6 +27377,9 @@ fn moe_expert_bufs_q82(
         graph_refused("moe_expert_bufs_q82: an expert tensor is not q8_2f");
         return None;
     }
+    // The common uploader consumes this flag. Only set it on a cache
+    // miss, after validation: a hit must not affect the following bank.
+    SYS_EXPERTS_NEXT.with(|x| x.set(to_sys));
     moe_expert_upload(
         c,
         model,
@@ -27907,6 +27915,33 @@ fn layer_bank(model: &CmfModel, l: &crate::gpu::GraphLayer<'_>) -> (u64, usize, 
     }
 }
 
+/// The q8_2f kernels can read the same raw blobs from a sysmem bank or
+/// device slots. Enable this placement only for the homogeneous MiniCPM-o
+/// stack on a discrete adapter, not mixed-codec graphs or UMA.
+fn omni_q82_stack(c: &Ctx, model: &CmfModel, layers: &[crate::gpu::GraphLayer<'_>]) -> bool {
+    c.discrete
+        && !layers.is_empty()
+        && layers.iter().all(|l| matches!(&l.ffn, crate::gpu::GraphFfn::Moe { q82: true, latent: None, .. }))
+        && crate::minicpmo::is_omni(model)
+}
+
+/// Unlike the q4tp arm, q8_2f has no file-backed streaming kernel. Keep
+/// both the pinned spill and its LRU/staging buffers within their budgets.
+/// The bank uploader evicts each copied mmap range as soon as it is packed.
+fn omni_q82_plan(
+    banks: &[(u64, usize, usize)],
+    card: u64,
+    host_free: u64,
+    already_banked: u64,
+    cache: bool,
+    stage: bool,
+) -> Option<moe_cache::Plan> {
+    let room = (host_free / 4 * 3).saturating_add(already_banked);
+    let plan = moe_cache::plan(banks, card, room, cache, stage && banks.iter().all(|b| b.0 <= card), false);
+    let pinned = banks.iter().zip(&plan.sys).filter(|(_, sys)| **sys).map(|(b, _)| b.0).sum::<u64>();
+    (pinned <= room).then_some(plan)
+}
+
 /// The placement of a stack's routed experts (`moe_cache::plan`), the same
 /// for the token and the batch graph: every layer's dense part and the head
 /// take the live budget first, the banks what is left. Fixed per model and
@@ -27968,7 +28003,15 @@ fn expert_plan(
         let room = if uma { 0 } else { banks_room / 4 * 3 + held };
         // CMF_WGPU_EXPERT_STREAM=1: stream past the card alone (a test)
         let hard = if uma || moe_stream::forced() { 0 } else { banks_room + held };
-        let p = moe_cache::plan_with(&banks, live_budget - dense, room, hard, moe_cache::on() && !uma, moe_cache::stage_on(), moe_stream::on());
+        let p = if omni_q82_stack(c, model, layers) && !uma {
+            let already = layers.iter().zip(&banks).filter_map(|(l, b)| match &l.ffn {
+                crate::gpu::GraphFfn::Moe { experts, .. } if experts.first().is_some_and(|e| moe_cache::is_sys_bank((model.uid() as usize, e.0))) => Some(b.0),
+                _ => None,
+            }).sum();
+            omni_q82_plan(&banks, live_budget - dense, banks_room.min(host_room_bytes()), already, moe_cache::on(), moe_cache::stage_on())?
+        } else {
+            moe_cache::plan_with(&banks, live_budget - dense, room, hard, moe_cache::on() && !uma, moe_cache::stage_on(), moe_stream::on())
+        };
         let n_sys = p.sys.iter().filter(|&&s| s).count();
         if uma && n_sys > 0 {
             // shared memory has no banks: a pool under a fifth of the experts
@@ -29885,6 +29928,30 @@ pub fn forward_token_graph(
     // the head's logits from the same submit).
     hidden_too: bool,
 ) -> crate::gpu::TokenGraphOutcome {
+    // Only the uniform Qwen3.5 attention arm below binds the live angle
+    // row. Decline other layouts before advancing any device-side state.
+    let mrope_angles = if let Some(row) = mrope::current() {
+        if hd < rd
+            || o1.iter().any(Option::is_some)
+            || layers.iter().any(|l| {
+                !matches!(
+                    &l.attn,
+                    crate::gpu::GraphAttn::Full { geom: None, .. }
+                        | crate::gpu::GraphAttn::Gdn { .. }
+                )
+            })
+        {
+            graph_decline("live MRoPE requires uniform Full/GDN layers");
+            return crate::gpu::TokenGraphOutcome::Declined;
+        }
+        let Some(angles) = row.angles(position, steps, rd, invf) else {
+            graph_decline("live MRoPE position or rotary geometry mismatch");
+            return crate::gpu::TokenGraphOutcome::Declined;
+        };
+        Some(angles)
+    } else {
+        None
+    };
     if crate::gpu::hy_layers(layers) {
         if let Some(why) = hy4_token_problem(layers, position, steps) {
             graph_decline(why);
@@ -30373,6 +30440,7 @@ pub fn forward_token_graph(
         return token_graph_outcome(o1_started || state_started, false);
     }
     let plan = expert_plan(c, model, layers, lm_head.map(|(gw, _)| gw.idx), graph_live_budget);
+    let omni_q82 = plan.as_ref().is_some_and(|p| !p.stream) && omni_q82_stack(c, model, layers);
     let mut stream_counted = false;
     // streamed layers in order and their count (the pools take them in runs)
     let mut moe_ord = 0usize;
@@ -30963,12 +31031,12 @@ pub fn forward_token_graph(
                     let sg = &st.segs[sl.seg];
                     Some((sg.g.clone(), sg.u.clone(), sg.d.clone()))
                 } else if *q82 {
-                    if sys_layer {
-                        // the q8_2f banks have no system-memory arm: the stack ends here
+                    if sys_layer && !omni_q82 {
+                        // Other q8_2f stacks have no system-memory arm.
                         prefix = true;
                         break;
                     }
-                    moe_expert_bufs_q82(c, model, experts, *mi, hidden)
+                    moe_expert_bufs_q82(c, model, experts, *mi, hidden, sys_layer)
                 } else if q4ts {
                     if sys_layer {
                         prefix = true;
@@ -31001,7 +31069,7 @@ pub fn forward_token_graph(
                     graph_decline("moe_expert_bufs (pack/budget/dtype)");
                     return token_graph_outcome(o1_started || state_started, false);
                 };
-                let cache = if cache_cap > 0 && !*q82 && !q4ts {
+                let cache = if cache_cap > 0 && (!*q82 || omni_q82) && !q4ts {
                     let len = |i: usize| model.tensors.get(i).map_or(0, |e| e.nbytes as usize);
                     experts.first().and_then(|&(g, _, d)| {
                         moe_cache::get(
@@ -31436,7 +31504,21 @@ pub fn forward_token_graph(
     // drained into the per-thread frame once the call completes. At most one
     // pooled layer exists per call (single-layer by construction).
     let mut pooled_cold: Option<(wgpu::Buffer, usize)> = None;
-    let invf_b = stor(bytemuck::cast_slice(invf));
+    let invf_b = if let Some(angles) = &mrope_angles {
+        // Dynamic rows must not enter the pointer-keyed constant cache.
+        let data = bytemuck::cast_slice(angles);
+        let buf = GraphScratch::ensure(
+            &c.device,
+            &mut gs.mrope,
+            data.len() as u64,
+            st | wgpu::BufferUsages::COPY_DST,
+            "g-mrope",
+        );
+        c.queue.write_buffer(&buf, 0, data);
+        buf
+    } else {
+        stor(bytemuck::cast_slice(invf))
+    };
     let dummy_hd = zeros(hd);
     // GDN intermediates (sized to the model's GDN geometry; 1 if no GDN layer).
     let (gnv, _gnk, gdk, gdv, _gkk, gcdim) = gdn_dims.unwrap_or((1, 1, 1, 1, 1, 1));
@@ -33164,8 +33246,14 @@ pub fn forward_token_graph(
                         .map(|k| stor(bytemuck::cast_slice(k)))
                         .unwrap_or_else(|| zeros(hd));
                     let gate_flag = if *output_gate { 1u32 } else { 0 };
-                    // DASH: `invf` holds this position's angles.
-                    let rope_pos = if geom.is_some_and(|g| g.dash.is_some()) { 1 } else { position };
+                    // DASH and live MRoPE bind absolute angles, as in the
+                    // prefill loop. Only the rotation multiplier becomes 1;
+                    // the KV append, attend length and GDN keep `position`.
+                    let rope_pos = if mrope_angles.is_some() || geom.is_some_and(|g| g.dash.is_some()) {
+                        1
+                    } else {
+                        position
+                    };
                     let mut rope_words = rope_uniform_words(
                         nh,
                         lnkv,
@@ -34224,6 +34312,9 @@ pub fn forward_token_graph(
                                 emat(&mut enc, wo, &wo_in, &ob, hidden, nh * hd);
                             }
                         } else if c.attend_rkv
+                            // This kernel also uses the KV index as the
+                            // rotation multiplier; keep the split path.
+                            && mrope_angles.is_none()
                             && !half
                             && c.attend_dec
                             && short_ctx
@@ -35621,6 +35712,7 @@ pub fn forward_token_graph(
                     act,
                     norm_topk,
                     q82: true,
+                    cache,
                     sigmoid,
                     sigmoid_denom_eps,
                     bias,
@@ -35645,7 +35737,15 @@ pub fn forward_token_graph(
                         graph_decline("q8_2f MoE decode kernels unavailable");
                         return token_graph_outcome(o1_started || state_started, false);
                     };
-                    let fold = !*sigmoid
+                    // A cache needs explicit expert IDs from the select.
+                    // Only the q8 expert jobs see the remapped slot numbers;
+                    // the routing weights remain in the original pick order.
+                    let cache = cache.as_ref().filter(|x| x.cap >= slots);
+                    let (gate8, up8, down8, picks) = match cache {
+                        Some(x) => (&x.g, &x.u, &x.d, &x.out),
+                        None => (gate_all, up_all, down_all, msel),
+                    };
+                    let fold = cache.is_none() && !*sigmoid
                         && bias.is_none()
                         && !*has_shared
                         && *n_exp <= 64
@@ -35653,11 +35753,11 @@ pub fn forward_token_graph(
                     let job = moe_q82::decode_job(
                         c,
                         &d8,
-                        gate_all,
-                        up_all,
-                        down_all,
+                        gate8,
+                        up8,
+                        down8,
                         &n1,
-                        msel,
+                        picks,
                         mwt,
                         mact,
                         &ob,
@@ -35767,6 +35867,9 @@ pub fn forward_token_graph(
                     }
                     tsp!(pass, fine, 32);
                     if !skip_moe {
+                        if let Some(x) = cache {
+                            x.encode(c, &mut pass, msel, gate_all, up_all, down_all);
+                        }
                         pass.set_pipeline(&d8.gu);
                         pass.set_bind_group(0, &job.gu_bg, &[]);
                         pass.dispatch_workgroups(job.gu_x, slots as u32, 1);
@@ -37663,6 +37766,7 @@ pub fn forward_batch_graph_at(
         return batch_outcome(o1_started || state_started, false);
     }
     let bplan = expert_plan(c, model, layers, None, graph_live_budget);
+    let omni_q82 = bplan.as_ref().is_some_and(|p| !p.stream) && omni_q82_stack(c, model, layers);
     if let Some(p) = bplan.as_ref() {
         for (i, l) in layers.iter().enumerate() {
             if p.stream || p.sys.get(i) == Some(&true) {
@@ -38425,7 +38529,8 @@ pub fn forward_batch_graph_at(
                     return batch_outcome(o1_started || state_started, false);
                 }
                 let packed = if *q82 {
-                    moe_expert_bufs_q82(c, model, experts, *mi, hidden)
+                    let sys = omni_q82 && bplan.as_ref().is_some_and(|p| p.sys.get(bli) == Some(&true));
+                    moe_expert_bufs_q82(c, model, experts, *mi, hidden, sys)
                 } else if q4ts {
                     moe_q4ts::banks(c, model, experts, *mi, hidden)
                 } else if bplan.as_ref().is_some_and(|p| p.stream) {
@@ -42596,6 +42701,7 @@ pub fn forward_batch_graph_at(
                 act,
                 norm_topk,
                 q82: true,
+                sys,
                 sigmoid,
                 bias,
                 has_shared,
@@ -42614,6 +42720,22 @@ pub fn forward_batch_graph_at(
                 let (Some(p8), Some(pg)) = (moe_q82::prefill(c), moe_r4::prefill(c)) else {
                     bgraph_refused("q8_2f MoE prefill kernels unavailable");
                     return batch_outcome(o1_started || state_started, false);
+                };
+                // A wide prefill reuses a single staging bank. Small live
+                // units read only the picked experts from system memory.
+                let stage = if omni_q82 && *sys && k * slots >= *n_exp && bplan.as_ref().is_some_and(|p| p.stage_bytes > 0) {
+                    moe_cache::staging(c, [gate_all.size(), up_all.size(), down_all.size()])
+                } else {
+                    None
+                };
+                let (gate_all, up_all, down_all) = if let Some(st) = stage.as_ref() {
+                    flush_pass(&enc);
+                    enc.copy_buffer_to_buffer(gate_all, 0, &st[0], 0, gate_all.size());
+                    enc.copy_buffer_to_buffer(up_all, 0, &st[1], 0, up_all.size());
+                    enc.copy_buffer_to_buffer(down_all, 0, &st[2], 0, down_all.size());
+                    (&st[0], &st[1], &st[2])
+                } else {
+                    (gate_all, up_all, down_all)
                 };
                 let sel_u = uniform_u32x8(
                     c,
@@ -59819,6 +59941,44 @@ pub fn matvec_batch(model: &Arc<CmfModel>, jobs: &[BatchJob], out: &mut [&mut [f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omni_q82_expert_plan_bounds_3060_residency() {
+        let expert = (2 * moe_q82::blob_bytes(512, 2048) + moe_q82::blob_bytes(2048, 512)) as u64;
+        let bank = 257 * expert;
+        let banks = vec![(bank, 257, 9); 40];
+        let card = (9728u64 - 1972) << 20;
+        let host = 54u64 << 30;
+        let p = omni_q82_plan(&banks, card, host, 0, true, true).unwrap();
+        assert!(!p.stream && p.pool_bytes == 0);
+        assert_eq!(p.stage_bytes, bank);
+        let count = p.sys.iter().filter(|&&v| v).count();
+        assert!(count > 0 && count as u64 * bank <= host / 4 * 3);
+        let live = (40 - count) as u64 * bank + p.cache_bytes.iter().sum::<u64>() + p.stage_bytes;
+        assert!(live <= card);
+        for (i, &n) in p.cap.iter().enumerate() {
+            assert_eq!(p.cache_bytes[i], n as u64 * expert);
+            assert!(n == 0 || p.sys[i] && (18..=257).contains(&n));
+        }
+        if std::env::var_os("CMF_WGPU_EXPERT_SPILL").is_none() {
+            assert_eq!(count, 40);
+            assert!(p.cap.iter().all(|&n| n >= 18));
+        }
+        assert!(omni_q82_plan(&banks, card, 8 << 30, 0, true, true).is_none());
+    }
+
+    #[test]
+    fn omni_q82_expert_plan_counts_warm_banks_once() {
+        let banks = [(64, 8, 2); 3];
+        assert!(omni_q82_plan(&banks, 64, 0, 127, false, false).is_none());
+        let p = omni_q82_plan(&banks, 64, 0, 128, false, false).unwrap();
+        assert_eq!(p.sys, [false, true, true]);
+        assert!(p.cap.iter().all(|&n| n == 0));
+        assert_eq!(p.stage_bytes, 0);
+        let p = omni_q82_plan(&banks, 192, 0, 0, true, true).unwrap();
+        assert!(!p.sys.iter().any(|&v| v));
+        assert_eq!(p.stage_bytes, 0);
+    }
 
     /// wgpu defers destruction of device objects until a device poll.  The
     /// q2tp tests deliberately create and map several short-lived buffers;
