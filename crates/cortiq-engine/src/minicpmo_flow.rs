@@ -166,6 +166,41 @@ fn to_heads(x: &[f32], out: &mut [f32], n: usize, pool: Option<&Pool>) {
     });
 }
 
+// One projection of [Q; K; V] instead of three device round trips.
+// Keep the addresses used by device weight caches stable across sessions.
+struct PackedQkv(Vec<Linear<'static>>);
+
+fn pack_qkv(q: &Linear<'_>, k: &Linear<'_>, v: &Linear<'_>) -> Linear<'static> {
+    Linear {
+        w: Cow::Owned([q.w.as_ref(), k.w.as_ref(), v.w.as_ref()].concat()),
+        b: Cow::Owned([q.b.as_ref(), k.b.as_ref(), v.b.as_ref()].concat()),
+    }
+}
+
+// [lane, frame, projection, head, channel] -> [projection, lane, head,
+// frame, channel]. Normalize Q and K with the same per-head host kernel
+// as separate projections. The outer loop already owns the worker pool.
+fn packed_heads(
+    x: &[f32],
+    out: &mut [f32],
+    n: usize,
+    q_norm: &Linear<'_>,
+    k_norm: &Linear<'_>,
+    pool: Option<&Pool>,
+) {
+    par_rows(pool, out, HD, &|r, dst| {
+        let p = r / (2 * n * HEADS);
+        let lane = r / (n * HEADS) % 2;
+        let start = ((lane * n + r % n) * 3 + p) * D + (r / n % HEADS) * HD;
+        let src = &x[start..start + HD];
+        match p {
+            0 => q_norm.norm(src, dst, None),
+            1 => k_norm.norm(src, dst, None),
+            _ => dst.copy_from_slice(src),
+        }
+    });
+}
+
 fn attention(qkv: &[f32], out: &mut [f32], n: usize, pool: Option<&Pool>) {
     let len = out.len();
     let (q, kv) = qkv.split_at(len);
@@ -251,14 +286,6 @@ struct Block<'a> {
     fc2: Linear<'a>,
 }
 
-// Reuse the MLP's four-channel expansion for Q/K/V, Q/K norm scratch
-// and convolution windows. No quadratic attention mask is materialized.
-struct Scratch {
-    a: Vec<f32>,
-    b: Vec<f32>,
-    wide: Vec<f32>,
-}
-
 impl<'a> Block<'a> {
     fn load(
         m: &'a CmfModel,
@@ -288,27 +315,38 @@ impl<'a> Block<'a> {
         &self,
         h: &mut [f32],
         step: usize,
-        tmp: &mut Scratch,
+        tmp: &mut [f32],
+        packed: Option<&Linear<'_>>,
         pool: Option<&Pool>,
         history: Option<(&mut stream::BlockCache, &mut stream::AttentionScratch)>,
     ) {
-        let Scratch { a, b, wide } = tmp;
         let len = h.len();
         let n = len / (2 * D);
         let ada = &self.ada[step * 9 * D..(step + 1) * 9 * D];
         // The checkpoint stores attn, MLP, conv, but executes attn, conv, MLP.
         let (att, rest) = ada.split_at(3 * D);
         let (mlp, conv) = rest.split_at(3 * D);
-        modulate(h, att, a, pool);
-        let (qkv, normed) = wide.split_at_mut(3 * len);
-        self.q.apply(a, b, pool);
-        self.q_norm.norm(b, normed, pool);
-        to_heads(normed, &mut qkv[..len], n, pool);
-        self.k.apply(a, b, pool);
-        self.k_norm.norm(b, normed, pool);
-        to_heads(normed, &mut qkv[len..2 * len], n, pool);
-        self.v.apply(a, b, pool);
-        to_heads(b, &mut qkv[2 * len..], n, pool);
+        // Repartition the same six panels: [QKV | packed] or
+        // [QKV | input, projection, norm]. No extra activation buffer.
+        let (qkv, scratch) = tmp.split_at_mut(3 * len);
+        if let Some(w) = packed {
+            modulate(h, att, &mut qkv[..len], pool);
+            w.apply(&qkv[..len], scratch, pool);
+            packed_heads(scratch, qkv, n, &self.q_norm, &self.k_norm, pool);
+        } else {
+            let (a, rest) = scratch.split_at_mut(len);
+            let (b, normed) = rest.split_at_mut(len);
+            modulate(h, att, a, pool);
+            self.q.apply(a, b, pool);
+            self.q_norm.norm(b, normed, pool);
+            to_heads(normed, &mut qkv[..len], n, pool);
+            self.k.apply(a, b, pool);
+            self.k_norm.norm(b, normed, pool);
+            to_heads(normed, &mut qkv[len..2 * len], n, pool);
+            self.v.apply(a, b, pool);
+            to_heads(b, &mut qkv[2 * len..], n, pool);
+        }
+        let a = &mut scratch[..len];
         let (cnn1, cnn2) = if let Some((cache, work)) = history {
             cache.attend(qkv, a, n, pool, work);
             let (c1, c2) = cache.convolutions();
@@ -317,9 +355,12 @@ impl<'a> Block<'a> {
             attention(qkv, a, n, pool);
             (None, None)
         };
+        let b = &mut qkv[..len];
         self.proj.apply(a, b, pool);
         residual(h, att, b, pool);
 
+        let (wide, rest) = tmp.split_at_mut(4 * len);
+        let (a, b) = rest.split_at_mut(len);
         modulate(h, conv, a, pool);
         let windows = &mut wide[..3 * len];
         causal_windows(a, windows, n, pool, cnn1);
@@ -447,6 +488,7 @@ struct Solver<'a> {
     workers: Option<Arc<Pool>>,
     input: Linear<'a>,
     blocks: Vec<Block<'a>>,
+    packed: Option<Arc<PackedQkv>>,
     final_ada: Vec<f32>,
     output: Linear<'a>,
 }
@@ -466,10 +508,23 @@ impl<'a> Solver<'a> {
             .collect::<Result<Vec<_>, _>>()?;
         let final_ada = modulation(model, "final_layer", &times, 2 * D, pool)?;
         let output = Linear::load(model, "final_layer.linear", &[MEL, D])?;
+        // Use the same stable slab for every worker on this model. A
+        // packed panel takes no more device space than its three source
+        // matrices (CUDA reserves the latter conservatively). Do not claim
+        // the derived slot of a routed model or displace an existing user.
+        let packed = if (crate::gpu::wgpu_active() || crate::gpu::cuda_active())
+            && crate::gpu::enabled_here()
+            && model.header.router.is_none()
+        {
+            model.derived(|| PackedQkv(blocks.iter().map(|b| pack_qkv(&b.q, &b.k, &b.v)).collect()))
+        } else {
+            None
+        };
         Ok(Self {
             workers,
             input,
             blocks,
+            packed,
             final_ada,
             output,
         })
@@ -488,12 +543,14 @@ impl<'a> Solver<'a> {
         let mut attn_work = stream::AttentionScratch::default();
 
         let len = 2 * (mu.len() / MEL) * D;
+        // Preserve the original F32 host path for very short final chunks
+        // (the separate GEMMs are below the device threshold).
+        let packed = self
+            .packed
+            .as_ref()
+            .filter(|_| len >= (1 << 22) / D && crate::gpu::enabled_here());
         let mut h = vec![0.; len];
-        let mut tmp = Scratch {
-            a: vec![0.; len],
-            b: vec![0.; len],
-            wide: vec![0.; 4 * len],
-        };
+        let mut tmp = vec![0.; 6 * len];
         let mut features = conditioning(mu, spk, prompt);
         let mut velocity = vec![0.; 2 * mu.len()];
         for step in 0..STEPS {
@@ -510,15 +567,22 @@ impl<'a> Solver<'a> {
                     Some(entries) => Some((&mut entries[step * BLOCKS + i], &mut attn_work)),
                     None => None,
                 };
-                block.forward(&mut h, step, &mut tmp, pool, history);
+                block.forward(
+                    &mut h,
+                    step,
+                    &mut tmp,
+                    packed.map(|p| &p.0[i]),
+                    pool,
+                    history,
+                );
             }
             modulate(
                 &h,
                 &self.final_ada[step * 2 * D..(step + 1) * 2 * D],
-                &mut tmp.a,
+                &mut tmp[..len],
                 pool,
             );
-            self.output.apply(&tmp.a, &mut velocity, pool);
+            self.output.apply(&tmp[..len], &mut velocity, pool);
             euler_step(&mut x, &velocity, time(step + 1) - time(step));
             if !x.iter().all(|v| v.is_finite()) {
                 return Err(format!(
@@ -535,6 +599,48 @@ impl<'a> Solver<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_projection_matches_separate_biased_heads_in_both_lanes() {
+        // Small exact dyadic products isolate panel order and normalization
+        // from rounding differences between GEMM backends.
+        let _cpu = crate::gpu::enter_cpu_scope();
+        let pool = Pool::new(2);
+        let data = |len, tag| {
+            (0..len)
+                .map(|j: usize| ((j * tag % 43) as f32 - 21.) / 32.)
+                .collect::<Vec<_>>()
+        };
+        let linear = |rows, cols, tag| Linear {
+            w: Cow::Owned(data(rows * cols, tag)),
+            b: Cow::Owned(data(rows, tag + 1)),
+        };
+        let (q, k, v) = (linear(D, 8, 3), linear(D, 8, 5), linear(D, 8, 7));
+        let norms = [linear(HD, 1, 11), linear(HD, 1, 17)];
+        let packed = pack_qkv(&q, &k, &v);
+        for n in [1, 25] {
+            let len = 2 * n * D;
+            let x = data(2 * n * 8, 23);
+            let mut raw = vec![0.; 3 * len];
+            let mut actual = vec![0.; 3 * len];
+            packed.apply(&x, &mut raw, Some(&pool));
+            packed_heads(&raw, &mut actual, n, &norms[0], &norms[1], Some(&pool));
+            for (i, w) in [&q, &k, &v].into_iter().enumerate() {
+                let mut y = vec![0.; len];
+                let mut expected = vec![0.; len];
+                w.apply(&x, &mut y, None);
+                if let Some(norm) = norms.get(i) {
+                    norm.norm(&y, &mut raw[..len], None);
+                    y.copy_from_slice(&raw[..len]);
+                }
+                to_heads(&y, &mut expected, n, None);
+                assert!(
+                    actual[i * len..(i + 1) * len] == expected,
+                    "projection {i}, n={n}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn validates_prompt_and_projected_speaker() {

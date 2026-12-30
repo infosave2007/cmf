@@ -12,6 +12,9 @@ use image::DynamicImage;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod live;
+pub use live::LiveVision;
+
 const SCALE: usize = 448;
 const PATCH: usize = 14;
 const DEFAULT_SLICES: usize = 9;
@@ -313,6 +316,12 @@ fn small_card() -> bool {
     crate::gpu::enabled_here() && crate::gpu::vram_budget() <= (12u64 << 30)
 }
 
+#[derive(Clone, Copy, Default)]
+struct Run<'a> {
+    pool: Option<&'a Pool>,
+    packed_host: bool,
+}
+
 struct Linear {
     input: usize,
     w: Mat,
@@ -332,10 +341,13 @@ impl Linear {
         })
     }
 
-    fn apply(&self, x: &[f32], pool: Option<&Pool>) -> Vec<f32> {
+    fn apply(&self, x: &[f32], run: Run<'_>) -> Vec<f32> {
+        if run.packed_host {
+            return live::linear(self, x, run.pool);
+        }
         let n = x.len() / self.input;
         let mut y = vec![0.; n * self.b.len()];
-        let mut run = || self.w.matmat(x, n, Some(&self.b), &mut y, pool);
+        let mut run = || self.w.matmat(x, n, Some(&self.b), &mut y, run.pool);
         if small_card() {
             crate::gpu::cpu_scope(run);
         } else {
@@ -345,23 +357,34 @@ impl Linear {
     }
 }
 
-fn embed(m: &CmfModel, views: &mut [View], pool: Option<&Pool>) -> Result<(), String> {
-    let patch = Linear::load(m, "vpm.embeddings.patch_embedding", D, PIXELS)?;
-    let pos = tensor(
-        m,
-        "vpm.embeddings.position_embedding.weight",
-        &[SIDE * SIDE, D],
-    )?;
-    for v in views {
-        v.x = patch.apply(&v.x, pool);
-        for (i, row) in v.x.chunks_exact_mut(D).enumerate() {
-            let offset = (bucket(i / v.w, v.h) * SIDE + bucket(i % v.w, v.w)) * D;
-            for (x, p) in row.iter_mut().zip(&pos[offset..offset + D]) {
-                *x += p;
+struct Embedding {
+    patch: Linear,
+    pos: Vec<f32>,
+}
+
+impl Embedding {
+    fn load(m: &CmfModel) -> Result<Self, String> {
+        Ok(Self {
+            patch: Linear::load(m, "vpm.embeddings.patch_embedding", D, PIXELS)?,
+            pos: tensor(
+                m,
+                "vpm.embeddings.position_embedding.weight",
+                &[SIDE * SIDE, D],
+            )?,
+        })
+    }
+
+    fn apply(&self, views: &mut [View], run: Run<'_>) {
+        for v in views {
+            v.x = self.patch.apply(&v.x, run);
+            for (i, row) in v.x.chunks_exact_mut(D).enumerate() {
+                let offset = (bucket(i / v.w, v.h) * SIDE + bucket(i % v.w, v.w)) * D;
+                for (x, p) in row.iter_mut().zip(&self.pos[offset..offset + D]) {
+                    *x += p;
+                }
             }
         }
     }
-    Ok(())
 }
 
 // A separate four-token attention for each spatial window. Operating on the
@@ -453,14 +476,14 @@ impl Attention {
         })
     }
 
-    fn add(&self, x: &mut [f32], local: bool, pool: Option<&Pool>) {
-        let qkv = self.qkv.apply(&self.norm.apply(x, pool), pool);
+    fn add(&self, x: &mut [f32], local: bool, run: Run<'_>) {
+        let qkv = self.qkv.apply(&self.norm.apply(x, run.pool), run);
         let y = if local {
             window_attention(&qkv, HEADS, HD)
         } else {
-            full_attention(&qkv, pool)
+            full_attention(&qkv, run.pool)
         };
-        for (a, b) in x.iter_mut().zip(self.proj.apply(&y, pool)) {
+        for (a, b) in x.iter_mut().zip(self.proj.apply(&y, run)) {
             *a += b;
         }
     }
@@ -473,14 +496,14 @@ struct Mlp {
 }
 
 impl Mlp {
-    fn apply(&self, x: &[f32], exact: bool, pool: Option<&Pool>) -> Vec<f32> {
-        let mut h = self.up.apply(&self.norm.apply(x, pool), pool);
+    fn apply(&self, x: &[f32], exact: bool, run: Run<'_>) -> Vec<f32> {
+        let mut h = self.up.apply(&self.norm.apply(x, run.pool), run);
         if exact {
-            gelu_rows(&mut h, pool);
+            gelu_rows(&mut h, run.pool);
         } else {
-            crate::ltxdit::gelu_tanh_rows(&mut h, pool);
+            crate::ltxdit::gelu_tanh_rows(&mut h, run.pool);
         }
-        self.down.apply(&h, pool)
+        self.down.apply(&h, run)
     }
 
     fn merger(m: &CmfModel, p: &str, output: usize) -> Result<Self, String> {
@@ -533,21 +556,27 @@ impl Layer {
         }
     }
 
-    fn apply(&self, x: &mut [f32], pool: Option<&Pool>) {
-        self.attn.add(x, false, pool);
-        let ffn = self.mlp.apply(x, false, pool);
+    fn apply(&self, x: &mut [f32], run: Run<'_>) {
+        self.attn.add(x, false, run);
+        let ffn = self.mlp.apply(x, false, run);
         for (a, b) in x.iter_mut().zip(ffn) {
             *a += b;
         }
     }
 }
 
+#[derive(Clone, Copy)]
+enum Layers<'a> {
+    Mapped(&'a CmfModel),
+    Cached(&'a [Layer]),
+}
+
 fn stage(
-    m: &CmfModel,
+    source: Layers<'_>,
     views: &mut [View],
     start: usize,
     end: usize,
-    pool: Option<&Pool>,
+    run: Run<'_>,
 ) -> Result<(), String> {
     // The resident backends cache a single tower; Metal may alias the host
     // allocations. Never reuse a cache key after dropping a group of weights.
@@ -564,9 +593,17 @@ fn stage(
         4
     };
     for first in (start..end).step_by(group) {
-        let layers = (first..end.min(first + group))
-            .map(|i| Layer::load(m, i))
-            .collect::<Result<Vec<_>, _>>()?;
+        let range = first..end.min(first + group);
+        let loaded;
+        let layers = match source {
+            Layers::Mapped(m) => {
+                loaded = range
+                    .map(|i| Layer::load(m, i))
+                    .collect::<Result<Vec<_>, _>>()?;
+                loaded.as_slice()
+            }
+            Layers::Cached(layers) => &layers[range],
+        };
         let key = NEXT.fetch_add(1, Ordering::Relaxed);
         for v in views.iter_mut() {
             let n = v.h * v.w;
@@ -592,8 +629,8 @@ fn stage(
                     &mut v.x,
                 );
             if !done {
-                for layer in &layers {
-                    layer.apply(&mut v.x, pool);
+                for layer in layers {
+                    layer.apply(&mut v.x, run);
                 }
             }
         }
@@ -609,19 +646,30 @@ fn add_mean(out: &mut [f32], windows: &[f32], d: usize) {
     }
 }
 
-fn merge(m: &CmfModel, views: &mut [View], pool: Option<&Pool>) -> Result<(), String> {
-    let p = "vpm.vit_merger";
-    let attention = Attention::load(m, p)?;
-    let mlp = Mlp::merger(m, p, D)?;
-    for v in views {
-        let mut grouped = windows(&v.x, v.h, v.w, D);
-        attention.add(&mut grouped, true, pool);
-        v.x = mlp.apply(&grouped, false, pool);
-        add_mean(&mut v.x, &grouped, D);
-        v.h /= 2;
-        v.w /= 2;
+struct WindowMerger {
+    attention: Attention,
+    mlp: Mlp,
+}
+
+impl WindowMerger {
+    fn load(m: &CmfModel) -> Result<Self, String> {
+        let p = "vpm.vit_merger";
+        Ok(Self {
+            attention: Attention::load(m, p)?,
+            mlp: Mlp::merger(m, p, D)?,
+        })
     }
-    Ok(())
+
+    fn apply(&self, views: &mut [View], run: Run<'_>) {
+        for v in views {
+            let mut grouped = windows(&v.x, v.h, v.w, D);
+            self.attention.add(&mut grouped, true, run);
+            v.x = self.mlp.apply(&grouped, false, run);
+            add_mean(&mut v.x, &grouped, D);
+            v.h /= 2;
+            v.w /= 2;
+        }
+    }
 }
 
 /// Encode a photo with the checkpoint's default limit of nine slices.
@@ -706,19 +754,38 @@ fn project(
     if model.arch().hidden_size != TEXT {
         return Err("MiniCPM-o 5.5 requires a 2048-wide language decoder".into());
     }
-    embed(model, &mut views, pool)?;
-    stage(model, &mut views, 0, 7, pool)?;
-    merge(model, &mut views, pool)?;
-    stage(model, &mut views, 7, 27, pool)?;
+    let run = Run {
+        pool,
+        packed_host: false,
+    };
+    let layers = Layers::Mapped(model);
+    Embedding::load(model)?.apply(&mut views, run);
+    stage(layers, &mut views, 0, 7, run)?;
+    WindowMerger::load(model)?.apply(&mut views, run);
+    stage(layers, &mut views, 7, 27, run)?;
+    finish(
+        &Norm::load(model, "vpm.post_layernorm", D)?,
+        &Mlp::merger(model, "resampler.mlp.0", TEXT)?,
+        views,
+        slice_grid,
+        run,
+    )
+}
 
-    let norm = Norm::load(model, "vpm.post_layernorm", D)?;
+fn finish(
+    norm: &Norm,
+    mlp: &Mlp,
+    views: Vec<View>,
+    slice_grid: Grid,
+    run: Run<'_>,
+) -> Result<EncodedImage, String> {
     let mut grids = Vec::with_capacity(views.len());
     let mut packed = Vec::with_capacity(views.iter().map(|v| v.x.len()).sum());
     for v in views {
         grids.push((v.h / 2, v.w / 2));
-        packed.extend(windows(&norm.apply(&v.x, pool), v.h, v.w, D));
+        packed.extend(windows(&norm.apply(&v.x, run.pool), v.h, v.w, D));
     }
-    let rows = Mlp::merger(model, "resampler.mlp.0", TEXT)?.apply(&packed, true, pool);
+    let rows = mlp.apply(&packed, true, run);
     let count = grids.iter().map(|(h, w)| h * w).sum::<usize>();
     if rows.len() != count * TEXT || !rows.iter().all(|v| v.is_finite()) {
         return Err("MiniCPM-o: invalid projected image rows".into());
@@ -856,8 +923,8 @@ mod tests {
         };
         crate::gpu::cpu_scope(|| {
             let x = [3., 1.];
-            assert!((mlp.apply(&x, false, None)[0] - 1.841192).abs() < 1e-5);
-            assert!((mlp.apply(&x, true, None)[0] - 1.841345).abs() < 1e-5);
+            assert!((mlp.apply(&x, false, Run::default())[0] - 1.841192).abs() < 1e-5);
+            assert!((mlp.apply(&x, true, Run::default())[0] - 1.841345).abs() < 1e-5);
         });
     }
 

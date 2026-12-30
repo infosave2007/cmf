@@ -82,6 +82,18 @@ impl Tokens {
     }
 }
 
+// Only on the boundary of an explicit barge-in: a very short remainder
+// or voice still present at the end of the block is not a turn boundary.
+// Let the slot classifier decide on a complete, already finished question.
+// The rest of the call (including overlapping speech) uses no audio gate.
+fn yield_floor(pcm: &[f32], before: usize) -> bool {
+    if before > pcm.len() / 2 {
+        return true;
+    }
+    let tail = &pcm[pcm.len().saturating_sub(1920)..]; // 120 ms at 16 kHz
+    tail.iter().map(|x| x * x).sum::<f32>() > 0.004_f32.powi(2) * tail.len() as f32
+}
+
 fn speak_probability(listen: f32, speak: f32) -> Result<f32, String> {
     if !listen.is_finite() || !speak.is_finite() {
         return Err("MiniCPM-o live: invalid decision logits".into());
@@ -104,9 +116,13 @@ pub struct Duplex<'p> {
     model: Arc<CmfModel>,
     ids: Tokens,
     mic: AudioStream,
+    // The trailing delimiter rows have no consumers until the next unit.
+    closing: Vec<f32>,
+    decision: [Vec<f32>; 2],
     pos: usize,
     canvas: i64,
     speaking: bool,
+    interrupted_at: Option<usize>,
     rng: SplitMix64,
     recent: Vec<u32>,
     sampling: SamplerConfig,
@@ -152,14 +168,14 @@ impl<'p> Duplex<'p> {
             ..Default::default()
         };
         if gpu::enabled_here()
-            && (!gpu::cuda_active()
+            && (!(gpu::cuda_active() || gpu::wgpu_active())
                 || pipe.generation_batch_k() < 2
                 || !gpu::wgpu_graph_on(gpu::GraphPhase::Decode)
                 || !gpu::wgpu_graph_on(gpu::GraphPhase::Prefill)
                 || pipe.graph_refused())
         {
             return Err(
-                "MiniCPM-o live requires matching CUDA prefill/decode graphs or CPU execution"
+                "MiniCPM-o live requires matching GPU prefill and decode graphs or CPU execution"
                     .into(),
             );
         }
@@ -169,14 +185,32 @@ impl<'p> Duplex<'p> {
         pipe.graph_want_logits = false;
         pipe.prompt_mrope = None;
         pipe.speech_states = Some(vec![]);
+        // The slot decision is a two-class softmax, not a sample from
+        // the vocabulary. Read two rows once rather than scanning a ~0.5 GB
+        // matrix for every second of silence.
+        let head = &pipe.weights.lm_head;
+        if head.rows() < pipe.vocab_size
+            || head.cols() != pipe.hidden_size
+            || pipe.head_clusters.is_some()
+        {
+            return Err("MiniCPM-o live: unsupported slot classifier".into());
+        }
+        let decision = [ids.listen, ids.speak].map(|id| {
+            let mut row = vec![0.; pipe.hidden_size];
+            head.row_f32(id as usize, &mut row);
+            row
+        });
         let mut s = Self {
             pipe,
             model,
             ids,
             mic: AudioStream::default(),
+            closing: vec![],
+            decision,
             pos: 0,
             canvas: 0,
             speaking: false,
+            interrupted_at: None,
             rng: SplitMix64::new(seed),
             recent: vec![],
             sampling,
@@ -206,8 +240,9 @@ impl<'p> Duplex<'p> {
 
     /// Do not rewind the GDN state or move the canvas under already-rotated K.
     /// Only the response lock and the independent waveform worker are reset.
-    pub fn interrupt(&mut self) {
+    pub fn interrupt(&mut self, samples_before_interrupt: usize) {
         self.speaking = false;
+        self.interrupted_at = Some(samples_before_interrupt);
     }
 
     fn append(
@@ -258,11 +293,11 @@ impl<'p> Duplex<'p> {
             let part = &rows[at * width..end * width];
             pipe.graph_logits = None;
             if end == at + 1 {
-                pipe.graph_want_logits = want_logits && gpu::cuda_active();
+                pipe.graph_want_logits = want_logits && (gpu::cuda_active() || gpu::wgpu_active());
                 h = pipe.forward_layers(part, self.pos, None);
                 pipe.graph_want_logits = false;
                 if pipe.graph_failed.swap(false, Ordering::Relaxed)
-                    || (gpu::cuda_active() && pipe.graph_refused())
+                    || (gpu::enabled_here() && pipe.graph_refused())
                 {
                     return Err("MiniCPM-o live: device step failed".into());
                 }
@@ -276,11 +311,11 @@ impl<'p> Duplex<'p> {
             self.pos += end - at;
             at = end;
         }
-        if !want_logits {
-            return Ok((vec![], vec![]));
-        }
         let hidden =
             inference::rms_norm(&h, &pipe.weights.final_norm, pipe.rms_eps, pipe.norm_style);
+        if !want_logits {
+            return Ok((vec![], hidden));
+        }
         let logits = pipe
             .graph_logits
             .take()
@@ -331,24 +366,25 @@ impl<'p> Duplex<'p> {
     pub fn unit(
         &mut self,
         pcm: &[f32],
-        image: Option<&[u8]>,
+        image: Option<vision::EncodedImage>,
         interrupted: impl Fn() -> bool,
     ) -> Result<Option<Unit>, String> {
-        let mut rows = self.pipe.embed_id(self.ids.unit);
+        // Fuse the previous slot's close into this prefill. Offsets into
+        // the MRoPE canvas include those rows, even across an interruption.
+        let mut rows = std::mem::take(&mut self.closing);
+        rows.extend(self.pipe.embed_id(self.ids.unit));
         let mut images = Vec::new();
-        if let Some(frame) = image {
-            let dim = image::ImageReader::with_format(
-                std::io::Cursor::new(frame),
-                image::ImageFormat::Jpeg,
-            )
-            .into_dimensions()
-            .map_err(|e| e.to_string())?;
-            if dim.0 > 1024 || dim.1 > 1024 {
-                return Err("MiniCPM-o live: expected at most 1024×1024 JPEG".into());
+        if let Some(view) = image {
+            if view.grids.len() != 1
+                || view.slice_grid.is_some()
+                || view.grids[0]
+                    .0
+                    .checked_mul(view.grids[0].1)
+                    .and_then(|n| n.checked_mul(2048))
+                    != Some(view.rows.len())
+            {
+                return Err("MiniCPM-o live: expected one camera view".into());
             }
-            let frame = image::load_from_memory_with_format(frame, image::ImageFormat::Jpeg)
-                .map_err(|e| e.to_string())?;
-            let view = vision::encode_with_limit(&self.model, &frame, 1)?;
             rows.extend(self.pipe.embed_id(self.ids.video[0]));
             images.push(Canvas {
                 start: rows.len() / 2048,
@@ -364,12 +400,19 @@ impl<'p> Duplex<'p> {
         rows.extend(self.mic.encode_unit(&self.model, pcm)?);
         rows.extend(self.pipe.embed_id(self.ids.audio[1]));
         rows.extend(self.pipe.embed_id(self.ids.spoken[0]));
-        let (mut logits, _) = self.append(&rows, &images, true)?;
-        let p_speak = speak_probability(
-            logits[self.ids.listen as usize],
-            logits[self.ids.speak as usize],
-        )?;
-        let speak = self.speaking || p_speak > 0.30;
+        let (_, hidden) = self.append(&rows, &images, false)?;
+        let mut pair = self
+            .decision
+            .each_ref()
+            .map(|r| crate::attention::dot_f32(&hidden, r));
+        self.pipe.finish_head_row(&mut pair);
+        let p_speak = speak_probability(pair[0], pair[1])?;
+        let hold = self
+            .interrupted_at
+            .take()
+            .is_some_and(|n| yield_floor(pcm, n));
+        let continuing = self.speaking;
+        let speak = !hold && (continuing || p_speak > 0.30);
         let mut unit = Unit {
             text: String::new(),
             speaking: speak,
@@ -382,7 +425,7 @@ impl<'p> Duplex<'p> {
         let mut cancelled = interrupted();
         if speak && !cancelled {
             self.speaking = true;
-            (logits, _) = self.append(&self.pipe.embed_id(self.ids.speak), &[], true)?;
+            let (mut logits, _) = self.append(&self.pipe.embed_id(self.ids.speak), &[], true)?;
             for j in 1..20 {
                 if interrupted() {
                     cancelled = true;
@@ -393,8 +436,15 @@ impl<'p> Duplex<'p> {
                 } else {
                     self.sample_inside(logits)?
                 };
-                if id == self.ids.chunk || id == self.ids.chunk_tts {
-                    closing.extend(self.pipe.embed_id(id));
+                if unit.end_of_turn || id == self.ids.chunk || id == self.ids.chunk_tts {
+                    // A stray word after turn_eos must not reopen the speech
+                    // lock or prevent the causal vocoder from flushing.
+                    let close = if id == self.ids.chunk_tts {
+                        id
+                    } else {
+                        self.ids.chunk
+                    };
+                    closing.extend(self.pipe.embed_id(close));
                     break;
                 }
                 let (next, row) = self.append(&self.pipe.embed_id(id), &[], true)?;
@@ -408,14 +458,25 @@ impl<'p> Duplex<'p> {
                 }
             }
             unit.text = self.pipe.tokenizer.decode(&unit.ids);
+            // The first sample after interrupt can be just turn_eos for
+            // the cancelled turn. There is no acoustic history left to
+            // flush. Sending it to a fresh TTS would invent a vocalization
+            // and retrigger barge-in during the user's new question.
+            if !continuing && unit.ids == [self.ids.turn_end] {
+                unit.speaking = false;
+                unit.end_of_turn = false;
+                unit.text.clear();
+                unit.ids.clear();
+                unit.hidden.clear();
+            }
         } else if !cancelled {
             closing.extend(self.pipe.embed_id(self.ids.listen));
         }
         closing.extend(self.pipe.embed_id(self.ids.spoken[1]));
         closing.extend(self.pipe.embed_id(self.ids.end));
-        self.append(&closing, &[], false)?;
+        self.closing = closing;
         if cancelled || interrupted() {
-            self.interrupt();
+            self.speaking = false;
             return Ok(None);
         }
         Ok(Some(unit))
@@ -470,6 +531,16 @@ mod tests {
         assert!(spoken > 0 && !voice.flushed);
         assert_eq!(voice.pending, [SILENCE; 3]);
     }
+    #[test]
+    fn minicpmo_live_barge_in_respects_short_complete_questions() {
+        let mut pcm = vec![0.; 16_000];
+        pcm[1500..9800].fill(0.05);
+        assert!(!yield_floor(&pcm, 1000));
+        assert!(yield_floor(&pcm, 15_500));
+        pcm[14_400..].fill(0.04);
+        assert!(yield_floor(&pcm, 6400));
+    }
+
     #[test]
     fn minicpmo_live_binary_decision_is_stable() {
         assert_eq!(speak_probability(-1000., 1000.).unwrap(), 1.);

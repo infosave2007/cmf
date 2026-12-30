@@ -20664,21 +20664,26 @@ impl Pipeline {
     ) -> Option<Result<Vec<f32>, ()>> {
         crate::gpu::graph_kv16_note(self.graph_kv_id, self.kv16_allowed());
         // A live canvas does not get shifted at the end of the prompt.
-        // Apply its actual coordinate also on each single-token CUDA step.
+        // Apply its actual coordinate also on each singleton device step.
         // Other MRoPE stacks retain their existing host-only token path.
+        let canvas = self.prompt_mrope.as_deref();
+        if canvas.is_some() && (steps != 1 || self.speech_states.is_none()
+            || !(crate::gpu::cuda_active() || crate::gpu::wgpu_active())
+            || !self.model.as_deref().is_some_and(crate::minicpmo::is_omni))
+        {
+            return None;
+        }
         #[cfg(feature = "cuda")]
-        let _live_rope = if let Some(pos) = self.prompt_mrope.as_deref() {
-            if steps != 1 || !crate::gpu::cuda_active() || self.speech_states.is_none()
-                || !self.model.as_deref().is_some_and(crate::minicpmo::is_omni)
-            {
-                return None;
-            }
-            Some(crate::gpu_cuda::batch_mrope(pos, self.mrope_sections?, &[position])?)
-        } else {
-            None
+        let _live_cuda = match canvas.filter(|_| crate::gpu::cuda_active()) {
+            Some(pos) => Some(crate::gpu_cuda::batch_mrope(pos, self.mrope_sections?, &[position])?),
+            None => None,
         };
-        if (self.prompt_mrope.is_some() && !cfg!(feature = "cuda"))
-            || self.mhc.as_deref().is_some_and(|m| {
+        #[cfg(feature = "gpu")]
+        let _live_wgpu = match canvas.filter(|_| crate::gpu::wgpu_active()) {
+            Some(pos) => Some(crate::gpu_wgpu::token_mrope(pos, self.mrope_sections?, position)?),
+            None => None,
+        };
+        if self.mhc.as_deref().is_some_and(|m| {
                 from < self.num_layers && m.on(self.phys_layer(from)) && !m.enters(self.phys_layer(from))
             })
             || self.mhc.as_ref().is_some_and(|m| m.s.streams != 2 || m.s.fixed_identity)

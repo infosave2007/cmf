@@ -11479,6 +11479,10 @@ fn prefer_resident_gpu(model_path: &str) {
     }
     let Ok(model) = CmfModel::open_sharded(model_path) else { return };
     let arch = model.header.arch.arch_name.as_str();
+    #[cfg(feature = "cuda")]
+    if cortiq_engine::pipeline::duplex::supported(&model) {
+        cortiq_engine::gpu_cuda::prefer_omni();
+    }
     if arch == "cortiq_embryo" && std::env::var_os("CMF_EMBRYO_RESIDENT").is_none() {
         unsafe {
             #[cfg(not(target_os = "macos"))]

@@ -2171,6 +2171,53 @@ fn card_reserve() -> usize {
     (super::card_total() / 8).clamp(1 << 30, 3 << 30)
 }
 
+/// Bytes still needed outside the hybrid arena for the vocabulary head:
+/// (device allocation, charge at State::mat's weight-budget gate). A prompt
+/// without logits must leave room for the token plan's head as well.
+fn head_room(model: &CmfModel, st: &State, lm: Option<usize>, q8_tc: bool) -> (usize, u64) {
+    use cortiq_core::TensorDtype as D;
+    let Some(i) = lm.or_else(|| ["lm_head.weight", "model.embed_tokens.weight"].iter().find_map(|n| model.tensor_index(n))) else {
+        return (0, 0);
+    };
+    let Some(e) = model.tensors.get(i) else { return (0, 0) };
+    let key = (model.uid(), i);
+    match (e.dtype, e.shape.as_slice()) {
+        (D::Q8_2f | D::Q8Row, &[r, c]) if !q8_tc => {
+            // Head::Dense uses State::mats, not the tensor-core tile cache.
+            // dev_mat allocates the full rows, both f32 scale planes and
+            // three Buf::from_slice pads, but charges the CMF payload.
+            if st.mats.contains_key(&key) {
+                (0, 0)
+            } else {
+                (r * c + 4 * (r + c) + 3 * 64, e.nbytes)
+            }
+        }
+        _ if lm.is_some() || st.hyb.mats.contains_key(&key) => (0, 0),
+        (D::Q8_2f | D::Q8Row, &[r, c]) => (i8_layout(r, c, 1).2, 0),
+        _ => (model.entry_bytes(e).len() * 11 / 10, 0),
+    }
+}
+
+/// The physical reserve already includes the later head. Independently,
+/// State::mat checks resident file bytes against vram_budget, whose default
+/// reserve (2 GiB) can exceed card_reserve on small cards. Honor both, not
+/// their sum. A plan with no pending dense head keeps the old slot count.
+fn stream_room(free: usize, keep: usize, held: u64, budget: u64, later_head: u64) -> usize {
+    let room = free.saturating_sub(keep);
+    if later_head == 0 {
+        return room;
+    }
+    let allowed = budget.saturating_sub(held).saturating_sub(later_head);
+    room.min(usize::try_from(allowed).unwrap_or(usize::MAX))
+}
+
+/// Use the part of the flat reserve above a GiB of working space for
+/// media first. Count only the excess against the expert arena. Warm
+/// audio/TTS caches have already reduced the driver's free-byte figure.
+fn omni_extra(flat: usize, missing: usize) -> usize {
+    missing.saturating_sub(flat.saturating_sub(1 << 30))
+}
+
 /// What the weights leave on a card short of room (`gpu::tight_card`) for `rows` positions: the K/V mirrors, the decode
 /// attention's scores and partial sums, a prompt chunk's scratch (`TIGHT_CHUNK` rows: a fixed part and its scores) and
 /// 96 MiB the driver rounds up (the mirrors: 84 of Muse Glimmer's) or keeps (it refuses 16 MiB with 65 free: 80 more
@@ -7006,6 +7053,7 @@ fn build(
         }
     }
     let need_layers = need;
+    let q8_head_tc = few_rows(model, "CMF_HYB_HEAD_TC");
     if let Some((gw, rows)) = lm {
         if q6(gw) && !st.hyb.mats.contains_key(&(uid, gw.idx)) {
             need += planes_bytes(rows, hidden);
@@ -7013,7 +7061,7 @@ fn build(
             need += q1_layout_of(rows_of(model, gw).unwrap_or(rows), hidden, tern(gw.idx)).1;
         } else if is2(gw) && !st.hyb.mats.contains_key(&(uid, gw.idx)) {
             need += q2_bytes(rows_of(model, gw).unwrap_or(rows), hidden);
-        } else if is8(gw) && !st.hyb.mats.contains_key(&(uid, gw.idx)) {
+        } else if q8_head_tc && is8(gw) && !st.hyb.mats.contains_key(&(uid, gw.idx)) {
             need += i8_layout(rows_of(model, gw).unwrap_or(rows), hidden, 1).2;
         }
     }
@@ -7023,6 +7071,7 @@ fn build(
     // (slot bytes, the card's reserve, the stream, whether another plan of
     // the model made it) when the experts stream
     let mut stream_plan: Option<(usize, usize, StreamCell, bool)> = None;
+    let mut later_head = 0;
     let mut c0_arena: (u64, u64) = (0, 0);
     let mut peer_exec_ranges: Vec<(&'static Ctx, u64, u64)> = Vec::new();
     let mut stream_layers: Vec<StreamLayer> = Vec::new();
@@ -7035,8 +7084,24 @@ fn build(
         // the repack's staging (`card_reserve`: an eighth of the card, 1-3 GiB); weights past
         // that go to mapped host memory, routed experts first, the dense
         // matrices and the attention staying on the card.
-        let free = super::card_free();
-        let mut reserve = card_reserve() + dsa_mirror_bytes(layers);
+        let (head_bytes, charge) = head_room(model, st, lm.map(|(gw, _)| gw.idx), q8_head_tc);
+        let flat = card_reserve();
+        // The first request may be plain text. A later live call shares
+        // its fixed expert slots but still needs room to load AP and TTS.
+        let media = if live_stream.is_none() && crate::minicpmo::is_omni(model) && std::env::var("CMF_HYB_RESERVE_MB").is_err() {
+            let missing = st.h3.omni_cache_room(model);
+            let extra = omni_extra(flat, missing);
+            if extra > 0 {
+                tracing::info!("cuda hybrid: {} MiB of pending omni projections, {} MiB beyond the flat reserve", missing >> 20, extra >> 20);
+            }
+            extra
+        } else {
+            0
+        };
+        // A dense head in this call gets its own allocation before the
+        // stream is sized. Keep it out of both the device and host arenas.
+        let free = super::card_free().saturating_sub(media).saturating_sub(if lm.is_some() { head_bytes } else { 0 });
+        let mut reserve = flat + dsa_mirror_bytes(layers);
         // a card short of room: by the rows, less the mirrors and scratch there already
         if let (true, Some(m)) = (crate::gpu::tight_card() && std::env::var("CMF_HYB_RESERVE_MB").is_err(), plain_mirror_bytes(layers, nkv, hd, win_mirror_arch(model))) {
             let there = c.kv_bytes.load(Ordering::Relaxed) as usize + st.scratch.values().map(|b| b.bytes).sum::<usize>();
@@ -7068,14 +7133,8 @@ fn build(
         // a plan without the head (the prompt's) leaves room for it: the
         // token plan, built after, puts it on the card
         if lm.is_none() {
-            reserve += ["lm_head.weight", "model.embed_tokens.weight"]
-                .iter()
-                .find_map(|n| model.tensor(n))
-                .filter(|_| !["lm_head.weight", "model.embed_tokens.weight"].iter().find_map(|n| model.tensor_index(n)).is_some_and(|i| st.hyb.mats.contains_key(&(uid, i))))
-                .map_or(0, |e| match (e.dtype, e.shape.as_slice()) {
-                    (cortiq_core::TensorDtype::Q8_2f | cortiq_core::TensorDtype::Q8Row, &[r, c]) => i8_layout(r, c, 1).2,
-                    _ => model.entry_bytes(e).len() * 11 / 10,
-                });
+            reserve += head_bytes;
+            later_head = charge;
         }
         // a block drafter's weights go on the card after the first plan
         if plain_mirror_bytes(layers, nkv, hd, win_mirror_arch(model)).is_some() {
@@ -7415,7 +7474,8 @@ fn build(
             crate::gpu::note_plan_streamed(uid);
             stream_plan = Some(match &live_stream {
                 Some(cell) => (slot, reserve, cell.clone(), true),
-                None => (slot, reserve, Arc::new(std::sync::Mutex::new(None)), false),
+                // Slot sizing re-reads card_free after placing the layers.
+                None => (slot, reserve + media, Arc::new(std::sync::Mutex::new(None)), false),
             });
             tracing::info!(
                 "cuda hybrid: {:.1} GB of a plan's dense weights on the card, {:.1} GB in mapped host memory, {:.1} GB of routed experts streamed through {} MB card slots",
@@ -8259,7 +8319,7 @@ fn build(
             // the tiles once for a verify's rows (and the drafter's head is the
             // same tiles: one copy on the card, not two)
             let q8 = matches!(model.tensors.get(gw.idx).map(|e| e.dtype), Some(cortiq_core::TensorDtype::Q8_2f | cortiq_core::TensorDtype::Q8Row));
-            let head = if gw.kind == 6 || head_q1 || (q8 && few_rows(model, "CMF_HYB_HEAD_TC")) {
+            let head = if gw.kind == 6 || head_q1 || (q8 && q8_head_tc) {
                 let m = hmat(c, st, model, gw, rows_of(model, gw).ok_or("an f32 head")?, hidden)?;
                 if rows == 0 || rows > m.rows {
                     return Err(format!("head of {rows} rows over a {}-row matrix", m.rows));
@@ -8299,7 +8359,8 @@ fn build(
         Some((_, _, cell, true)) => Some(cell),
         Some((slot, keep, cell, false)) => {
             let free = super::card_free();
-            let n = free.saturating_sub(keep) / slot;
+            let room = stream_room(free, keep, c.resident.load(Ordering::Relaxed), super::vram_budget(), later_head);
+            let n = room / slot;
             let smax = (NMAX * moe_k).min(moe_e).max(1);
             if n < 2 * smax {
                 return Err(format!("expert stream: room for {n} slots of {} MB, {} wanted", slot >> 20, 2 * smax));
@@ -13821,6 +13882,48 @@ pub(super) fn rows_matvec(model: &Arc<CmfModel>, gw: &GraphW, rows: usize, cols:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expert_stream_leaves_room_for_the_token_plans_dense_head() {
+        // MiniCPM-o Q4TP: prompt without logits, then a Q8_2f head on
+        // the first token. 4862 aligned slots fit by free bytes alone.
+        let slot = 27usize << 16;
+        let rows = 248168u64;
+        let cols = 2048u64;
+        let head = rows * cols + 2 * (rows + cols);
+        let (held, budget) = (1_350_000_000u64, 10_300_000_000u64);
+        let keep = (1536usize << 20) + head as usize;
+        let free = keep + 4862 * slot;
+        assert!(held + (free - keep) as u64 + head > budget);
+        let slots = stream_room(free, keep, held, budget, head) / slot;
+        assert!(slots > 0 && slots < 4862);
+        let used = held + (slots * slot) as u64 + head;
+        assert!(used <= budget && used + slot as u64 > budget);
+    }
+
+    #[test]
+    fn expert_stream_does_not_subtract_the_head_twice() {
+        // The device reserve already includes the physical allocation.
+        assert_eq!(stream_room(1000, 300, 100, 1000, 150), 700);
+        // A cached, tensor-core or already placed head needs no late upload.
+        assert_eq!(stream_room(1000, 300, 900, 1000, 0), 700);
+        assert_eq!(stream_room(1000, 300, 900, 1000, 101), 0);
+        assert_eq!(stream_room(200, 300, 100, 1000, 150), 0);
+    }
+
+    #[test]
+    fn expert_stream_reserves_only_missing_omni_planes() {
+        let mib = 1usize << 20;
+        // A cold AP plus voice pack and the same plan after AP warm-up
+        // leave the same space for slots; free already fell by 1400 MiB.
+        let cold = omni_extra(1536 * mib, 2200 * mib);
+        let warm = omni_extra(1536 * mib, 800 * mib);
+        assert_eq!(cold, (2200 - 512) * mib);
+        assert_eq!(cold - warm, 1400 * mib);
+        assert_eq!(omni_extra(1536 * mib, 0), 0);
+        assert_eq!(omni_extra(3072 * mib, 1800 * mib), 0);
+        assert_eq!(omni_extra(360 * mib, 400 * mib), 400 * mib);
+    }
 
     fn lcg(seed: &mut u64) -> u64 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

@@ -335,11 +335,32 @@ impl Encoder<'_> {
         channels: usize,
         stride: usize,
     ) -> Result<Vec<f32>, String> {
-        let w = self.tensor(&format!("{name}.weight"), &[D, channels, 3])?;
+        let weight = format!("{name}.weight");
+        self.check(&weight, &[D, channels, 3])?;
         let x = patches(x, channels, stride);
         let n = x.len() / (3 * channels);
         let mut y = vec![0.0; n * D];
-        crate::fcd_ops::gemm_nt(&x, &w, &mut y, n, 3 * channels, D, self.pool);
+        // The two F16 im2col filters keep the same [channel, tap] order as
+        // patches(). Cache by CMF tensor, not the address of a temporary
+        // f32 Vec, which can change on every microphone tick.
+        let cuda = crate::gpu::cuda_active() && crate::gpu::enabled_here();
+        #[cfg(feature = "cuda")]
+        let done = cuda
+            && n != 0
+            && self.model.tensor_index(&weight).is_some_and(|idx| {
+                self.model.tensors[idx].dtype == TensorDtype::F16
+                    && crate::gpu_cuda::h3_matmat(self.model, idx, &x, n, D, 3 * channels, &mut y)
+            });
+        #[cfg(not(feature = "cuda"))]
+        let done = false;
+        if !done {
+            let w = crate::dit::cmf_f32(self.model, &weight)?;
+            if cuda {
+                crate::fcd_ops::gemm_nt_host(&x, &w, &mut y, n, 3 * channels, D, self.pool);
+            } else {
+                crate::fcd_ops::gemm_nt(&x, &w, &mut y, n, 3 * channels, D, self.pool);
+            }
+        }
         self.bias(name, &mut y, D)?;
         gelu_rows(&mut y, self.pool);
         Ok(y)

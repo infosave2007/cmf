@@ -85,9 +85,30 @@ fn derr(e: cu::DriverError) -> String {
     msg
 }
 
-/// `CMF_GPU=cuda` selects this backend (the facade asks before `enabled()`).
+// CLI startup hint, before selecting a backend for a single local model.
+// Do not mutate the environment of the async runtime (or its children).
+static OMNI_PREFERRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Live camera, AP and causal speech share one device. Prefer CUDA when
+/// there is a working native backend and enough memory for the hybrid plan.
+/// A driver alone is not sufficient: NVRTC/cuBLAS may be absent.
+pub fn prefer_omni() {
+    if std::env::var_os("CMF_GPU").is_some() || device_count() != 1 {
+        return;
+    }
+    if ctx().is_some() && CC_MAJOR.load(Ordering::Relaxed) >= 8
+        && card_total() >= 11 << 30 && card_free() >= 10 << 30
+    {
+        OMNI_PREFERRED.store(true, Ordering::Release);
+    }
+}
+
 pub fn selected() -> bool {
-    matches!(std::env::var("CMF_GPU").as_deref(), Ok("cuda"))
+    match std::env::var("CMF_GPU") {
+        Ok(name) => name == "cuda",
+        Err(std::env::VarError::NotPresent) => OMNI_PREFERRED.load(Ordering::Acquire),
+        Err(_) => false,
+    }
 }
 
 /// Selected, not poisoned by a fatal error, and the context came up.

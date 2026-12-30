@@ -1,5 +1,6 @@
 //! MiniCPM-o live socket. Capture, LLM and audio synthesis never wait on
 //! playback. Every queued output belongs to one interrupt generation.
+mod camera;
 use crate::{AppState, SlotGuard};
 use axum::{
     extract::{
@@ -88,7 +89,8 @@ struct Input {
     seq: u64,
     epoch: u64,
     pcm: Vec<f32>,
-    jpeg: Option<Vec<u8>>,
+    frame: Option<camera::Frame>,
+    samples_before_interrupt: usize,
 }
 enum Event {
     Ready,
@@ -100,7 +102,7 @@ enum Event {
 struct Capture {
     seq: u64,
     pcm: Vec<f32>,
-    jpeg: Option<Vec<u8>>,
+    samples_before_interrupt: usize,
 }
 impl Capture {
     fn push(&mut self, bytes: &[u8], epoch: u64) -> Result<Option<Input>, String> {
@@ -120,7 +122,8 @@ impl Capture {
             seq: self.seq,
             epoch,
             pcm: self.pcm.drain(..16000).collect(),
-            jpeg: self.jpeg.take(),
+            frame: None,
+            samples_before_interrupt: std::mem::take(&mut self.samples_before_interrupt),
         }))
     }
 }
@@ -137,6 +140,7 @@ fn encode(pcm: &[f32]) -> Message {
 struct Gate {
     epoch: AtomicU64,
     closed: AtomicBool,
+    camera: camera::Camera,
 }
 impl Gate {
     fn current(&self) -> u64 {
@@ -150,6 +154,7 @@ impl Gate {
     }
     fn interrupt(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.camera.clear(false);
     }
 }
 struct SessionGuard(Arc<Gate>);
@@ -174,18 +179,21 @@ fn run(
     slot.pipe.cancel.store(false, Ordering::Relaxed);
     let mut session = Duplex::new(&mut slot.pipe, seed)?;
     let model = session.model();
-    let (tx, mut rx) = mpsc::channel::<(u64, Unit)>(3);
-    let (audio_tx, mut audio_rx) = mpsc::channel::<(u64, Vec<u32>, bool)>(2);
+    let (tx, mut rx) = mpsc::channel::<(u64, u64, Unit)>(3);
+    let (audio_tx, mut audio_rx) = mpsc::channel::<(u64, u64, Vec<u32>, bool)>(2);
     let code_model = model.clone();
     // A scoped thread cannot outlive the slot. On hangup all bounded
     // channels close; no detached task keeps the decoder or the mic.
     std::thread::scope(|scope| {
+        let vision_model = model.clone();
+        scope.spawn(move || gate.camera.worker(vision_model, device, out));
+        let _stop = camera::Stop(&gate.camera);
         let coder = scope.spawn(move || {
             let mut generate = move || -> Result<(), String> {
                 let mut tts =
                     cortiq_engine::minicpmo_tts::DuplexTts::new(&code_model, seed.wrapping_add(1))?;
                 let mut last = gate.current();
-                while let Some((epoch, unit)) = rx.blocking_recv() {
+                while let Some((epoch, seq, unit)) = rx.blocking_recv() {
                     if gate.closed() {
                         break;
                     }
@@ -211,7 +219,7 @@ fn run(
                         "duplex speech tokens"
                     );
                     if audio_tx
-                        .blocking_send((epoch, codes, unit.end_of_turn))
+                        .blocking_send((epoch, seq, codes, unit.end_of_turn))
                         .is_err()
                     {
                         break;
@@ -230,7 +238,7 @@ fn run(
                 out.blocking_send(Event::Ready)
                     .map_err(|_| "Socket closed")?;
                 let mut last = gate.current();
-                while let Some((epoch, codes, end_of_turn)) = audio_rx.blocking_recv() {
+                while let Some((epoch, seq, codes, end_of_turn)) = audio_rx.blocking_recv() {
                     if gate.closed() {
                         break;
                     }
@@ -246,6 +254,7 @@ fn run(
                     if gate.cancel(epoch) {
                         continue;
                     }
+                    gate.camera.finish_audio(epoch, seq);
                     let pcm = pcm?;
                     tracing::debug!(
                         elapsed_ms = start.elapsed().as_millis(),
@@ -272,23 +281,33 @@ fn run(
                 epoch,
                 seq,
                 pcm,
-                jpeg,
+                frame,
+                samples_before_interrupt,
             }) = input.blocking_recv()
             {
                 if gate.closed() || speaker.is_finished() {
                     break;
                 }
                 if epoch != last {
-                    session.interrupt();
+                    session.interrupt(samples_before_interrupt);
                     last = epoch;
                 }
                 let start = std::time::Instant::now();
-                let Some(unit) = session.unit(&pcm, jpeg.as_deref(), || gate.cancel(epoch))? else {
+                let frame = frame.filter(|f| gate.camera.valid(f));
+                let camera_seq = frame.as_ref().map(|f| f.seq);
+                let Some(unit) =
+                    session.unit(&pcm, frame.map(|f| f.image), || gate.cancel(epoch))?
+                else {
+                    gate.camera.decided(seq);
                     continue;
                 };
+                if unit.speaking {
+                    gate.camera.reserve_audio(epoch, seq);
+                }
+                gate.camera.decided(seq);
                 let msg = json!({"type":"unit","seq":seq,"epoch":epoch,"text":unit.text,"speaking":unit.speaking,
                     "end_of_turn":unit.end_of_turn,"p_speak":unit.p_speak,
-                    "elapsed_ms":start.elapsed().as_millis()});
+                    "elapsed_ms":start.elapsed().as_millis(), "camera_seq": camera_seq});
                 if out
                     .blocking_send(Event::Data(epoch, Message::Text(msg.to_string().into())))
                     .is_err()
@@ -296,7 +315,11 @@ fn run(
                     break;
                 }
                 if unit.speaking {
-                    match tx.try_send((epoch, unit)) {
+                    if gate.cancel(epoch) {
+                        gate.camera.finish_audio(epoch, seq);
+                        continue;
+                    }
+                    match tx.try_send((epoch, seq, unit)) {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Closed(_)) => break,
                         Err(mpsc::error::TrySendError::Full(_)) => {
@@ -380,7 +403,8 @@ async fn pump(
                 Some(Ok(Message::Ping(_)|Message::Pong(_)))=>{},
                 _ if !ready=>return Err("Wait for ready before sending media".into()),
                 Some(Ok(Message::Binary(bytes)))=>{
-                    if let Some(unit)=capture.push(&bytes,gate.current())?{
+                    if let Some(mut unit)=capture.push(&bytes,gate.current())?{
+                        unit.frame = gate.camera.take(unit.seq);
                         input.try_send(unit).map_err(|_|"Audio processing fell behind real time")?;
                         deadline=Instant::now()+idle;
                     }
@@ -388,14 +412,15 @@ async fn pump(
                 Some(Ok(Message::Text(text)))=>{
                     match serde_json::from_str::<Control>(&text).map_err(|_|"Expected frame or interrupt")?{
                         Control::Interrupt=>{
+                            capture.samples_before_interrupt = capture.pcm.len();
                             gate.interrupt();
                             send(socket,Message::Text(json!({"type":"interrupted","epoch":gate.current()}).to_string().into())).await?;
                         },
-                        Control::CameraOff=>capture.jpeg=None,
+                        Control::CameraOff=>gate.camera.clear(true),
                         Control::Frame{data}=>{
                             let jpeg=STANDARD.decode(data).map_err(|_|"Invalid base64 JPEG")?;
                             if !jpeg.starts_with(&[255,216]){return Err("Expected JPEG".into());}
-                            capture.jpeg=Some(jpeg);
+                            gate.camera.offer(capture.seq+1,jpeg);
                         }
                     }
                 }
@@ -409,20 +434,20 @@ mod tests {
     use super::*;
     #[test]
     fn minicpmo_live_irregular_packets_do_not_drop_audio() {
-        let mut c = Capture {
-            seq: 0,
-            jpeg: Some(vec![1]),
-            ..Default::default()
-        };
+        let mut c = Capture::default();
         assert!(c.push(&[1], 0).is_err());
         assert!(c.push(&vec![0; 31000], 0).unwrap().is_none());
+        c.samples_before_interrupt = c.pcm.len();
         let bytes = vec![0, 128].repeat(1000);
         let unit = c.push(&bytes, 1).unwrap().unwrap();
         assert_eq!((unit.pcm.len(), unit.epoch), (16000, 1));
         assert_eq!(unit.pcm[15500], -1.);
-        assert_eq!(unit.jpeg, Some(vec![1]));
+        assert_eq!(unit.seq, 1);
         assert_eq!(c.pcm, vec![-1.; 500]);
-        assert!(c.jpeg.is_none());
+        assert_eq!(unit.samples_before_interrupt, 15500);
+        let next = c.push(&vec![0; 31000], 1).unwrap().unwrap();
+        assert_eq!(next.samples_before_interrupt, 0);
+        assert!(unit.frame.is_none());
     }
     #[test]
     fn minicpmo_live_invalidates_inflight_and_queued_output() {

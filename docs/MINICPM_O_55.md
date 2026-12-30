@@ -32,20 +32,26 @@ Browsers require a secure context for the microphone. For a server on another ma
 its loopback port with `ssh -L 8080:127.0.0.1:8080 HOST` and open the same localhost URL, or
 serve the UI and the WebSocket from the same HTTPS origin.
 
-Live mode needs a CMF with the **causal** voice weights, a free local slot and matching CUDA
+Live mode needs a CMF with the **causal** voice weights, a free local slot and matching GPU
 prefill and decode graphs (or CPU execution). The session uses its own microphone, KV/GDN,
 canvas, speech and vocoder state. An interrupt stops pending output but keeps the conversation.
 Audio arrives in 100 ms packets; the model processes one second at a time, with at most one
-camera frame per second. The input does not pause for synthesis or playback. The session ends
-when the context fills or if a bounded queue overflows; this avoids silently dropping speech
+camera frame per second. Vision runs independently, dropping superseded frames and giving
+priority to pending voice synthesis. The microphone does not pause for synthesis or playback.
+When available in the CUDA build, a single compatible Ampere-or-newer NVIDIA GPU with
+at least 11 GiB total and 10 GiB free is preferred for this model; an explicit `CMF_GPU`
+selection wins. On a slower device try a voice-only call before enabling the camera.
+The session ends when the context fills or a bounded queue overflows, instead of dropping speech
 or playing responses increasingly late. Availability of the protocol is not a throughput guarantee.
 
 **Live protocol** (Cortiq extension, not the OpenAI Realtime API): connect to
 `ws://localhost:8080/v1/realtime` and wait for a JSON `ready` event. Use binary little-endian
 signed PCM16 mono at 16 kHz for input, 24 kHz for output. A binary message is raw samples, not WAV.
 Optional camera messages are `{"type":"frame","data":"<base64 JPEG>"}` (max 1024×1024,
-512 KiB message) and `{"type":"camera_off"}`. The newest pending frame belongs to the next
-complete second of audio. Each JSON `unit` event carries the one-based input second `seq`,
+512 KiB message) and `{"type":"camera_off"}`. Frames are tagged with the one-based microphone
+second being captured. The next complete second consumes the newest finished projection,
+at most two seconds old. Each JSON `unit` event carries the one-based input second `seq`,
+`camera_seq` (the incorporated frame's input second, or null when there is no new frame),
 `epoch`, `speaking`, `p_speak`, `text` (delta) and `end_of_turn`. Audio follows asynchronously.
 On barge-in, clear local playback, send `{"type":"interrupt"}`, and ignore old output until
 `{"type":"interrupted","epoch":1}` (the epoch increments each time). Continue sending mic audio
@@ -122,8 +128,8 @@ prepared asset and runs the actual Conformer, flow and HiFT independently of the
 
 On an otherwise idle test server bound to 127.0.0.1:18155, run the following from the source
 tree with Python 3, `numpy soundfile websockets>=13 pillow`. Supply two distinct spoken questions,
-the first asking for a long reply. The test streams recorded input at wall-clock speed, interrupts
-after the first audible output, and saves a new directory with local-only audio and timings.
+the first asking for a long reply. The test streams recorded input at wall-clock speed, sends an interrupt
+160 ms after the first detected voice onset, and saves a new directory with local-only audio and timings.
 For the camera run the screen is red before the interruption and blue afterwards.
 
 ```sh
@@ -134,3 +140,15 @@ python scripts/minicpmo/live_check.py count-to-thirty.wav what-colour.wav check-
 Inspect `report.json` and listen to `before.wav` and `after.wav`: transport timing alone cannot
 prove speech intelligibility, comprehension of a new question, or camera grounding.
 `scripts/minicpmo/*reference.py` also document the separate PyTorch parity checks.
+
+
+A separate browser test exercises the real chat screen, playback clock, AudioWorklet
+barge-in detector, camera encoder and socket together. Use a dedicated local test server,
+Playwright and Chromium. The test passes synthetic WAV questions and canvas video through
+virtual MediaStreams; it does not request physical camera or microphone access. The second
+question should ask about the camera colour. No interrupt button or protocol message is
+injected. Check the saved audio and transcript in addition to the timing assertions.
+
+```sh
+python scripts/minicpmo/live_browser.py count-to-thirty.wav what-colour.wav check-browser
+```

@@ -57,19 +57,22 @@ def question(path):
     return [p.tobytes() for p in pcm.reshape(-1, SAMPLES)]
 
 
-def camera_frames(out):
+def camera_frame(out, second, tick):
     from PIL import Image, ImageDraw
 
-    frames = []
-    for name, color in (("before", "red"), ("after", "blue")):
-        image = Image.new("RGB", (320, 240), color)
-        ImageDraw.Draw(image).rectangle((6, 6, 313, 233), outline="white", width=3)
-        jpeg = io.BytesIO()
-        image.save(jpeg, "JPEG", quality=85)
-        with (out / f"{name}.jpg").open("xb") as f:
+    name, color = ("after", "blue") if second else ("before", "red")
+    image = Image.new("RGB", (320, 240), color)
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((6, 6, 313, 233), outline="white", width=3)
+    x = (tick * 31) % 272 + 12
+    draw.ellipse((x, 16, x + 18, 34), fill="white")
+    jpeg = io.BytesIO()
+    image.save(jpeg, "JPEG", quality=85)
+    path = out / f"{name}.jpg"
+    if not path.exists():
+        with path.open("xb") as f:
             f.write(jpeg.getvalue())
-        frames.append(json.dumps({"type": "frame", "data": base64.b64encode(jpeg.getvalue()).decode()}))
-    return frames
+    return json.dumps({"type": "frame", "data": base64.b64encode(jpeg.getvalue()).decode()})
 
 
 def save_audio(path, packets, rate):
@@ -110,6 +113,8 @@ class Call:
         self.frames = self.stale = 0
         self.q1_packets = self.q2_packets = 0
         self.recovered = False
+        self.overlap = None
+        self.projected = [[], []]
         self.log("begin", url=URL, utc=datetime.now(timezone.utc).isoformat())
 
     def log(self, event, **data):
@@ -131,12 +136,12 @@ class Call:
             await asyncio.sleep(max(0, target - monotonic()))
             async with self.lock:
                 second = self.cut is not None
-                index = i - (self.cut_packet if second else 10)
+                index = i - (self.cut_packet if second else 0)
                 q = q2 if second else q1
                 speech = 0 <= index < len(q)
                 packet = q[index] if speech else QUIET
                 if camera and i % 10 == 0:
-                    await ws.send(camera[int(second)])
+                    await ws.send(camera_frame(self.args.out, second, i // 10))
                     self.frames += 1
                     self.log("camera", color="blue" if second else "red")
                 if monotonic() - target > 0.08:
@@ -182,6 +187,13 @@ class Call:
         if self.cut and not self.ack:
             return
         self.units[epoch].append((self.seq, msg))
+        frame = msg.get("camera_seq")
+        if frame is not None:
+            if (not self.args.camera or type(frame) is not int or not 0 < frame <= self.seq
+                    or (epoch and (frame - 1) * 10 < self.cut_packet)
+                    or (self.projected[epoch] and frame <= self.projected[epoch][-1])):
+                raise ValueError(f"stale or invalid camera frame {frame}")
+            self.projected[epoch].append(frame)
         if epoch and end and self.seq * 10 >= self.cut_packet + self.q2_packets:
             self.end_turn = now
 
@@ -227,14 +239,26 @@ class Call:
             self.recovered = True
         self.log("pcm", epoch=epoch, samples=len(samples), nonzero=nonzero,
                  latest_input_second=latest, lag_lower_bound_ms=round(lag, 2))
-        if nonzero and self.first[epoch] is None:
+        if (len(samples) and np.mean(samples.astype(np.float32) ** 2) > 32 ** 2
+                and self.first[epoch] is None and (epoch or latest * 10 >= self.q1_packets)):
             self.first[epoch] = now
-            if not epoch:
-                async with self.lock:
-                    self.cut_packet = len(self.sent)
-                    self.cut = monotonic()
-                    await ws.send('{"type":"interrupt"}')
-                    self.log("interrupt", since_pcm_ms=round(1000 * (self.cut - now), 2))
+        if not epoch and self.overlap is None and latest * 10 >= self.q1_packets:
+            # A nonempty packet may start with several hundred ms of silence.
+            # Interrupt during speech, not while a silent lead-in is playing.
+            width = SPK // 100
+            frames = samples[:len(samples) // width * width].astype(np.float32).reshape(-1, width)
+            audible = np.flatnonzero(np.mean(frames ** 2, axis=1) > 320 ** 2)
+            if len(audible):
+                self.overlap = asyncio.create_task(self.interrupt(ws, now, audible[0] / 100))
+
+    async def interrupt(self, ws, received, onset):
+        await asyncio.sleep(onset + 0.16)
+        async with self.lock:
+            self.cut_packet = len(self.sent)
+            self.cut = monotonic()
+            await ws.send('{"type":"interrupt"}')
+            self.log("interrupt", since_pcm_ms=round(1000 * (self.cut - received), 2),
+                     onset_ms=round(1000 * onset, 2))
 
     async def receive(self, ws):
         while True:
@@ -266,7 +290,9 @@ class Call:
         self.lock = asyncio.Lock()
         q1, q2 = question(self.args.q1), question(self.args.q2)
         self.q1_packets, self.q2_packets = len(q1), len(q2)
-        camera = camera_frames(self.args.out) if self.args.camera else []
+        camera = self.args.camera
+        if camera:
+            camera_frame(self.args.out, False, 0)  # initialize JPEG before starting the clock
         self.log("questions", q1_packets=len(q1), q2_packets=len(q2))
         options = {"proxy": None} if "proxy" in inspect.signature(connect).parameters else {}
         async with LocalConnection(URL, compression=None, close_timeout=2, **options) as ws:
@@ -283,10 +309,12 @@ class Call:
                 for task in done:
                     task.result()
             finally:
+                if self.overlap is not None:
+                    tasks.append(self.overlap)
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
-        if self.cut_packet < 10 + len(q1):
+        if self.cut_packet < len(q1):
             self.fail("first answer missing or arrived before question 1 finished")
         if len(self.sent) < self.cut_packet + len(q2):
             self.fail("question 2 was not delivered in full")
@@ -303,6 +331,8 @@ class Call:
                              "text": "".join(u["text"] for _, u in self.units[i])}
             if not self.first[i] or stats["active_ms"] < (100 if i else 10):
                 self.fail(f"missing or silent speech: {name}")
+        if self.args.camera and not all(self.projected):
+            self.fail("missing projected camera frame before or after interruption")
         if not self.ack or self.ack - self.cut > 1:
             self.fail("missing or slow interrupt acknowledgment")
         if not self.recovered or not self.end_turn or not self.last_pcm or self.last_pcm < self.end_turn:
@@ -319,9 +349,10 @@ class Call:
             "ack_ms": round((self.ack - self.cut) * 1000, 2) if self.ack else None,
             "first_pcm_after_question_ms": [
                 round((t - self.start - packets / 10) * 1000, 2) if t else None
-                for t, packets in zip(self.first, (10 + self.q1_packets, self.cut_packet + self.q2_packets))
+                for t, packets in zip(self.first, (self.q1_packets, self.cut_packet + self.q2_packets))
             ],
             "input_packets": len(self.sent), "camera_frames": self.frames,
+            "projected_frames": self.projected,
             "mic_schedule_error_ms": timing(self.errors_ms),
             "server_unit_ms": timing([u["elapsed_ms"] for units in self.units for _, u in units]),
             "unit_lag_ms": timing(self.lag_ms), "pcm_lag_lower_bound_ms": timing(self.audio_lag_ms),

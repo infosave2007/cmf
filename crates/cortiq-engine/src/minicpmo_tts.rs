@@ -5,7 +5,7 @@
 //! and generate_chunk, respectively (MiniCPM-o-5_5).
 
 use crate::{
-    attention::{axpy_f32, dot_f32, rope_inv_freq, rope_rotate, softmax_row},
+    attention::{axpy_f32, dot_f32, rope_inv_freq, softmax_row},
     inference::{rms_norm_into, silu},
     pool::{Pool, SendMut},
     qtensor::{f16_row_to_f32, f16_rows_dot},
@@ -30,6 +30,9 @@ const TEXT_EOS: usize = 248101;
 const AUDIO_BOS: usize = 248100;
 // cap_duplex.py requests 26 draws. Only 25 enter the KV and the waveform.
 const UNIT_DRAWS: usize = 26;
+// One live text unit fits. Bound scratch and time between cancellation
+// checks for offline requests, which can have a much longer text prefix.
+const PREFIX_ROWS: usize = 24;
 
 fn bytes<'a>(
     m: &'a CmfModel,
@@ -83,31 +86,49 @@ impl<'a> Matrix<'a> {
 }
 
 /// Stack equally shaped projections into one row job (Q/K/V, gate/up).
-/// The FP16 weights stay mapped, including the 248k-row text embedding.
+/// For a known prefix each worker applies its FP16 weight tile to every
+/// input before moving on. Outputs remain token-major, and the dot kernel
+/// and worker boundaries are the same as for a single generated code.
 fn project(mats: &[Matrix<'_>], x: &[f32], y: &mut [f32], pool: Option<&Pool>) {
-    let rows = y.len() / mats.len();
-    let stride = 2 * x.len();
-    assert_eq!(rows * mats.len(), y.len());
+    let cols = mats[0].cols;
+    let tokens = x.len() / cols;
+    let stride = 2 * cols;
+    let rows = mats[0].data.len() / stride;
+    let width = rows * mats.len();
+    assert_eq!(tokens * cols, x.len());
+    assert_eq!(tokens * width, y.len());
     assert!(
         mats.iter()
-            .all(|w| w.cols == x.len() && w.data.len() == rows * stride)
+            .all(|w| w.cols == cols && w.data.len() == rows * stride)
     );
+    // Keep the tile in L2 even on a serial x86 host. A multiple of four
+    // retains the SIMD reduction order, including its separate tail rows.
+    // ARM's optional half-dot fallback decides over the entire row job.
+    let tile = if tokens > 1 && cfg!(target_arch = "x86_64") {
+        32
+    } else {
+        rows
+    };
     let dst = SendMut::new(y.as_mut_ptr());
     let task = |mut a: usize, end: usize| {
         while a < end {
             let (m, r) = (a / rows, a % rows);
-            let n = (end - a).min(rows - r);
-            // SAFETY: run_rows assigns disjoint [a,end) intervals of y;
-            // the synchronous call joins every worker before y is reused.
-            let out = unsafe { std::slice::from_raw_parts_mut(dst.at(a), n) };
-            f16_rows_dot(&mats[m].data[r * stride..(r + n) * stride], x, out);
+            let n = (end - a).min(rows - r).min(tile);
+            let weights = &mats[m].data[r * stride..(r + n) * stride];
+            for (t, input) in x.chunks_exact(cols).enumerate() {
+                // SAFETY: run_rows assigns disjoint column intervals within
+                // each token's output row, checked above. It joins
+                // all workers before y is reused.
+                let out = unsafe { std::slice::from_raw_parts_mut(dst.at(t * width + a), n) };
+                f16_rows_dot(weights, input, out);
+            }
             a += n;
         }
     };
     if let Some(p) = pool {
-        p.run_rows(y.len(), &task);
+        p.run_rows(width, &task);
     } else {
-        task(0, y.len());
+        task(0, width);
     }
 }
 
@@ -144,34 +165,59 @@ impl<'a> Block<'a> {
     }
 
     fn step(&mut self, h: &mut [f32], scratch: &mut Scratch, pool: Option<&Pool>) {
-        let pos = self.keys.len() / D;
-        rms_norm_into(h, &self.norm, 1e-6, NormStyle::Qwen, &mut scratch.x);
-        project(&self.qkv, &scratch.x, &mut scratch.qkv, pool);
-        let (q, kv) = scratch.qkv.split_at_mut(D);
-        let (k, v) = kv.split_at_mut(D);
-        // Hugging Face Llama rotate_half and ordinary causal MHA (12 KV heads).
-        for head in q.chunks_exact_mut(HD).chain(k.chunks_exact_mut(HD)) {
-            rope_rotate(head, pos, &scratch.freq);
+        let rows = h.len() / D;
+        for (src, dst) in h.chunks_exact(D).zip(scratch.x.chunks_exact_mut(D)) {
+            rms_norm_into(src, &self.norm, 1e-6, NormStyle::Qwen, dst);
         }
-        self.keys.extend_from_slice(k);
-        self.values.extend_from_slice(v);
-        attend(
-            q,
-            &self.keys,
-            &self.values,
-            &mut scratch.x,
-            &mut scratch.scores[..=pos],
-        );
+        project(&self.qkv, &scratch.x, &mut scratch.qkv, pool);
+        // Batched projections, but expose only the causal prefix of each
+        // query. Previously consumed codes remain in this layer's cache.
+        for ((qkv, dst), angles) in scratch
+            .qkv
+            .chunks_exact_mut(3 * D)
+            .zip(scratch.x.chunks_exact_mut(D))
+            .zip(&scratch.angles)
+        {
+            let pos = self.keys.len() / D;
+            let (q, kv) = qkv.split_at_mut(D);
+            let (k, v) = kv.split_at_mut(D);
+            for head in q.chunks_exact_mut(HD).chain(k.chunks_exact_mut(HD)) {
+                rotate(head, angles);
+            }
+            self.keys.extend_from_slice(k);
+            self.values.extend_from_slice(v);
+            attend(
+                q,
+                &self.keys,
+                &self.values,
+                dst,
+                &mut scratch.scores[..=pos],
+            );
+        }
         self.o.apply(&scratch.x, &mut scratch.delta, pool);
         axpy_f32(h, &scratch.delta, 1.0);
-        rms_norm_into(h, &self.post, 1e-6, NormStyle::Qwen, &mut scratch.x);
-        project(&self.gate_up, &scratch.x, &mut scratch.ff, pool);
-        let (gate, up) = scratch.ff.split_at_mut(FF);
-        for (g, &u) in gate.iter_mut().zip(up.iter()) {
-            *g = silu(*g) * u;
+        for (src, dst) in h.chunks_exact(D).zip(scratch.x.chunks_exact_mut(D)) {
+            rms_norm_into(src, &self.post, 1e-6, NormStyle::Qwen, dst);
         }
-        self.down.apply(gate, &mut scratch.delta, pool);
+        project(&self.gate_up, &scratch.x, &mut scratch.ff, pool);
+        // Compact [gate, up] pairs in place. Each destination is either
+        // its own gate or entirely before this pair.
+        let ff = &mut scratch.ff;
+        for t in 0..rows {
+            let src = t * 2 * FF;
+            for j in 0..FF {
+                ff[t * FF + j] = silu(ff[src + j]) * ff[src + FF + j];
+            }
+        }
+        self.down.apply(&ff[..rows * FF], &mut scratch.delta, pool);
         axpy_f32(h, &scratch.delta, 1.0);
+    }
+}
+
+fn rotate(head: &mut [f32], angles: &[(f32, f32); HD / 2]) {
+    let (a, b) = head.split_at_mut(HD / 2);
+    for ((x, y), &(s, c)) in a.iter_mut().zip(b).zip(angles) {
+        (*x, *y) = (*x * c - *y * s, *x * s + *y * c);
     }
 }
 
@@ -192,6 +238,7 @@ fn attend(q: &[f32], keys: &[f32], values: &[f32], out: &mut [f32], scores: &mut
 
 struct Scratch {
     freq: Vec<f32>,
+    angles: Vec<[(f32, f32); HD / 2]>,
     x: Vec<f32>,
     delta: Vec<f32>,
     qkv: Vec<f32>,
@@ -203,12 +250,27 @@ impl Scratch {
     fn new(capacity: usize) -> Self {
         Self {
             freq: rope_inv_freq(HD, 10_000.0),
+            angles: Vec::new(),
             x: vec![0.; D],
             delta: vec![0.; D],
             qkv: vec![0.; 3 * D],
             ff: vec![0.; 2 * FF],
             scores: vec![0.; capacity],
         }
+    }
+
+    fn prepare(&mut self, position: usize, rows: usize) {
+        self.x.resize(rows * D, 0.);
+        self.delta.resize(rows * D, 0.);
+        self.qkv.resize(rows * 3 * D, 0.);
+        self.ff.resize(rows * 2 * FF, 0.);
+        // Compute sin/cos once per position, not for each Q/K head in
+        // each of the twenty layers (480 identical rotations).
+        self.angles.clear();
+        self.angles.extend(
+            (position..position + rows)
+                .map(|p| std::array::from_fn(|j| (p as f32 * self.freq[j]).sin_cos())),
+        );
     }
 }
 
@@ -423,6 +485,8 @@ impl<'a> Decoder<'a> {
     }
 
     fn advance(&mut self, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+        self.scratch
+            .prepare(self.layers[0].keys.len() / D, self.h.len() / D);
         for layer in &mut self.layers {
             // A listener can take over even in the middle of a token.
             // push_interruptible clears all layers after such an interruption.
@@ -434,18 +498,33 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
-    fn condition(&mut self, id: u32, hidden: &[f32]) {
+    fn condition(&mut self, ids: &[u32], hidden: &[f32]) {
+        let len = ids.len() * D;
+        self.h.resize(len, 0.);
+        if ids.is_empty() {
+            return;
+        }
         let s = &mut self.scratch;
         let pool = self.workers.as_deref();
-        self.text.row(id as usize, &mut self.h);
+        s.x.resize(len, 0.);
+        s.delta.resize(len, 0.);
         self.w1.apply(hidden, &mut s.x, pool);
-        for (a, b) in s.x.iter_mut().zip(&self.b1) {
-            *a = (*a + b).max(0.);
+        for row in s.x.chunks_exact_mut(D) {
+            for (a, b) in row.iter_mut().zip(&self.b1) {
+                *a = (*a + b).max(0.);
+            }
         }
         self.w2.apply(&s.x, &mut s.delta, pool);
-        axpy_f32(&mut s.delta, &self.b2, 1.);
-        let inv = dot_f32(&s.delta, &s.delta).sqrt().max(1e-12).recip();
-        axpy_f32(&mut self.h, &s.delta, inv);
+        for ((&id, row), projection) in ids
+            .iter()
+            .zip(self.h.chunks_exact_mut(D))
+            .zip(s.delta.chunks_exact_mut(D))
+        {
+            self.text.row(id as usize, row);
+            axpy_f32(projection, &self.b2, 1.);
+            let inv = dot_f32(projection, projection).sqrt().max(1e-12).recip();
+            axpy_f32(row, projection, inv);
+        }
     }
 
     fn unit(
@@ -458,21 +537,34 @@ impl<'a> Decoder<'a> {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<u32>, String> {
         // Every text ID is paired with the hidden state *after* consuming
-        // that ID, not with the state that predicted it.
-        for (&id, row) in text_ids.iter().zip(hidden.chunks_exact(LLM)) {
-            self.condition(id, row);
+        // that ID, not with the state that predicted it. All these inputs,
+        // text EOS (if any) and audio BOS are known before the first draw.
+        let mut start = 0;
+        loop {
+            let end = (start + PREFIX_ROWS).min(text_ids.len());
+            self.condition(&text_ids[start..end], &hidden[start * LLM..end * LLM]);
+            if end == text_ids.len() {
+                let mut tail = self.h.len();
+                self.h.resize(tail + (1 + usize::from(end_of_turn)) * D, 0.);
+                if end_of_turn {
+                    self.text.row(TEXT_EOS, &mut self.h[tail..tail + D]);
+                    tail += D;
+                }
+                self.text.row(AUDIO_BOS, &mut self.h[tail..]);
+                self.advance(cancelled)?;
+                self.h.copy_within(tail.., 0);
+                self.h.truncate(D);
+                self.scratch.x.truncate(D);
+                break;
+            }
             self.advance(cancelled)?;
+            start = end;
         }
-        if end_of_turn {
-            self.text.row(TEXT_EOS, &mut self.h);
-            self.advance(cancelled)?;
-        }
-        self.text.row(AUDIO_BOS, &mut self.h);
         draw_codes(mode, attempts, |history| {
             if let Some(&prev) = history.last() {
                 self.codes.row(prev as usize, &mut self.h);
+                self.advance(cancelled)?;
             }
-            self.advance(cancelled)?;
             rms_norm_into(
                 &self.h,
                 &self.norm,
@@ -599,6 +691,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prefix_tiles_preserve_the_singleton_dot_order() {
+        // Odd boundaries between stacked matrices, SIMD tails and more
+        // than one tile. A changed reduction can change sampled codes.
+        let (rows, cols, tokens) = (141, 80, 7);
+        let data = [1, 13, 37].map(|tag| {
+            (0..rows * cols)
+                .flat_map(|i| {
+                    let v = ((i * tag % 59) as f32 - 29.) / 31.;
+                    cortiq_core::quant::f32_to_f16(v).to_le_bytes()
+                })
+                .collect::<Vec<_>>()
+        });
+        let weights = data.each_ref().map(|data| Matrix { data, cols });
+        let x: Vec<_> = (0..tokens * cols).map(|i| (i % 71) as f32 / 11.).collect();
+        let width = rows * weights.len();
+        let pool = Pool::new(2);
+        for p in [None, Some(&pool)] {
+            let mut actual = vec![f32::NAN; tokens * width];
+            project(&weights, &x, &mut actual, p);
+            for (input, got) in x.chunks_exact(cols).zip(actual.chunks_exact(width)) {
+                let mut expected = vec![0.; width];
+                project(&weights, input, &mut expected, p);
+                assert_eq!(got, &expected);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_angles_match_rotate_half_after_prefix_and_reset() {
+        let mut s = Scratch::new(CONTEXT);
+        for (start, n) in [(130, 10), (140, 1), (0, 1)] {
+            s.prepare(start, n);
+            assert_eq!(s.angles.len(), n);
+            for (t, angles) in s.angles.iter().enumerate() {
+                let mut expected = std::array::from_fn::<_, HD, _>(|i| (i as f32 - 25.) / 11.);
+                let mut actual = expected;
+                crate::attention::rope_rotate(&mut expected, start + t, &s.freq);
+                rotate(&mut actual, angles);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
     fn fused_rows_across_projection_and_worker_boundaries() {
         // Non-multiple-of-four row count exercises the tail of the FP16 SIMD kernel.
         let raw = |value: f32| {
@@ -702,6 +838,54 @@ mod tests {
         assert!(Sampling::for_unit(start, 0, true).is_err());
         assert!(Sampling::for_unit(start, 1, false).is_err());
         assert!(Sampling::for_unit(start - 2, 1, true).is_ok());
+    }
+
+    #[test]
+    #[ignore = "needs CMF_MINICPMO_MODEL pointing to a full MiniCPM-o CMF"]
+    fn real_prefix_matches_successive_singletons() {
+        let path = std::env::var_os("CMF_MINICPMO_MODEL").expect("CMF_MINICPMO_MODEL");
+        let model = CmfModel::open(path).unwrap();
+        let mut single = Decoder::load(&model, 42, 64).unwrap();
+        let mut batch = Decoder::load(&model, 42, 64).unwrap();
+        let go = || false;
+        for (n, end) in [(9, false), (0, false), (PREFIX_ROWS + 2, true)] {
+            let ids = (0..n).map(|i| 27 + i as u32).collect::<Vec<_>>();
+            let hidden = (0..n * LLM)
+                .map(|i| ((i * 7 % 991) as f32 - 495.) / 512.)
+                .collect::<Vec<_>>();
+            let now = std::time::Instant::now();
+            for (id, state) in ids.chunks_exact(1).zip(hidden.chunks_exact(LLM)) {
+                single.condition(id, state);
+                single.advance(&go).unwrap();
+            }
+            if end {
+                single.text.row(TEXT_EOS, &mut single.h);
+                single.advance(&go).unwrap();
+            }
+            single.text.row(AUDIO_BOS, &mut single.h);
+            single.advance(&go).unwrap();
+            let serial = now.elapsed();
+            let mode = Sampling::for_unit(batch.layers[0].keys.len() / D, n, end).unwrap();
+            let now = std::time::Instant::now();
+            // A single draw consumes BOS but does not append a generated code.
+            assert!(
+                batch
+                    .unit(&ids, &hidden, end, mode, 1, &go)
+                    .unwrap()
+                    .is_empty()
+            );
+            eprintln!(
+                "TTS prefix {n}: serial {serial:?}, batched + head {:?}",
+                now.elapsed()
+            );
+            for (i, (a, b)) in single.layers.iter().zip(&batch.layers).enumerate() {
+                assert!(
+                    a.keys == b.keys && a.values == b.values,
+                    "KV mismatch in layer {i}"
+                );
+            }
+            assert_eq!(single.h, batch.h);
+        }
     }
 
     #[test]
