@@ -39,12 +39,30 @@ is kept for the next visit. The page loads nothing from other sites, so it works
 
 | page | what it shows |
 |---|---|
-| `/` | the speed of the answer and of reading the prompt, requests, memory of the card, the speed of the last 30 answers, the model's facts |
+| `/`, `/dashboard` | the speed of the answer and of reading the prompt, requests, memory of the card, the speed of the last 30 answers, the model's facts |
 | `/chat` | a conversation with the model: streamed, the reasoning apart from the answer, text files and, for a model that sees, pictures to ask about (the clip button, drag and drop, paste), how much of the context the talk takes, Save as a file; with generator files beside the model also pictures, 3D objects, speech, music, video and transcripts: [see below](#pictures-3d-speech-music-and-video-in-the-chat) |
 | `/test` | a test of the model on this computer: the speed of writing and of reading texts up to 64 000 tokens, ten tasks with known answers, the wait in everyday jobs; a picture to share and the history of the last ten runs |
 | `/settings` | the model, its instructions and sampling, the context window, the device and memory: see below |
 | `/api-monitor` | the last 200 requests: client, result, tokens, speed, time to the first token, errors |
 | `/connect` | the settings for an app with Copy buttons, a check of the connection, examples for curl, PowerShell, Python and JavaScript |
+
+### PCIe link and traffic
+
+`/dashboard` and `/api-monitor` show a live snapshot for each GPU, even on a single-card system. PCIe readings are not
+saved in the request history. Check the link while generating an answer: an idle GPU can switch to a lower PCIe
+generation to save power.
+If you expect `x16` but still see `x1` or `x4` under load, check the slot and how its lanes are shared.
+
+In `GET /health` and `GET /v1/cortiq/overview`, `device.cards[].pcie` and each of its fields are optional:
+
+- `gen` / `max_gen`: current and maximum PCIe generation. `width` / `max_width`: current and maximum lane count.
+  Linux prefers the card's own limits from sysfs. NVML reports the maximum supported by both the card and the system.
+- `rx_kb_s` / `tx_kb_s`: traffic received / sent by the GPU across **all processes**, in KB/s. NVML samples a 20 ms
+  interval. This is not a per-request average, the link speed in GT/s or a theoretical bandwidth limit.
+
+On Linux and Windows, Cortiq uses NVIDIA NVML for CUDA and for Vulkan devices with a known PCI address.
+Linux can also read link details, but not traffic, from sysfs. Apple silicon uses unified memory
+(`device.cards[].unified_memory = true`); PCIe does not apply.
 
 ## Pictures, 3D, speech, music and video in the chat
 

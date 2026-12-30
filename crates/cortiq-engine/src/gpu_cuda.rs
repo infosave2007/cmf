@@ -5701,7 +5701,13 @@ pub fn cards_info(num_layers: usize, replica_devices: &[usize]) -> crate::gpu::G
     for i in 0..n {
         let ord = i as i32;
         let meta = cuda_card_meta(ord);
-        let sample = card_bus(ord).and_then(|b| smi.get(&b)).copied();
+        let bus = card_bus(ord);
+        let sample = bus.as_ref().and_then(|b| smi.get(b)).copied();
+        // A missing nvidia-smi binary must not suppress NVML or sysfs.
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let pcie = bus.as_ref().and_then(|(domain, bdf)| crate::pcie::cached(*domain, bdf, true));
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let pcie = None;
         let open_c = open.iter().find(|c| c.ordinal == ord).copied();
         let name = meta
             .as_ref()
@@ -5771,6 +5777,8 @@ pub fn cards_info(num_layers: usize, replica_devices: &[usize]) -> crate::gpu::G
             utilization_pct: sample.and_then(|s| s.util_pct),
             temperature_c: sample.and_then(|s| s.temp_c),
             power_w: sample.and_then(|s| s.power_w),
+            pcie,
+            unified_memory: false,
         });
     }
 

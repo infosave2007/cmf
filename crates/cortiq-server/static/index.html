@@ -54,7 +54,9 @@
       <span id="gpus-sub" class="muted"></span>
     </div>
     <div id="gpus" class="gpus"></div>
+    <p id="gpus-traffic" class="gpu-traffic" data-t="gpus.traffic" hidden></p>
   </section>
+  <section id="gpu-link" class="card" data-t-label="gpus.live" hidden></section>
 
   <section class="cols">
     <div class="card">
@@ -285,6 +287,7 @@
       <button type="button" data-filter="failed" aria-pressed="false" data-t="monitor.failed">Errors</button>
     </div>
   </div>
+  <section id="monitor-gpus" class="card" data-t-label="gpus.live" hidden></section>
   <p id="monitor-totals" class="muted"></p>
   <div id="requests"></div>
 </main>

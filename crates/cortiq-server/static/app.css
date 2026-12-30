@@ -69,7 +69,7 @@ textarea { resize: vertical; }
 .bar.warn i { background: var(--warn); }
 .bar.bad i { background: var(--bad); }
 
-.gpus { display: grid; grid-template-columns: repeat(auto-fit, minmax(245px, 1fr)); gap: 12px; }
+.gpus { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr)); gap: 12px; }
 .gpu-card { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; background: var(--surface); display: grid; gap: 9px; align-content: start; }
 .gpu-card.idle { opacity: .66; background: var(--bg); }
 .gpu-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
@@ -90,6 +90,18 @@ textarea { resize: vertical; }
 .gpu-vram-row { display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .gpu-vram-row b { font-weight: 600; }
 .gpu-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.gpu-bus, .gpu-bus-link, .gpu-rates, .gpu-link-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 12px; }
+.gpu-bus { justify-content: space-between; font-variant-numeric: tabular-nums; font-size: 13px; color: var(--ink-2); }
+.gpu-bus b, .gpu-link-name b { color: var(--ink); font-weight: 600; }
+.gpu-bus-link > *, .gpu-rates span, .gpu-link-name b { white-space: nowrap; }
+.gpu-bus mark { border-radius: 5px; padding: 1px 4px; background: var(--warn-soft); color: var(--warn); }
+.gpu-card .gpu-bus, .gpu-link-row + .gpu-link-row { border-top: 1px solid var(--line); margin-top: 2px; padding-top: 9px; }
+.gpu-card .gpu-bus { font-size: 12px; }
+.gpu-card :is(.gpu-bus-link, .gpu-rates) { width: 100%; justify-content: space-between; }
+.gpu-traffic { color: var(--ink-2); font-size: 12px; margin-top: 10px; }
+.gpu-link-row + .gpu-link-row { margin-top: 9px; }
+.gpu-link-name { flex: 1 1 230px; min-width: 0; display: flex; align-items: baseline; gap: 10px; font-size: 14px; }
+.gpu-link-row .gpu-bus { flex: 2 1 480px; }
 .gpu-picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 8px; }
 .gpu-picks .mask { padding: 8px 11px; }
 .field.wide { grid-column: 1 / -1; }

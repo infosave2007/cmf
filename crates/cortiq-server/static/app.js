@@ -272,10 +272,10 @@ function renderOverview() {
     ? t("tile.running", { n: num(log.running) }) + " · " + t("tile.failed", { n: num(log.totals.failed) })
     : t("tile.running", { n: num(log.running) });
 
-  // A card with memory of its own shows how full it is; Apple's shares the
-  // computer's, and a processor has its threads.
+  // A Metal weight budget is a share of system memory, not dedicated VRAM.
   const counted = d.gpu && d.memory_used_mb !== undefined, limit = d.memory_limit_mb;
-  $("t-device-title").textContent = counted ? t("tile.vram") : t("tile.device");
+  const memoryTitle = cards[0]?.unified_memory ? t("tile.unified") : t("tile.vram");
+  $("t-device-title").textContent = counted ? memoryTitle : t("tile.device");
   $("t-device").textContent = counted ? num(d.memory_used_mb / 1024, 1) : d.gpu ? (multiGpu ? `${activeCount} × ${d.name}` : d.name) : t("device.cpu");
   $("t-device").parentElement.classList.toggle("text", !counted);
   $("t-device-unit").textContent = counted ? t("unit.gb") : "";
@@ -289,6 +289,7 @@ function renderOverview() {
 
   const showGpus = cards.length > 1;
   $("gpus-card").hidden = !showGpus;
+  renderGpuLinks("gpu-link", showGpus ? [] : cards);
   if (showGpus) {
     const modeKey = d.mode === "replica" ? "gpus.modeReplica" : d.mode === "pipeline" ? "gpus.modePipeline" : "gpus.modeSingle";
     const linkKey = d.peer_p2p ? "gpus.linkP2p" : "gpus.linkHost";
@@ -298,7 +299,8 @@ function renderOverview() {
       mode: t(modeKey),
       link: d.mode === "pipeline" ? t(linkKey) : "CUDA",
     });
-    draw("gpus", [lang, cards, m.layers], () => cards.map((c) => renderGpuCard(c, m.layers)));
+    $("gpus-traffic").hidden = !cards.some(hasTraffic);
+    draw("gpus", [lang, online, cards, m.layers], () => cards.map((c) => renderGpuCard(c, m.layers)));
   }
 
   drawChart(done.slice(0, 30).reverse());
@@ -327,6 +329,55 @@ function renderOverview() {
   draw("masks", [lang, masks, info.active_task], () => masks.map((k) =>
     el("button", { type: "button", class: "mask", "aria-pressed": String(k.name === info.active_task), onclick: () => switchMask(k.name) },
       el("b", {}, k.name), el("small", {}, t("masks.off", { n: num(k.sparsity * 100) })))));
+}
+
+// The driver samples PCIe from the GPU's point of view, across all processes.
+// These are not per-request rates. Missing telemetry is different from zero.
+const hasRate = (kb) => Number.isFinite(kb) && kb >= 0;
+const hasTraffic = (c) => online !== false && !c.unified_memory && (hasRate(c.pcie?.rx_kb_s) || hasRate(c.pcie?.tx_kb_s));
+
+function transferRate(kb) {
+  if (kb < 1000) return t("gpus.kbs", { n: num(kb) });
+  const gb = kb >= 1e6, rate = kb / (gb ? 1e6 : 1000);
+  return t(gb ? "gpus.gbs" : "add.rate", { n: num(rate, rate < 10 ? 2 : rate < 100 ? 1 : 0) });
+}
+
+function gpuLink(c) {
+  if (c.unified_memory) return el("div", { class: "gpu-bus" }, t("gpus.unified"));
+  if (!c.pcie || online === false) return null;
+  const { gen, width, max_gen, max_width, rx_kb_s, tx_kb_s } = c.pcie;
+  const max = [max_gen > 0 ? `Gen${num(max_gen)}` : "", max_width > 0 ? `×${num(max_width)}` : ""].filter(Boolean).join(" ");
+  const gt = [0, 2.5, 5, 8, 16, 32, 64, 128][gen];
+  const narrow = width > 0 && width < max_width;
+  const lanes = width > 0 ? `×${num(width)}` : "";
+  if (!(gen > 0 || lanes || max || hasTraffic(c))) return null;
+  const link = el("div", { class: "gpu-bus-link" },
+    el("b", { title: gen > 0 && gen < max_gen ? t("gpus.downshift") : null },
+      "PCIe", gen > 0 ? ` Gen${num(gen)}` : null, lanes ? " " : null,
+      narrow ? el("mark", { title: t("gpus.lanes", { n: num(width), max: num(max_width) }) }, lanes) : lanes),
+    max ? el("span", {}, t("gpus.max", { link: max })) : null,
+    gt ? el("span", {}, t("gpus.signal", { n: num(gt, gt === 2.5 ? 1 : 0) })) : null);
+  const rate = (label, kb) => hasRate(kb) ? el("span", {}, label, " ", el("b", {}, transferRate(kb))) : null;
+  return el("div", { class: "gpu-bus" }, link,
+    hasTraffic(c) ? el("div", { class: "gpu-rates" }, rate("RX", rx_kb_s), rate("TX", tx_kb_s)) : null);
+}
+
+// One compact row per GPU on the API monitor and on a single-card overview.
+// Multi-card overviews put the same readings inside the existing GPU cards.
+function renderGpuLinks(id, cards) {
+  draw(id, [lang, online, cards], () => {
+    const rows = [];
+    for (const card of cards) {
+      const link = gpuLink(card);
+      if (link) rows.push(el("div", { class: "gpu-link-row" },
+        el("div", { class: "gpu-link-name" },
+          el("b", {}, t("gpus.card", { n: num(card.index) })), el("span", { class: "gpu-name", title: card.name }, card.name)),
+        link));
+    }
+    $(id).hidden = !rows.length;
+    if (cards.some(hasTraffic)) rows.push(el("p", { class: "gpu-traffic" }, t("gpus.traffic")));
+    return rows;
+  });
 }
 
 function renderGpuCard(c, totalLayers) {
@@ -381,7 +432,8 @@ function renderGpuCard(c, totalLayers) {
     el("div", { class: "gpu-name", title: subName }, subName),
     layersBox,
     vramBox,
-    metaItems.length ? el("div", { class: "gpu-meta" }, ...metaItems.map((txt) => el("span", {}, txt))) : null);
+    metaItems.length ? el("div", { class: "gpu-meta" }, ...metaItems.map((txt) => el("span", {}, txt))) : null,
+    gpuLink(c));
 }
 
 async function switchMask(task) {
@@ -498,6 +550,7 @@ function requestTable(list, short) {
 }
 
 function renderMonitor() {
+  renderGpuLinks("monitor-gpus", info.device.cards || []);
   for (const b of document.querySelectorAll("[data-filter]")) b.setAttribute("aria-pressed", String(b.dataset.filter === filter));
   const k = log.totals;
   $("monitor-totals").textContent = k.requests
