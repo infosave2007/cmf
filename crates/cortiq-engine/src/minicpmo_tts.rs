@@ -417,7 +417,7 @@ struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
-    fn load(model: &'a CmfModel, seed: u64, capacity: usize) -> Result<Self, String> {
+    fn load(model: &'a CmfModel, seed: u64, capacity: usize, workers: Option<Arc<Pool>>) -> Result<Self, String> {
         let cfg = model
             .header
             .provenance
@@ -476,7 +476,7 @@ impl<'a> Decoder<'a> {
             scale,
             norm,
             layers,
-            workers: Pool::from_env(),
+            workers,
             scratch: Scratch::new(CONTEXT),
             h: vec![0.; D],
             logits: vec![0.; CODES],
@@ -593,7 +593,7 @@ impl<'a> DuplexTts<'a> {
     pub fn new(model: &'a CmfModel, seed: u64) -> Result<Self, String> {
         // Grow on demand rather than reserving 480 MiB for every live caller.
         Ok(Self {
-            decoder: Decoder::load(model, seed, 64)?,
+            decoder: Decoder::load(model, seed, 64, Pool::for_duplex())?,
         })
     }
 
@@ -676,7 +676,7 @@ pub fn generate(
     if n == 0 || max_new_tokens == 0 || max_new_tokens > CONTEXT - n - 1 {
         return Err("MiniCPM-o TTS: expected nonempty text and a speech budget within the 4096-position decoder window".into());
     }
-    Decoder::load(model, seed, n + 1 + max_new_tokens)?.unit(
+    Decoder::load(model, seed, n + 1 + max_new_tokens, Pool::from_env())?.unit(
         text_ids,
         hidden,
         true,
@@ -845,8 +845,8 @@ mod tests {
     fn real_prefix_matches_successive_singletons() {
         let path = std::env::var_os("CMF_MINICPMO_MODEL").expect("CMF_MINICPMO_MODEL");
         let model = CmfModel::open(path).unwrap();
-        let mut single = Decoder::load(&model, 42, 64).unwrap();
-        let mut batch = Decoder::load(&model, 42, 64).unwrap();
+        let mut single = Decoder::load(&model, 42, 64, Pool::from_env()).unwrap();
+        let mut batch = Decoder::load(&model, 42, 64, Pool::from_env()).unwrap();
         let go = || false;
         for (n, end) in [(9, false), (0, false), (PREFIX_ROWS + 2, true)] {
             let ids = (0..n).map(|i| 27 + i as u32).collect::<Vec<_>>();

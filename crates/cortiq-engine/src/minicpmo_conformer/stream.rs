@@ -228,7 +228,7 @@ impl ConformerStream {
         if !(LOOKAHEAD..MAX_CODES).contains(&prompt_tokens.len()) {
             return Err("invalid MiniCPM-o streaming voice prompt length".into());
         }
-        let pool = Pool::from_env();
+        let pool = Pool::for_duplex();
         let enc = Encoder {
             model,
             pool: pool.as_deref(),

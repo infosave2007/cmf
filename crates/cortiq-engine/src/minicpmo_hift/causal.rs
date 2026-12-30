@@ -181,7 +181,7 @@ impl Weights {
             pre: d.conv("conv_pre", MEL, 512, PRE_RIGHT + 1)?,
             stages,
             post: d.conv("conv_post", 64, SPEC, 7)?,
-            pool: Pool::from_env(),
+            pool: Pool::for_duplex(),
         })
     }
 }

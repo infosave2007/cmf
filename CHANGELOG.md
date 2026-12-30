@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- MiniCPM-o live calls: leave space for camera processing and context growth on CUDA cards
+  that stream experts. Share CPU workers across the three audio stages by default and
+  report speech synthesis stalls separately from microphone input delays.
+
 ### Changed
 - NemoChonk on V100: grouped Q4 expert jobs with 1, 2 or 4 token rows skip tail checks on complete tiles. For a single
   row the kernel also skips unused accumulations and warp reductions. On AVX2, two overlapping reads unpack eight Q4TP

@@ -102,7 +102,7 @@ impl AudioStream {
                 return Err("reset the MiniCPM-o audio stream before changing models".into());
             }
         } else {
-            self.pool = Pool::from_env();
+            self.pool = Pool::for_duplex();
             self.model = Some(Arc::downgrade(model));
             self.kv.resize_with(LAYERS, LayerKv::default);
         }

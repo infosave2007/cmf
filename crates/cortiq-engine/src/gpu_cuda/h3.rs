@@ -335,7 +335,8 @@ impl H3State {
     /// Additional device memory needed if a text session later starts an
     /// omni call. The audio encoder uses expanded f32 planes, whereas
     /// Token2wav's mapped f32 projections use the independent NT cache.
-    /// card_free already accounts for any warm entries in either cache.
+    /// The camera needs one resident ViT group and a view's scratch.
+    /// card_free already accounts for warm entries in all three caches.
     pub(super) fn omni_cache_room(&self, model: &CmfModel) -> usize {
         let mut planes = 0usize;
         let mut nt = 0usize;
@@ -360,7 +361,7 @@ impl H3State {
                 }
             }
         }
-        planes + nt
+        planes + nt + vit::omni_room()
     }
 
     fn release(&mut self) {

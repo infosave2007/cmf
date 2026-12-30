@@ -330,10 +330,16 @@ fn run(
             }
             Ok(())
         })();
+        // Signal the actual failure before joining the synthesis workers.
+        // Otherwise capture can overflow while the workers drain, masking
+        // a synthesis or device error as an input problem.
+        if let Err(message) = &listen {
+            let _ = out.blocking_send(Event::Error(message.clone()));
+        }
         drop(tx);
         coder.join().map_err(|_| "Speech token worker stopped")?;
         speaker.join().map_err(|_| "Voice worker stopped")?;
-        listen
+        Ok(())
     })
 }
 
@@ -362,11 +368,11 @@ async fn session(st: Arc<AppState>, mut socket: WebSocket) {
     let (out, mut events) = mpsc::channel(8);
     let worker = tokio::task::spawn_blocking(move || {
         if let Err(err) = run(slot, rx, &out, &gate) {
-            tracing::warn!("duplex session: {err}");
             let _ = out.blocking_send(Event::Error(err));
         }
     });
     if let Err(err) = pump(&mut socket, &guard.0, &input, &mut events).await {
+        tracing::warn!("duplex session: {err}");
         send_error(&mut socket, &err).await;
     }
     drop(guard);

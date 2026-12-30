@@ -2218,6 +2218,22 @@ fn omni_extra(flat: usize, missing: usize) -> usize {
     missing.saturating_sub(flat.saturating_sub(1 << 30))
 }
 
+/// Camera rows accumulate for the whole call. The first GiB of working
+/// space covers a short context; fixed expert slots must leave room for
+/// the mirrors and the two prompt buffers to grow beyond it. As in big(),
+/// scores are f32, probabilities f16, and a pass never splits below 64.
+fn omni_context_growth(rows: usize, per: usize, nh: usize, block: usize, cached: (usize, usize)) -> usize {
+    let scores = |n: usize| {
+        let row = n * nh * 4;
+        row.saturating_mul(block).min(400 << 20).max(row * block.min(64))
+    };
+    let base = scores(WEIGHTS_FIRST_ROWS);
+    let peak = scores(rows);
+    rows.saturating_sub(WEIGHTS_FIRST_ROWS) * per
+        + peak.saturating_sub(base.max(cached.0))
+        + (peak / 2).saturating_sub((base / 2).max(cached.1))
+}
+
 /// What the weights leave on a card short of room (`gpu::tight_card`) for `rows` positions: the K/V mirrors, the decode
 /// attention's scores and partial sums, a prompt chunk's scratch (`TIGHT_CHUNK` rows: a fixed part and its scores) and
 /// 96 MiB the driver rounds up (the mirrors: 84 of Muse Glimmer's) or keeps (it refuses 16 MiB with 65 free: 80 more
@@ -7087,12 +7103,20 @@ fn build(
         let (head_bytes, charge) = head_room(model, st, lm.map(|(gw, _)| gw.idx), q8_head_tc);
         let flat = card_reserve();
         // The first request may be plain text. A later live call shares
-        // its fixed expert slots but still needs room to load AP and TTS.
+        // its fixed expert slots but still needs room for AP, TTS and vision.
         let media = if live_stream.is_none() && crate::minicpmo::is_omni(model) && std::env::var("CMF_HYB_RESERVE_MB").is_err() {
-            let missing = st.h3.omni_cache_room(model);
+            // tight_reserve already prices the context by rows.
+            let growth = if crate::gpu::tight_card() {
+                0
+            } else {
+                let per = plain_mirror_bytes(layers, nkv, hd, false).map_or(0, |m| m.0);
+                let held = |name: &str| st.scratch.get(name).map_or(0, |b| b.bytes);
+                omni_context_growth(crate::gpu::context_cap(model), per, nh, att_rows(), (held("hb_s"), held("hb_p")))
+            };
+            let missing = st.h3.omni_cache_room(model) + growth;
             let extra = omni_extra(flat, missing);
             if extra > 0 {
-                tracing::info!("cuda hybrid: {} MiB of pending omni projections, {} MiB beyond the flat reserve", missing >> 20, extra >> 20);
+                tracing::info!("cuda hybrid: {} MiB for pending omni buffers and context growth, {} MiB beyond the flat reserve", missing >> 20, extra >> 20);
             }
             extra
         } else {
@@ -13923,6 +13947,18 @@ mod tests {
         assert_eq!(omni_extra(1536 * mib, 0), 0);
         assert_eq!(omni_extra(3072 * mib, 1800 * mib), 0);
         assert_eq!(omni_extra(360 * mib, 400 * mib), 400 * mib);
+    }
+
+    #[test]
+    fn expert_stream_leaves_room_for_a_long_omni_call() {
+        // Ten full-attention layers, two KV heads of 256, including mirror slack.
+        let per = 10 * 2 * 256 * 4 * 9 / 8;
+        let mib = 1 << 20;
+        let growth = |rows, cached| omni_context_growth(rows, per, 16, 128, cached);
+        assert_eq!(growth(4096, (0, 0)), 0);
+        assert_eq!(growth(32768, (0, 0)), (540 + 192 + 96) * mib);
+        assert_eq!(growth(32768, (256 * mib, 128 * mib)), 540 * mib);
+        assert_eq!(growth(32768, (0, 128 * mib)), (540 + 192) * mib);
     }
 
     fn lcg(seed: &mut u64) -> u64 {

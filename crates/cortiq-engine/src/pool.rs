@@ -201,6 +201,10 @@ pub(crate) fn grain_for(rows: usize, workers: usize) -> usize {
     balanced.min(rows.div_ceil(workers)).max(1)
 }
 
+fn duplex_workers(available: usize) -> usize {
+    available.div_ceil(3)
+}
+
 impl Pool {
     pub fn new(n_workers: usize) -> Self {
         Self::with_spin(n_workers, spin_budget_from_env())
@@ -452,6 +456,17 @@ impl Pool {
         } else {
             Some(Arc::new(Self::new(n)))
         }
+    }
+
+    /// Capture, speech token decoding and waveform generation run concurrently.
+    /// Giving each its own machine-sized spinning team starves the other two.
+    /// Keep explicit CLI / C API choices, and leave non-streaming calls alone.
+    pub(crate) fn for_duplex() -> Option<Arc<Self>> {
+        if Self::threads_explicit() {
+            return Self::from_env();
+        }
+        let n = duplex_workers(Self::effective_threads());
+        (n > 0).then(|| Arc::new(Self::new(n)))
     }
 
     /// Was the worker count set by hand (C ABI or `CMF_THREADS`)?
@@ -1781,6 +1796,11 @@ impl SendMut {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duplex_shares_the_worker_budget_across_three_stages() {
+        assert_eq!([0, 1, 2, 3, 7, 15, 31].map(super::duplex_workers), [0, 1, 1, 1, 3, 5, 11]);
+    }
+
     /// A persistent worker keeps its own TLS between jobs. An exact caller
     /// scope must therefore ride with the descriptor, and must not leak into
     /// the next unscoped job.

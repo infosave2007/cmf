@@ -282,3 +282,13 @@ test("permission, transport and model errors release devices, clear replies and 
   assert.equal($("call-error").textContent, "busy");
   assert.ok(env.context.closed && env.ws.closed && env.streams[0].track.stopped);
 });
+
+test("speech and capture backlogs have distinct localized retry messages", async () => {
+  for (const [stage, key] of [["Speech synthesis", "speechLag"], ["Audio processing", "inputLag"]]) {
+    const { $, begin, message } = page();
+    await begin();
+    message("error", { message: stage + " fell behind real time" });
+    assert.equal($("call-error").textContent, locales.en["live." + key]);
+    assert.equal($("call-start").hidden, false);
+  }
+});

@@ -17,14 +17,15 @@ pub use live::LiveVision;
 
 const SCALE: usize = 448;
 const PATCH: usize = 14;
+pub(crate) const MAX_VIEW_PATCHES: usize = 4096;
 const DEFAULT_SLICES: usize = 9;
 const VIEWS_PER_BATCH: usize = 16;
 const PIXELS: usize = 3 * PATCH * PATCH;
 const SIDE: usize = 980 / PATCH;
-const D: usize = 1152;
+pub(crate) const D: usize = 1152;
 const HEADS: usize = 16;
-const HD: usize = D / HEADS;
-const INTER: usize = 4304;
+pub(crate) const HD: usize = D / HEADS;
+pub(crate) const INTER: usize = 4304;
 const TEXT: usize = 2048;
 const EPS: f64 = 1e-6;
 
@@ -75,7 +76,7 @@ fn size(width: usize, height: usize) -> Result<(usize, usize), String> {
     let h = multiple(h as usize, PATCH * 4);
     // Rounding the short side up to 56 can explode the token budget for
     // pathological aspect ratios. Bound attention before allocating pixels.
-    if w / PATCH > 4096 / (h / PATCH) {
+    if w / PATCH > MAX_VIEW_PATCHES / (h / PATCH) {
         return Err("MiniCPM-o: too many patches for one view (extreme aspect ratio)".into());
     }
     Ok((w, h))
@@ -314,6 +315,17 @@ impl Norm {
 // across batches. The 27 transformer layers still use the resident kernel.
 fn small_card() -> bool {
     crate::gpu::enabled_here() && crate::gpu::vram_budget() <= (12u64 << 30)
+}
+
+/// The CUDA expert arena must leave this many layers resident beside one view.
+pub(crate) fn resident_group() -> usize {
+    if !crate::gpu::enabled_here() || std::env::var("CMF_VIT_RESIDENT").as_deref() == Ok("0") {
+        0
+    } else if small_card() {
+        2
+    } else {
+        4
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -581,17 +593,10 @@ fn stage(
     // The resident backends cache a single tower; Metal may alias the host
     // allocations. Never reuse a cache key after dropping a group of weights.
     static NEXT: AtomicU64 = AtomicU64::new(0xc550_0000_0000_0000);
-    let device =
-        crate::gpu::enabled_here() && std::env::var("CMF_VIT_RESIDENT").as_deref() != Ok("0");
     // ~58 MiB of f32 weights per resident layer; all activations stay
     // one view wide on the card, independent of the video batch size.
-    let group = if !device {
-        1
-    } else if small_card() {
-        2
-    } else {
-        4
-    };
+    let resident = resident_group();
+    let group = resident.max(1);
     for first in (start..end).step_by(group) {
         let range = first..end.min(first + group);
         let loaded;
@@ -608,7 +613,7 @@ fn stage(
         for v in views.iter_mut() {
             let n = v.h * v.w;
             // No RoPE in this SigLIP tower: use the resident kernel's identity rotation.
-            let done = device
+            let done = resident != 0
                 && crate::gpu::vit_encode(
                     &crate::gpu::VitArgs {
                         key,
