@@ -536,6 +536,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn speech_uses_the_last_start_marker_and_matching_hidden_rows() {
+        let ids = [17, 9, 12, 9, 31, 32];
+        let states: Vec<_> = (0..ids.len()).flat_map(|i| vec![i as f32; 2048]).collect();
+        let (words, hidden) = speech_region(&ids, &states, 9).unwrap();
+        assert_eq!(words, [31, 32]);
+        assert_eq!(hidden, &states[4 * 2048..]);
+        assert_eq!(
+            speech_region(&ids, &states, 99),
+            Some((&ids[..], &states[..]))
+        );
+        assert!(speech_region(&ids, &states, 32).is_none());
+        assert!(speech_region(&ids, &states[1..], 9).is_none());
+    }
+
+    #[test]
     fn mobile_image_bounds_before_decode() {
         use base64::Engine;
         for (mime, format) in [("jpeg", image::ImageFormat::Jpeg), ("png", image::ImageFormat::Png)] {
@@ -685,6 +700,21 @@ pub fn waveform(
     Ok(pcm)
 }
 
+// OpenBMB cap_simplex selects the last TTS BOS across prompt + generation.
+// The prompt's BOS has no captured state. A generated BOS does, so trim
+// both slices at the same position, without decoding or retokenizing text.
+fn speech_region<'a>(
+    words: &'a [u32],
+    hidden: &'a [f32],
+    bos: u32,
+) -> Option<(&'a [u32], &'a [f32])> {
+    if hidden.len() != words.len().checked_mul(2048)? {
+        return None;
+    }
+    let start = words.iter().rposition(|&id| id == bos).map_or(0, |i| i + 1);
+    (start < words.len()).then(|| (&words[start..], &hidden[start * 2048..]))
+}
+
 /// Generate a direct answer once. The same forward supplies its semantic
 /// condition; no second pass through the language decoder.
 pub fn speak(
@@ -700,9 +730,13 @@ pub fn speak(
         .clone()
         .filter(|m| can_speak(m))
         .ok_or("MiniCPM-o: missing voice pack")?;
-    if ids.is_empty() || ids.last().copied() != pipeline.tokenizer.token_to_id("<|tts_bos|>") {
+    let Some(bos) = pipeline
+        .tokenizer
+        .token_to_id("<|tts_bos|>")
+        .filter(|id| ids.last() == Some(id))
+    else {
         return Err("MiniCPM-o: missing speech start marker".into());
-    }
+    };
     pipeline.speech_states = Some(Vec::new());
     let result = pipeline.generate_from_embeds(ids, rows, max_tokens.min(4095), mask, None);
     let hidden = pipeline.speech_states.take().unwrap_or_default();
@@ -711,19 +745,16 @@ pub fn speak(
     let Some((last, words)) = text.split_last() else {
         return Err("MiniCPM-o: empty spoken answer".into());
     };
-    if !pipeline.tokenizer.is_eos(*last) || words.is_empty() || hidden.len() != words.len() * 2048 {
+    let Some((words, hidden)) =
+        speech_region(words, &hidden, bos).filter(|_| pipeline.tokenizer.is_eos(*last))
+    else {
         return Err(
             "MiniCPM-o: incomplete speech turn; request a shorter answer or increase --max-tokens"
                 .into(),
         );
-    }
-    let codes = crate::minicpmo_tts::generate(
-        &model,
-        words,
-        &hidden,
-        (4095 - words.len()).min(2048),
-        seed,
-    )?;
+    };
+    let codes =
+        crate::minicpmo_tts::generate(&model, words, hidden, (4095 - words.len()).min(2048), seed)?;
     let pcm = waveform(&model, &codes, seed.wrapping_add(1))?;
     Ok((
         pipeline.tokenizer.decode(words),
