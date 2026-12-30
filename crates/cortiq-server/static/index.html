@@ -89,6 +89,11 @@
     <div class="chat-bar">
       <div><h1 id="chat-title" data-t="nav.chat">Chat</h1><span id="chat-model" class="muted"></span></div>
       <div class="actions">
+        <button id="chat-live" class="btn get" type="button" hidden aria-haspopup="dialog" aria-controls="call">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M2 8v4M6 5v10M10 2v16M14 6v8M18 8v4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <span data-t="live.title">Live conversation</span>
+        </button>
+        <label id="chat-spoken-row" class="check" hidden data-t-title="chat.spokenHelp"><input id="chat-spoken" type="checkbox" autocomplete="off" aria-describedby="chat-spoken-help"><span data-t="chat.spoken">Voice replies</span><span class="sr" id="chat-spoken-help" data-t="chat.spokenHelp"></span></label>
         <button id="chat-settings" class="btn" type="button" aria-expanded="false" aria-controls="chat-panel" data-t="chat.settings">Settings</button>
         <button id="chat-save" class="btn" type="button" data-t="chat.save">Save</button>
         <button id="chat-new" class="btn" type="button" data-t="chat.new">New chat</button>
@@ -323,6 +328,29 @@
   </div>
 </main>
 
+<dialog id="call" class="window" aria-labelledby="call-title" aria-describedby="call-help">
+  <div class="card-head">
+    <h2 id="call-title" data-t="live.title">Live conversation</h2>
+    <button id="call-close" class="btn" type="button" data-t="auto.close" data-close>Close</button>
+    <button id="call-stop" class="btn bad" type="button" data-t="live.stop" hidden>End conversation</button>
+  </div>
+  <p id="call-help" class="muted" data-t="live.privacy"></p>
+  <div id="call-panel" hidden>
+    <div class="call-sound">
+      <span id="call-state" role="status"></span>
+      <meter id="call-level" min="0" max="1" value="0" data-t-label="live.level"></meter>
+    </div>
+    <video id="call-preview" playsinline muted hidden data-t-label="live.preview"></video>
+    <div id="call-lines" role="log" tabindex="0" data-t-label="live.lines"></div>
+  </div>
+  <p id="call-error" role="alert" hidden></p>
+  <div class="actions">
+    <button id="call-start" class="btn primary" type="button" data-t="live.start">Start with microphone</button>
+    <button id="call-cut" class="btn primary" type="button" data-t="live.interrupt" hidden>Interrupt</button>
+    <button id="call-camera" class="btn" type="button" hidden aria-pressed="false" data-t="live.camera">Camera</button>
+  </div>
+</dialog>
+
 <dialog id="zoom" class="zoom" data-t-label="make.zoom"><img id="zoom-image" alt="" data-close><div id="zoom-foot" class="foot"></div></dialog>
 
 <dialog id="cut" class="window" aria-labelledby="cut-title">
@@ -359,6 +387,7 @@
 <script src="/assets/viewers.js"></script>
 <script src="/assets/cutout.js"></script>
 <script src="/assets/studio.js"></script>
+<script src="/assets/live.js"></script>
 <script src="/assets/app.js"></script>
 </body>
 </html>

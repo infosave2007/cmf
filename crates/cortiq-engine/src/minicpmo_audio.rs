@@ -1,4 +1,4 @@
-//! MiniCPM-o 5.5 non-streaming audio input, for the original apm.* and
+//! MiniCPM-o 5.5 offline and duplex audio input, for the original apm.* and
 //! audio_projection_layer.* tensors. A clip goes through Whisper-medium,
 //! not the text decoder of an ASR model. Its projected frames replace just
 //! the `<unk>` tokens inside the audio delimiters in the language prompt.
@@ -17,6 +17,9 @@ use crate::{
 use cortiq_core::{CmfModel, TensorDtype};
 use rustfft::{FftPlanner, num_complex::Complex};
 use std::sync::{Arc, OnceLock};
+
+mod stream;
+pub use stream::AudioStream;
 
 const SR: usize = 16_000;
 const SEGMENT: usize = 30 * SR;
@@ -84,40 +87,64 @@ fn filters() -> Vec<Vec<(usize, f32)>> {
         .collect()
 }
 
-/// `[valid mel frame, mel bin]`. Whisper pads the *wave* to 30 s before
-/// centred, reflect-padded STFT. Keep even the last overlapping windows
-/// for the dynamic floor before trimming by the sample attention mask.
-fn log_mel(pcm: &[f32]) -> Vec<f32> {
-    debug_assert!(!pcm.is_empty() && pcm.len() <= SEGMENT);
+// Raw log-power before floor selection. Offline Whisper reflects at the
+// padded 30 s boundary; live Whisper reflects at the end of the window.
+fn log_power(pcm: &[f32], samples: usize, frames: std::ops::Range<usize>) -> Vec<f32> {
+    debug_assert!(samples >= FFT && samples >= pcm.len() && frames.end <= samples / HOP);
     let fft = FftPlanner::<f32>::new().plan_fft_forward(FFT);
     let mut scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
     let mut buf = [Complex::default(); FFT];
     let angle = (std::f64::consts::TAU / FFT as f64) as f32;
     let window: [f32; FFT] = std::array::from_fn(|i| 0.5 - 0.5 * (angle * i as f32).cos());
     let filters = filters();
-    // Remaining windows are all zero. The last (3001st) STFT frame is discarded.
-    let frames = (pcm.len() + FFT / 2).div_ceil(HOP).min(SEGMENT / HOP);
-    let mut mel = Vec::with_capacity(frames * MELS);
-    let mut peak = -10.0f32;
-    for t in 0..frames {
+    let mut mel = Vec::with_capacity(frames.len() * MELS);
+    for t in frames {
         for i in 0..FFT {
             let j = (t * HOP + i).abs_diff(FFT / 2);
-            let j = if j < SEGMENT { j } else { 2 * SEGMENT - 2 - j };
+            let j = if j < samples { j } else { 2 * samples - 2 - j };
             buf[i] = Complex::new(pcm.get(j).copied().unwrap_or(0.0) * window[i], 0.0);
         }
         fft.process_with_scratch(&mut buf, &mut scratch);
         for band in &filters {
             let power: f32 = band.iter().map(|&(k, w)| w * buf[k].norm_sqr()).sum();
-            let v = power.max(1e-10).log10();
-            peak = peak.max(v);
-            mel.push(v);
+            mel.push(power.max(1e-10).log10());
         }
     }
-    mel.truncate(pcm.len().div_ceil(HOP) * MELS);
-    for v in &mut mel {
-        *v = (v.max(peak - 8.0) + 4.0) * 0.25;
-    }
     mel
+}
+
+fn peak(values: &[f32]) -> f32 {
+    values.iter().copied().fold(-10.0, f32::max)
+}
+
+fn normalize(mel: &mut [f32], floor: f32) {
+    for v in mel {
+        *v = (v.max(floor) + 4.0) * 0.25;
+    }
+}
+
+/// `[valid mel frame, mel bin]`. Whisper pads the *wave* to 30 s before
+/// centred, reflect-padded STFT. Keep even the last overlapping windows
+/// for the dynamic floor before trimming by the sample attention mask.
+fn log_mel(pcm: &[f32]) -> Vec<f32> {
+    debug_assert!(!pcm.is_empty() && pcm.len() <= SEGMENT);
+    // Remaining windows are all zero. The last (3001st) STFT frame is discarded.
+    let frames = (pcm.len() + FFT / 2).div_ceil(HOP).min(SEGMENT / HOP);
+    let mut mel = log_power(pcm, SEGMENT, 0..frames);
+    let floor = peak(&mel) - 8.0;
+    mel.truncate(pcm.len().div_ceil(HOP) * MELS);
+    normalize(&mut mel, floor);
+    mel
+}
+
+// The published APM compares *post*-CNN key indices with *pre*-CNN
+// mel length. Thus valid queries can attend to padded frames, but never
+// past the end of their one-second chunk. Keep that prefix of the shared
+// batch width, including its exact parity for conv2's right padding.
+fn padded_mel_frames(frames: usize, batch_frames: usize) -> usize {
+    debug_assert!(frames <= batch_frames && batch_frames <= SEGMENT / HOP);
+    let keys = frames.div_ceil(2).next_multiple_of(CHUNK).min(frames);
+    batch_frames.min(2 * keys)
 }
 
 // Keep the checkpoint's [output, channel, tap] order. The temporal
@@ -138,30 +165,74 @@ fn patches(x: &[f32], channels: usize, stride: usize) -> Vec<f32> {
     out
 }
 
+fn extend_head(panel: &mut Vec<f32>, src: &[f32], head: usize) {
+    panel.reserve(src.len() / HEADS);
+    for row in src.chunks_exact(D) {
+        panel.extend_from_slice(&row[head * HD..(head + 1) * HD]);
+    }
+}
+
+// Streaming K/V stay head-major so a new unit neither reprojects nor
+// transposes the preceding units. Offline calls need no persistent panels.
+#[derive(Default)]
+struct LayerKv {
+    heads: [(Vec<f32>, Vec<f32>); HEADS],
+}
+
+impl LayerKv {
+    fn clear(&mut self) {
+        for (k, v) in &mut self.heads {
+            k.clear();
+            v.clear();
+        }
+    }
+}
+
 /// Each query can see all earlier chunks and its entire current chunk.
 /// Compute only these score rectangles; scratch per head is at most 50x1500.
-fn attention(q: &[f32], k: &[f32], v: &[f32], pool: Option<&Pool>) -> Vec<f32> {
+fn attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    pool: Option<&Pool>,
+    mut cache: Option<&mut LayerKv>,
+) -> Vec<f32> {
     let n = q.len() / D;
+    if let Some(cache) = cache.as_deref_mut() {
+        for (h, (keys, values)) in cache.heads.iter_mut().enumerate() {
+            extend_head(keys, k, h);
+            extend_head(values, v, h);
+        }
+    }
+    let cache = cache.as_deref();
     let heads: [OnceLock<Vec<f32>>; HEADS] = std::array::from_fn(|_| OnceLock::new());
     let run = |a: usize, b: usize| {
         for h in a..b {
             let gather = |src: &[f32]| {
-                let mut panel = Vec::with_capacity(n * HD);
-                for row in src.chunks_exact(D) {
-                    panel.extend_from_slice(&row[h * HD..(h + 1) * HD]);
-                }
+                let mut panel = Vec::new();
+                extend_head(&mut panel, src, h);
                 panel
             };
-            let (mut q, k, v) = (gather(q), gather(k), gather(v));
+            let mut q = gather(q);
+            let local;
+            let (k, v) = if let Some(cache) = cache {
+                &cache.heads[h]
+            } else {
+                local = (gather(k), gather(v));
+                &local
+            };
+            let past = k.len() / HD - n;
+            debug_assert_eq!(past % CHUNK, 0);
             q.iter_mut().for_each(|x| *x *= 0.125); // 1 / sqrt(64)
-            let mut scores = vec![0.0; CHUNK.min(n) * n];
+            let mut scores = vec![0.0; CHUNK.min(n) * (past + n)];
             let mut y = vec![0.0; n * HD];
             for start in (0..n).step_by(CHUNK) {
-                let keys = (start + CHUNK).min(n);
-                let rows = keys - start;
+                let end = (start + CHUNK).min(n);
+                let keys = past + end;
+                let rows = end - start;
                 let s = &mut scores[..rows * keys];
                 gemm_nt(
-                    &q[start * HD..keys * HD],
+                    &q[start * HD..end * HD],
                     &k[..keys * HD],
                     s,
                     rows,
@@ -175,7 +246,7 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], pool: Option<&Pool>) -> Vec<f32> {
                 gemm_nn(
                     s,
                     &v[..keys * HD],
-                    &mut y[start * HD..keys * HD],
+                    &mut y[start * HD..end * HD],
                     rows,
                     HD,
                     keys,
@@ -296,11 +367,17 @@ impl Encoder<'_> {
         Ok(y)
     }
 
-    fn layer(&self, i: usize, x: &mut [f32]) -> Result<(), String> {
+    fn layer(&self, i: usize, x: &mut [f32], cache: Option<&mut LayerKv>) -> Result<(), String> {
         let p = format!("apm.layers.{i}");
         let a = self.norm(&format!("{p}.self_attn_layer_norm"), x)?;
         let project = |which: &str| self.linear(&format!("{p}.self_attn.{which}_proj"), &a, D, D);
-        let y = attention(&project("q")?, &project("k")?, &project("v")?, self.pool);
+        let y = attention(
+            &project("q")?,
+            &project("k")?,
+            &project("v")?,
+            self.pool,
+            cache,
+        );
         add(
             x,
             &self.linear(&format!("{p}.self_attn.out_proj"), &y, D, D)?,
@@ -312,31 +389,29 @@ impl Encoder<'_> {
         Ok(())
     }
 
-    fn segment(&self, pcm: &[f32], padded: bool, out: &mut Vec<f32>) -> Result<(), String> {
+    fn segment(&self, pcm: &[f32], batch_frames: usize, out: &mut Vec<f32>) -> Result<(), String> {
         let tokens = token_count(pcm.len());
         if tokens == 0 {
             return Ok(()); // sub-token remainder after a complete 30 s segment
         }
         let mut mel = log_mel(pcm);
-        if padded && pcm.len() < SEGMENT {
-            // Upstream batches the final segment with complete 30 s segments.
-            // Its key padding mask compares post-CNN indices to *mel* length.
-            // Only the last visible chunk's prefix can affect retained rows.
-            let frames = mel.len() / MELS;
-            let keys = frames.div_ceil(2).next_multiple_of(CHUNK).min(frames);
-            mel.resize(2 * keys * MELS, 0.0);
-        }
+        let width = padded_mel_frames(mel.len() / MELS, batch_frames);
+        mel.resize(width * MELS, 0.0);
         let conv = self.conv("apm.conv1", &mel, MELS, 1)?;
         let mut x = self.conv("apm.conv2", &conv, D, 2)?;
         let pos = self.tensor("apm.embed_positions.weight", &[SEGMENT / (2 * HOP), D])?;
         let len = x.len();
         add(&mut x, &pos[..len]);
         for i in 0..LAYERS {
-            self.layer(i, &mut x)?;
+            self.layer(i, &mut x, None)?;
         }
         // Projection is frame-local. Don't project the padding or an
         // incomplete final pool window; ReLU must precede temporal averaging.
-        let x = self.norm("apm.layer_norm", &x[..tokens * POOL * D])?;
+        self.project(&x[..tokens * POOL * D], out)
+    }
+
+    fn project(&self, x: &[f32], out: &mut Vec<f32>) -> Result<(), String> {
+        let x = self.norm("apm.layer_norm", x)?;
         let mut h = self.linear("audio_projection_layer.linear1", &x, D, OUT)?;
         h.iter_mut().for_each(|a| *a = a.max(0.0));
         let features = self.linear("audio_projection_layer.linear2", &h, OUT, OUT)?;
@@ -348,7 +423,22 @@ impl Encoder<'_> {
 /// Encode one non-streaming mono clip (16 kHz, normalised float samples).
 /// Output is row-major `[token_count(pcm.len()), 2048]`, without delimiter rows.
 pub fn encode(model: &Arc<CmfModel>, pcm: &[f32]) -> Result<Vec<f32>, String> {
+    encode_in_batch(model, pcm, pcm.len())
+}
+
+/// Encode one clip as part of an offline audio batch. `max_samples` is
+/// the longest original clip in the prompt (including any reference voice).
+/// Clips share only the zero-padding width, never attention or pooling.
+pub fn encode_in_batch(
+    model: &Arc<CmfModel>,
+    pcm: &[f32],
+    max_samples: usize,
+) -> Result<Vec<f32>, String> {
     let n = checked_count(pcm.len())?;
+    if max_samples < pcm.len() {
+        return Err("MiniCPM-o batch maximum is shorter than the current audio clip".into());
+    }
+    let batch_frames = max_samples.min(SEGMENT).div_ceil(HOP);
     if !pcm.iter().all(|sample| sample.is_finite()) {
         return Err("MiniCPM-o audio contains non-finite samples".into());
     }
@@ -359,7 +449,7 @@ pub fn encode(model: &Arc<CmfModel>, pcm: &[f32]) -> Result<Vec<f32>, String> {
     };
     let mut rows = Vec::with_capacity(n * OUT);
     for chunk in pcm.chunks(SEGMENT) {
-        enc.segment(chunk, pcm.len() > SEGMENT, &mut rows)?;
+        enc.segment(chunk, batch_frames, &mut rows)?;
     }
     if rows.len() != n * OUT || !rows.iter().all(|v| v.is_finite()) {
         return Err("invalid MiniCPM-o audio embeddings".into());
@@ -439,13 +529,49 @@ mod tests {
     }
 
     #[test]
+    fn mixed_length_audio_preserves_visible_keys_and_conv_padding() {
+        for (frames, batch, width) in [
+            (128, 128, 128), // 12 tokens, 64 keys when sent alone
+            (128, 169, 169), // same tokens, 85 keys with an odd-length companion
+            (128, 600, 200), // 100 keys: next second is invisible
+            (9, 3000, 18),   // key count capped by original mel length
+            (99, 99, 99),
+            (99, 100, 100), // same key count, different last conv2 input
+            (3000, 3000, 3000),
+        ] {
+            assert_eq!(padded_mel_frames(frames, batch), width);
+            // One channel with nonzero bias exposes the difference between
+            // zeros before conv1 and padding after it. Compare against doing
+            // both convolutions over the entire padded batch.
+            let convolve = |len: usize| {
+                let mut x = vec![0.0; len];
+                x[..frames].fill(1.0);
+                for stride in [1, 2] {
+                    x = patches(&x, 1, stride)
+                        .chunks_exact(3)
+                        .map(|row| row.iter().sum::<f32>() + 1.0)
+                        .collect();
+                }
+                x
+            };
+            let short = convolve(width);
+            let full = convolve(batch);
+            for q in 0..frames.div_ceil(2) {
+                let chunk_end = (q / CHUNK + 1) * CHUNK;
+                let visible = chunk_end.min(frames).min(full.len());
+                assert_eq!(&short[..chunk_end.min(short.len())], &full[..visible]);
+            }
+        }
+    }
+
+    #[test]
     fn attention_is_bidirectional_within_each_second_only() {
         let n = CHUNK + 1;
         let q = vec![0.0; n * D];
         let v: Vec<f32> = (0..n * D)
             .map(|i| ((i / D) + (i % D) / HD) as f32)
             .collect();
-        let y = attention(&q, &q, &v, None);
+        let y = attention(&q, &q, &v, None, None);
         for t in [0, 49, 50] {
             for h in 0..HEADS {
                 let mean = if t == 50 { 25.0 } else { 24.5 };
@@ -462,7 +588,7 @@ mod tests {
         q[0] = 8.0;
         k[D] = 3.0f32.ln();
         v[D] = 2.0;
-        let y = attention(&q, &k, &v, Some(&Pool::new(2)));
+        let y = attention(&q, &k, &v, Some(&Pool::new(2)), None);
         assert!((y[0] - 1.5).abs() < 1e-5);
         assert!((y[D] - 1.0).abs() < 1e-5);
         assert_eq!(y[HD], 0.0);
@@ -473,9 +599,18 @@ mod tests {
     #[test]
     #[ignore = "needs a full MiniCPM-o CMF and reference embeddings"]
     fn ap_reference() {
-        let dir = std::path::PathBuf::from(
-            std::env::var_os("CMF_MINICPMO_AUDIO_REF").expect("CMF_MINICPMO_AUDIO_REF"),
-        );
+        reference("CMF_MINICPMO_AUDIO_REF", false);
+    }
+
+    /// Generate fixtures with scripts/minicpmo/stream_audio_reference.py.
+    #[test]
+    #[ignore = "needs a full MiniCPM-o CMF and streaming reference embeddings"]
+    fn stream_reference() {
+        reference("CMF_MINICPMO_STREAM_AUDIO_REF", true);
+    }
+
+    fn reference(env: &str, streaming: bool) {
+        let dir = std::path::PathBuf::from(std::env::var_os(env).expect(env));
         let read = |name: &str| -> Vec<f32> {
             let bytes = std::fs::read(dir.join(name)).unwrap();
             assert_eq!(bytes.len() % 4, 0, "{name}: incomplete last value");
@@ -517,11 +652,45 @@ mod tests {
             );
         };
         let pcm = read("pcm.f32");
-        let mel: Vec<f32> = pcm.chunks(SEGMENT).flat_map(log_mel).collect();
-        compare("mel.f32", &mel, MELS, 0.002);
         let path = std::env::var_os("CMF_MINICPMO_MODEL").expect("CMF_MINICPMO_MODEL");
         let model = Arc::new(CmfModel::open(path).unwrap());
-        let rows = crate::gpu::cpu_scope(|| encode(&model, &pcm)).unwrap();
+        if streaming {
+            assert!(pcm.len() >= 2 * SR && pcm.len() % SR == 0);
+            let mut frontend = stream::Mel::default();
+            let mel: Vec<_> = pcm.chunks(SR).flat_map(|p| frontend.push(p)).collect();
+            compare("mel.f32", &mel, MELS, 0.002);
+            let mut stream = AudioStream::default();
+            let mut rows = Vec::new();
+            for chunk in pcm.chunks(SR) {
+                assert!(stream.encode_unit(&model, &chunk[..SR - 1]).is_err());
+                let unit = stream.encode_unit(&model, chunk).unwrap();
+                assert_eq!(unit.len(), 10 * OUT);
+                rows.extend(unit);
+            }
+            compare("embeddings.f32", &rows, OUT, 0.01);
+            stream.reset();
+            let first = stream.encode_unit(&model, &pcm[..SR]).unwrap();
+            let error = first
+                .iter()
+                .zip(&rows)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(error < 1e-4, "previous session leaked: {error}");
+            return;
+        }
+        let mel: Vec<f32> = pcm.chunks(SEGMENT).flat_map(log_mel).collect();
+        compare("mel.f32", &mel, MELS, 0.002);
+        let rows = encode(&model, &pcm).unwrap();
         compare("embeddings.f32", &rows, OUT, 0.01);
+        assert!(encode_in_batch(&model, &pcm, pcm.len() - 1).is_err());
+        if dir.join("meta.json").is_file() {
+            let meta: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.join("meta.json")).unwrap()).unwrap();
+            if let Some(max) = meta.get("batch_max_samples") {
+                let max = usize::try_from(max.as_u64().unwrap()).unwrap();
+                let rows = encode_in_batch(&model, &pcm, max).unwrap();
+                compare("batch_embeddings.f32", &rows, OUT, 0.01);
+            }
+        }
     }
 }

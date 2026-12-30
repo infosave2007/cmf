@@ -1375,6 +1375,33 @@ fn message_to_json(message: &ChatMessage) -> serde_json::Value {
     object
 }
 
+/// The 5.5 template accepts one leading system message. Responses clients
+/// can send both instructions and developer content. Join the prefix only,
+/// preserving each typed part (including a reference recording) in order.
+fn minicpmo_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    let prefix = messages.iter()
+        .take_while(|m| matches!(m.role.as_str(), "system" | "developer"))
+        .count();
+    let mut result = Vec::with_capacity(messages.len());
+    if prefix != 0 {
+        let mut parts = Vec::new();
+        for m in &messages[..prefix] {
+            match &m.content {
+                Some(MessageContent::Blocks(blocks)) => {
+                    parts.extend(blocks.iter().map(|b| serde_json::json!(b)));
+                }
+                Some(MessageContent::Text(text)) => {
+                    parts.push(serde_json::json!({"type": "text", "text": text}));
+                }
+                None => {}
+            }
+        }
+        result.push(serde_json::json!({"role": "system", "content": parts}));
+    }
+    result.extend(messages[prefix..].iter().map(message_to_json));
+    result
+}
+
 fn request_messages_json(
     messages: &[ChatMessage],
     parse_dsv41_images: bool,
@@ -1823,11 +1850,15 @@ async fn prepare_chat_for_output(
     } else {
         None
     };
-    let omni_messages = if cortiq_engine::minicpmo::is_omni(state.runtime.model()) {
-        let messages: Vec<_> = req.messages.iter().map(message_to_json).collect();
-        (speech || cortiq_engine::minicpmo::has_media(&messages)).then_some(messages)
+    let (omni_messages, omni_text) = if cortiq_engine::minicpmo::is_omni(state.runtime.model()) {
+        let messages = minicpmo_messages(&req.messages);
+        if speech || cortiq_engine::minicpmo::has_media(&messages) {
+            (Some(messages), None)
+        } else {
+            (None, Some(messages))
+        }
     } else {
-        None
+        (None, None)
     };
     // A SenseNova-Loop file with image parts in the request.
     let sn_messages = if cortiq_engine::sensenova::has_vision(state.runtime.model()) {
@@ -2242,7 +2273,10 @@ async fn prepare_chat_for_output(
         (prepared.token_ids, None)
     } else {
         let prompt_ids = {
-            let mut msgs: Vec<serde_json::Value> = if minimax_m3 {
+            let omni = omni_text.is_some();
+            let mut msgs: Vec<serde_json::Value> = if let Some(messages) = omni_text {
+                messages
+            } else if minimax_m3 {
                 match minimax_m3_messages(&req.messages) {
                     Ok(messages) => messages,
                     Err(error) => bail_prep!(error_response(StatusCode::BAD_REQUEST, error)),
@@ -2302,7 +2336,7 @@ async fn prepare_chat_for_output(
             // the directive Qwen4-35B-A3B dated the French Revolution to
             // 1989, and without it to 1789.
             eprintln!("[serve] thinking={:?}", req.thinking());
-            if !minimax_m3 && req.thinking() == Some(false) && req.effective_tools().is_none() && !state.tokenizer.template_says_thinking_off() {
+            if !omni && !minimax_m3 && req.thinking() == Some(false) && req.effective_tools().is_none() && !state.tokenizer.template_says_thinking_off() {
                 let has_system = msgs.iter().any(|m| m["role"] == "system");
                 let directive = "Answer directly and concisely. Do NOT reason, think step-by-step, or explain your process. Output ONLY the final answer.";
                 if has_system {
@@ -3965,6 +3999,27 @@ pub(crate) fn effective_max_tokens(state: &AppState, requested: Option<u32>) -> 
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn minicpmo_merges_only_leading_instructions_without_losing_audio() {
+        let messages: Vec<ChatMessage> = serde_json::from_value(serde_json::json!([
+            {"role":"system", "content":"Start"},
+            {"role":"developer", "content":[
+                {"type":"input_audio", "input_audio":{"format":"wav","data":"AA=="}},
+                {"type":"text","text":"Next"}
+            ]},
+            {"role":"user","content":"Hi"},
+            {"role":"system","content":"Later"}
+        ])).unwrap();
+        let m = minicpmo_messages(&messages);
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[0]["role"], "system");
+        assert_eq!(m[0]["content"][0]["text"], "Start");
+        assert_eq!(m[0]["content"][1]["input_audio"]["data"], "AA==");
+        assert_eq!(m[0]["content"][2]["text"], "Next");
+        assert_eq!(m[1]["role"], "user");
+        assert_eq!(m[2]["content"], "Later");
+    }
 
     #[test]
     fn chat_speech_is_explicit_and_preserves_request_fields() {

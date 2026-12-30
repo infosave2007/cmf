@@ -22,6 +22,10 @@ ASSETS = {
         623466603,
         "15ccff24256ff61537c7f8b51e025116b83405f3fb017b54b008fc97da115446"
     ],
+    "assets/token2wav_causal_vocoder/hift.pt": [
+        83224239,
+        "70997e384cb034fa9a33c875f357e4f3809defb46116fabed8ae31d57e9a02ec"
+    ],
     "assets/token2wav_causal_vocoder/hift_original.pt": [
         83390254,
         "3386cc880324d4e98e05987b99107f49e40ed925b8ecc87c1f4939432d429879"
@@ -86,7 +90,8 @@ def prepare(root):
         data = {"token2wav.voice." + key: value.contiguous() for key, value in
                 dict(pcm=pcm, codes=codes, speaker=speaker, mel=mel).items()}
         print("Voice:", {k: tuple(v.shape) for k, v in data.items()}, flush=True)
-        for name, file in (("flow", "flow.pt"), ("hift", "hift_original.pt")):
+        for name, file in (("flow", "flow.pt"), ("hift", "hift_original.pt"),
+                           ("hift_causal", "hift.pt")):
             tensors = torch.load(base / file, map_location="cpu", weights_only=True)
             for key, value in tensors.items():
                 key = key.removeprefix("generator.")

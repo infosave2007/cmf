@@ -1,10 +1,13 @@
-//! MiniCPM-o 5.5 non-streaming mel-to-speech decoder (24 kHz).
+//! MiniCPM-o 5.5 mel-to-speech decoders (24 kHz).
 //!
-//! Architecture: the original Step-Audio2 / FlashCosyVoice HiFTGenerator
-//! (Alibaba, Apache-2.0), NOT the causal generator from config.yaml. The
+//! `decode` uses the original Step-Audio2 / FlashCosyVoice HiFTGenerator
+//! (Alibaba, Apache-2.0). `CausalHiFT` uses the distinct CV3 weights. The
 //! model takes frame-major 80-bin mel features. Internal signals are
 //! channel-major, including the 9 + 9 real and imaginary source channels.
-//! Excitation noise uses cortiq's seeded normal generator, not torch's RNG.
+//! Offline excitation noise uses cortiq's seeded normal generator.
+
+mod causal;
+pub use causal::CausalHiFT;
 
 use crate::audiovae::Snake;
 use crate::gigaam::ops::gemm_nn;
@@ -33,7 +36,7 @@ impl Decoder<'_> {
         let t = self
             .model
             .tensor(name)
-            .ok_or_else(|| format!("missing original HiFT tensor {name}"))?;
+            .ok_or_else(|| format!("missing HiFT tensor {name}"))?;
         if t.dtype != TensorDtype::F32
             || t.shape != shape
             || self.model.entry_bytes(t).len() != 4 * shape.iter().product::<usize>()
@@ -53,10 +56,14 @@ impl Decoder<'_> {
 
     // PyTorch's weight_norm(dim=0) is per output channel for Conv1d,
     // but per INPUT channel for ConvTranspose1d. Both use storage axis 0.
-    fn kernel(&self, p: &str, shape: [usize; 3]) -> Result<Vec<f32>, String> {
+    fn kernel_parts(
+        &self,
+        p: &str,
+        shape: [usize; 3],
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), String> {
         let direct = format!("{p}.weight");
         if self.model.tensor(&direct).is_some() {
-            return self.tensor(&direct, &shape);
+            return Ok((self.tensor(&direct, &shape)?, None));
         }
         let (g, v) = if self.model.tensor(&format!("{p}.weight_g")).is_some() {
             (format!("{p}.weight_g"), format!("{p}.weight_v"))
@@ -67,8 +74,14 @@ impl Decoder<'_> {
             )
         };
         let gain = self.tensor(&g, &[shape[0], 1, 1])?;
-        let mut w = self.tensor(&v, &shape)?;
-        normalize(&mut w, &gain).map_err(|e| format!("{p}: {e}"))?;
+        Ok((self.tensor(&v, &shape)?, Some(gain)))
+    }
+
+    fn kernel(&self, p: &str, shape: [usize; 3]) -> Result<Vec<f32>, String> {
+        let (mut w, gain) = self.kernel_parts(p, shape)?;
+        if let Some(gain) = gain {
+            normalize(&mut w, &gain).map_err(|e| format!("{p}: {e}"))?;
+        }
         Ok(w)
     }
 
@@ -242,13 +255,24 @@ struct Conv {
 
 impl Conv {
     fn run(&self, x: &[f32], stride: usize, dilation: usize, pool: Option<&Pool>) -> Vec<f32> {
-        let (ic, oc, k) = (self.ic, self.oc, self.k);
-        let n = x.len() / ic;
         let pad = if stride == 1 {
-            dilation * (k - 1) / 2
+            dilation * (self.k - 1) / 2
         } else {
             stride / 2
         };
+        self.run_padded(x, stride, dilation, pad, pool)
+    }
+
+    fn run_padded(
+        &self,
+        x: &[f32],
+        stride: usize,
+        dilation: usize,
+        pad: usize,
+        pool: Option<&Pool>,
+    ) -> Vec<f32> {
+        let (ic, oc, k) = (self.ic, self.oc, self.k);
+        let n = x.len() / ic;
         let m = (n + 2 * pad - dilation * (k - 1) - 1) / stride + 1;
         let mut out = vec![0.; oc * m];
         // Most of HiFT is same-length dilated convolution. The device

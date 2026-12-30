@@ -1,9 +1,9 @@
-//! MiniCPM-o 5.5 Token2wav: non-streaming speech codes → DiT conditioning.
+//! MiniCPM-o 5.5 Token2wav: speech codes → DiT conditioning.
 //!
 //! Implements the CosyVoice2 CausalMaskedDiffWithXvec encoder and
 //! UpsampleConformerEncoderV2 geometry from the checkpoint's flow.yaml.
-//! Unlike the cached streaming path, keep *all* prompt codes, right-pad
-//! lookahead, and allow attention to both sides of the whole utterance.
+//! Offline encoding sees the entire utterance. ConformerStream uses separate
+//! token- and mel-rate caches and the real three-code lookahead.
 
 use crate::{
     attention::softmax_row,
@@ -16,6 +16,9 @@ use std::{
     borrow::Cow,
     sync::{Arc, OnceLock},
 };
+
+mod stream;
+pub use stream::ConformerStream;
 
 const D: usize = 512;
 const HEADS: usize = 8;
@@ -65,26 +68,28 @@ fn patches(x: &[f32], channels: usize, kernel: usize, left: usize, repeat: usize
     rows
 }
 
-/// For queries a..b only T + (b-a) - 1 relative positions are needed.
+/// For queries a..b only keys + (b-a) - 1 relative positions are needed.
 /// Tile the two products to avoid materialising a T × (2T-1) shift buffer.
 fn attend_head(q: &[f32], k: &[f32], v: &[f32], p: &[f32], u: &[f32], r: &[f32]) -> Vec<f32> {
     let n = q.len() / HD;
+    let keys = k.len() / HD;
+    debug_assert!(keys >= n && p.len() >= (keys + n - 1) * HD);
     let tile = n.min(TILE);
     let mut y = vec![0.0; n * HD];
     let mut qu = vec![0.0; tile * HD];
     let mut qr = vec![0.0; tile * HD];
-    let mut ac = vec![0.0; tile * n];
-    let mut bd = vec![0.0; tile * (n + tile - 1)];
+    let mut ac = vec![0.0; tile * keys];
+    let mut bd = vec![0.0; tile * (keys + tile - 1)];
     for a in (0..n).step_by(TILE) {
         let b = (a + TILE).min(n);
         let rows = b - a;
-        let span = n + rows - 1;
+        let span = keys + rows - 1;
         for (i, &x) in q[a * HD..b * HD].iter().enumerate() {
             qu[i] = x + u[i % HD];
             qr[i] = x + r[i % HD];
         }
-        let scores = &mut ac[..rows * n];
-        gemm_nt(&qu[..rows * HD], k, scores, rows, n, HD, None);
+        let scores = &mut ac[..rows * keys];
+        gemm_nt(&qu[..rows * HD], k, scores, rows, keys, HD, None);
         let pos = &p[(n - b) * HD..(n - b + span) * HD];
         gemm_nt(
             &qr[..rows * HD],
@@ -95,15 +100,16 @@ fn attend_head(q: &[f32], k: &[f32], v: &[f32], p: &[f32], u: &[f32], r: &[f32])
             HD,
             None,
         );
-        for (i, row) in scores.chunks_exact_mut(n).enumerate() {
-            // rel_shift: global (query, key) reads P[T-1-query+key].
+        for (i, row) in scores.chunks_exact_mut(keys).enumerate() {
+            // With a cached prefix the relative table is centred on keys-1,
+            // but ESPnet's rel_shift reads P[queries-1-query+key].
             let offset = i * span + rows - 1 - i;
-            for (s, &bias) in row.iter_mut().zip(&bd[offset..offset + n]) {
+            for (s, &bias) in row.iter_mut().zip(&bd[offset..offset + keys]) {
                 *s = (*s + bias) * 0.125;
             }
             softmax_row(row);
         }
-        gemm_nn(scores, v, &mut y[a * HD..b * HD], rows, HD, n, None);
+        gemm_nn(scores, v, &mut y[a * HD..b * HD], rows, HD, keys, None);
     }
     y
 }
@@ -203,16 +209,24 @@ impl Encoder<'_> {
         Ok(y)
     }
 
-    fn attention(&self, name: &str, x: &[f32], pe: &[f32]) -> Result<Vec<f32>, String> {
+    fn attention(
+        &self,
+        name: &str,
+        x: &[f32],
+        pe: &[f32],
+        cache: Option<&mut stream::Layer>,
+    ) -> Result<Vec<f32>, String> {
         let linear = |which: &str, input: &[f32]| {
             self.project(&format!("{name}.linear_{which}"), input, &[D, D])
         };
-        let (q, k, v, p) = (
-            linear("q", x)?,
-            linear("k", x)?,
-            linear("v", x)?,
-            linear("pos", pe)?,
-        );
+        let (q, k, v) = (linear("q", x)?, linear("k", x)?, linear("v", x)?);
+        let projected;
+        let (k, v, p) = if let Some(cache) = cache {
+            cache.append(&k, &v, || linear("pos", pe))?
+        } else {
+            projected = linear("pos", pe)?;
+            (&k[..], &v[..], &projected[..])
+        };
         let u = self.tensor(&format!("{name}.pos_bias_u"), &[HEADS, HD])?;
         let r = self.tensor(&format!("{name}.pos_bias_v"), &[HEADS, HD])?;
         let heads: [OnceLock<Vec<f32>>; HEADS] = std::array::from_fn(|_| OnceLock::new());
@@ -229,9 +243,9 @@ impl Encoder<'_> {
                 heads[h].get_or_init(|| {
                     attend_head(
                         &gather(&q),
-                        &gather(&k),
-                        &gather(&v),
-                        &gather(&p),
+                        &gather(k),
+                        &gather(v),
+                        &gather(p),
                         &u[range.clone()],
                         &r[range.clone()],
                     )
@@ -252,35 +266,51 @@ impl Encoder<'_> {
         linear("out", &y)
     }
 
+    fn block(
+        &self,
+        prefix: &str,
+        x: &mut [f32],
+        pe: &[f32],
+        cache: Option<&mut stream::Layer>,
+    ) -> Result<(), String> {
+        // The block norms use 1e-12; the subsampling and final norms use 1e-5.
+        let a = self.norm(&format!("{prefix}.norm_mha"), x, 1e-12)?;
+        add(
+            x,
+            &self.attention(&format!("{prefix}.self_attn"), &a, pe, cache)?,
+        );
+        let b = self.norm(&format!("{prefix}.norm_ff"), x, 1e-12)?;
+        let mut h = self.project(&format!("{prefix}.feed_forward.w_1"), &b, &[FF, D])?;
+        crate::dory::silu_rows_plain(&mut h);
+        add(
+            x,
+            &self.project(&format!("{prefix}.feed_forward.w_2"), &h, &[D, FF])?,
+        );
+        Ok(())
+    }
+
     fn stack(&self, name: &str, depth: usize, x: &mut [f32]) -> Result<(), String> {
         let pe = positions(x.len() / D);
         for layer in 0..depth {
-            let prefix = format!("{name}.{layer}");
-            // The block norms use 1e-12; the subsampling and final norms use 1e-5.
-            let a = self.norm(&format!("{prefix}.norm_mha"), x, 1e-12)?;
-            add(x, &self.attention(&format!("{prefix}.self_attn"), &a, &pe)?);
-            let b = self.norm(&format!("{prefix}.norm_ff"), x, 1e-12)?;
-            let mut h = self.project(&format!("{prefix}.feed_forward.w_1"), &b, &[FF, D])?;
-            crate::dory::silu_rows_plain(&mut h);
-            add(
-                x,
-                &self.project(&format!("{prefix}.feed_forward.w_2"), &h, &[D, FF])?,
-            );
+            self.block(&format!("{name}.{layer}"), x, &pe, None)?;
         }
         Ok(())
     }
 
-    fn speech(&self, prompt: &[u32], tokens: &[u32]) -> Result<Vec<f32>, String> {
+    fn codes(&self, prompt: &[u32], tokens: &[u32]) -> Result<Vec<f32>, String> {
         let table = self.tensor("input_embedding.weight", &[VOCAB, D])?;
         let mut x = Vec::with_capacity((prompt.len() + tokens.len()) * D);
         for &id in prompt.iter().chain(tokens) {
             let i = id as usize * D;
             x.extend_from_slice(&table[i..i + D]);
         }
-        let mut x = self.embed("encoder.embed", &x)?;
+        self.embed("encoder.embed", &x)
+    }
+
+    fn ahead(&self, x: &[f32], rows: usize) -> Result<Vec<f32>, String> {
         let mut ahead = self.project(
             "encoder.pre_lookahead_layer.conv1",
-            &patches(&x, D, 4, 0, 1),
+            &patches(x, D, 4, 0, 1)[..rows * D * 4],
             &[D, D, 4],
         )?;
         for v in &mut ahead {
@@ -288,6 +318,12 @@ impl Encoder<'_> {
                 *v *= 0.01;
             }
         }
+        Ok(ahead)
+    }
+
+    fn speech(&self, prompt: &[u32], tokens: &[u32]) -> Result<Vec<f32>, String> {
+        let mut x = self.codes(prompt, tokens)?;
+        let ahead = self.ahead(&x, x.len() / D)?;
         add(
             &mut x,
             &self.project(

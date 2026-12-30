@@ -20,6 +20,8 @@ pub mod clover;
 pub mod masked;
 #[path = "pipeline_speech.rs"]
 pub mod speech;
+#[path = "minicpmo_duplex.rs"]
+pub mod duplex;
 use crate::kv_cache::KvCache;
 use crate::linear_core::{
     GdnCfg, GdnWeights, ShortConvCfg, ShortConvWeights, VmfPhaseCfg, VmfPhaseWeights, gdn_forward,
@@ -7391,6 +7393,22 @@ impl Pipeline {
     /// enter `PrefillIn::Hidden`, so a device graph must not re-embed them.
     /// Token-only KV reuse is disabled both into and out of this request.
     pub fn generate_from_embeds(
+        &mut self,
+        input_ids: &[u32],
+        prompt_rows: &[f32],
+        max_tokens: usize,
+        task_mask: Option<&TaskMask>,
+        on_token: Option<TokenCallback>,
+    ) -> Result<GenerateResult, String> {
+        // The rotary table belongs to exactly one embedded prompt. A failed
+        // shape check, an unsupported execution mode or an early cancellation
+        // must not leave it on a server slot for the next text request.
+        let result = self.generate_embedded_inner(input_ids, prompt_rows, max_tokens, task_mask, on_token);
+        self.prompt_mrope = None;
+        result
+    }
+
+    fn generate_embedded_inner(
         &mut self,
         input_ids: &[u32],
         prompt_rows: &[f32],
@@ -17758,6 +17776,13 @@ impl Pipeline {
                     return Err("batched prefix prefill failed after admission".into());
                 }
                 crate::gpu::BatchGraphOutcome::Declined => {
+                    // A streaming hybrid cannot continue on a stale host GDN
+                    // state. KV readback alone does not restore its recurrence.
+                    if pos > 0 && self.speech_states.is_some() && self.gdn_cfg.is_some()
+                        && (0..self.num_layers).any(|i| crate::gpu::graph_state_resident(self.graph_kv_id, i))
+                    {
+                        return Err("MiniCPM-o speech: cannot move an active device sequence to CPU".into());
+                    }
                     // Rows an earlier chunk left on the device only.
                     #[cfg(feature = "gpu")]
                     self.pull_lagging_host_kv(0, self.num_layers, pos);
@@ -20638,10 +20663,21 @@ impl Pipeline {
         upto_excl: usize,
     ) -> Option<Result<Vec<f32>, ()>> {
         crate::gpu::graph_kv16_note(self.graph_kv_id, self.kv16_allowed());
-        // SenseNova-Loop: MRoPE prompt rows rotate on the host; the graph's
-        // mHC kernels take two streams only, and a graph must not enter an
-        // mHC range midway (its streams would be the host's).
-        if self.prompt_mrope.is_some()
+        // A live canvas does not get shifted at the end of the prompt.
+        // Apply its actual coordinate also on each single-token CUDA step.
+        // Other MRoPE stacks retain their existing host-only token path.
+        #[cfg(feature = "cuda")]
+        let _live_rope = if let Some(pos) = self.prompt_mrope.as_deref() {
+            if steps != 1 || !crate::gpu::cuda_active() || self.speech_states.is_none()
+                || !self.model.as_deref().is_some_and(crate::minicpmo::is_omni)
+            {
+                return None;
+            }
+            Some(crate::gpu_cuda::batch_mrope(pos, self.mrope_sections?, &[position])?)
+        } else {
+            None
+        };
+        if (self.prompt_mrope.is_some() && !cfg!(feature = "cuda"))
             || self.mhc.as_deref().is_some_and(|m| {
                 from < self.num_layers && m.on(self.phys_layer(from)) && !m.enters(self.phys_layer(from))
             })
@@ -25685,6 +25721,12 @@ impl Pipeline {
             // a refusal is about the weights and will never change —
             // remember it instead of walking every layer again next
             // token.
+            if declined && self.speech_states.is_some() && self.gdn_cfg.is_some()
+                && (0..self.num_layers).any(|i| crate::gpu::graph_state_resident(self.graph_kv_id, i))
+            {
+                self.graph_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                return vec![0.; self.hidden_size];
+            }
             if declined && !self.o1_active() && self.attn_softcap == 0.0 {
                 self.mark_graph_refused();
             }
@@ -31985,7 +32027,9 @@ mod tests {
         assert!(p.kv_history.is_empty());
         let mut bad = rows;
         bad[0] = f32::NAN;
+        p.prompt_mrope = Some(vec![[0; 3]; a.len()]);
         assert!(p.generate_from_embeds(&a, &bad, 1, None, None).is_err());
+        assert!(p.prompt_mrope.is_none());
     }
 
     fn f32_bits(v: &[f32]) -> Vec<u32> {

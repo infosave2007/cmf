@@ -116,6 +116,7 @@ pub mod minicpmo_conformer;
 pub mod minicpmo_flow;
 pub mod minicpmo_hift;
 pub mod minicpmo_vision;
+mod minicpmo_video;
 pub mod onevision2;
 pub mod mm_ab;
 pub mod h3imagegen;

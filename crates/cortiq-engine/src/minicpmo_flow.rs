@@ -1,4 +1,4 @@
-//! MiniCPM-o 5.5 Token2wav: non-streaming conditional flow matching.
+//! MiniCPM-o 5.5 Token2wav: offline and incremental conditional flow matching.
 //!
 //! The two classifier-free guidance lanes share GEMMs and time embeddings,
 //! but not attention or convolution history. Frames are contiguous [time, 80]
@@ -14,6 +14,9 @@ use crate::{
 };
 use cortiq_core::{CmfModel, types::TensorDtype};
 use std::{borrow::Cow, sync::Arc};
+
+mod stream;
+pub use stream::FlowStream;
 
 const MEL: usize = 80;
 const D: usize = 512;
@@ -183,19 +186,46 @@ fn attention(qkv: &[f32], out: &mut [f32], n: usize, pool: Option<&Pool>) {
 }
 
 // Match PyTorch's [out, in, tap] layout without repacking the CMF weights.
-// Left padding is reset independently at the start of each guidance lane.
-fn causal_windows(x: &[f32], out: &mut [f32], n: usize, pool: Option<&Pool>) {
-    let zero = [0.; D];
+// Each lane has two independent left taps. Streaming caches the input of
+// each convolution (before conv1 and after norm + Mish for conv2).
+fn causal_windows(
+    x: &[f32],
+    out: &mut [f32],
+    n: usize,
+    pool: Option<&Pool>,
+    history: Option<&mut [f32]>,
+) {
+    let zero = [0.; 4 * D];
+    let past = history.as_deref().unwrap_or(&zero);
     par_rows(pool, out, 3 * D, &|r, row| {
         let p = r * D;
         let t = r % n;
-        let a = if t >= 2 { &x[p - 2 * D..p - D] } else { &zero };
-        let b = if t >= 1 { &x[p - D..p] } else { &zero };
+        let left = &past[(r / n) * 2 * D..];
+        let a = if t >= 2 {
+            &x[p - 2 * D..p - D]
+        } else {
+            &left[t * D..(t + 1) * D]
+        };
+        let b = if t >= 1 {
+            &x[p - D..p]
+        } else {
+            &left[D..2 * D]
+        };
         let c = &x[p..p + D];
         for (i, taps) in row.chunks_exact_mut(3).enumerate() {
             taps.copy_from_slice(&[a[i], b[i], c[i]]);
         }
     });
+    if let Some(cache) = history {
+        for (prev, lane) in cache.chunks_exact_mut(2 * D).zip(x.chunks_exact(n * D)) {
+            if n == 1 {
+                prev.copy_within(D.., 0);
+                prev[D..].copy_from_slice(lane);
+            } else {
+                prev.copy_from_slice(&lane[(n - 2) * D..]);
+            }
+        }
+    }
 }
 
 fn mish(x: f32) -> f32 {
@@ -254,7 +284,14 @@ impl<'a> Block<'a> {
         })
     }
 
-    fn forward(&self, h: &mut [f32], step: usize, tmp: &mut Scratch, pool: Option<&Pool>) {
+    fn forward(
+        &self,
+        h: &mut [f32],
+        step: usize,
+        tmp: &mut Scratch,
+        pool: Option<&Pool>,
+        history: Option<(&mut stream::BlockCache, &mut stream::AttentionScratch)>,
+    ) {
         let Scratch { a, b, wide } = tmp;
         let len = h.len();
         let n = len / (2 * D);
@@ -272,17 +309,24 @@ impl<'a> Block<'a> {
         to_heads(normed, &mut qkv[len..2 * len], n, pool);
         self.v.apply(a, b, pool);
         to_heads(b, &mut qkv[2 * len..], n, pool);
-        attention(qkv, a, n, pool);
+        let (cnn1, cnn2) = if let Some((cache, work)) = history {
+            cache.attend(qkv, a, n, pool, work);
+            let (c1, c2) = cache.convolutions();
+            (Some(c1), Some(c2))
+        } else {
+            attention(qkv, a, n, pool);
+            (None, None)
+        };
         self.proj.apply(a, b, pool);
         residual(h, att, b, pool);
 
         modulate(h, conv, a, pool);
         let windows = &mut wide[..3 * len];
-        causal_windows(a, windows, n, pool);
+        causal_windows(a, windows, n, pool, cnn1);
         self.conv1.apply(windows, b, pool);
         self.conv_norm.norm(b, a, pool);
         par_map(pool, a, &mish);
-        causal_windows(a, windows, n, pool);
+        causal_windows(a, windows, n, pool, cnn2);
         self.conv2.apply(windows, b, pool);
         residual(h, conv, b, pool);
 
@@ -381,55 +425,111 @@ fn solve(
     mu: &[f32],
     spk: &[f32],
     prompt: &[f32],
-    mut x: Vec<f32>,
+    x: Vec<f32>,
 ) -> Result<Vec<f32>, String> {
-    let workers = Pool::from_env();
-    let pool = workers.as_deref();
-    let times = time_embeddings(model, pool)?;
-    let input = Linear::load(model, "in_proj", &[D, 4 * MEL])?;
-    let blocks = (0..BLOCKS)
-        .map(|i| Block::load(model, i, &times, pool))
-        .collect::<Result<Vec<_>, _>>()?;
-    let final_ada = modulation(model, "final_layer", &times, 2 * D, pool)?;
-    let output = Linear::load(model, "final_layer.linear", &[MEL, D])?;
-
-    let len = 2 * (mu.len() / MEL) * D;
-    let mut h = vec![0.; len];
-    let mut tmp = Scratch {
-        a: vec![0.; len],
-        b: vec![0.; len],
-        wide: vec![0.; 4 * len],
-    };
-    let mut features = conditioning(mu, spk, prompt);
-    let mut velocity = vec![0.; 2 * mu.len()];
-    for step in 0..STEPS {
-        for lane in features.chunks_exact_mut(4 * x.len()) {
-            for (row, frame) in lane.chunks_exact_mut(4 * MEL).zip(x.chunks_exact(MEL)) {
-                row[..MEL].copy_from_slice(frame);
-            }
-        }
-        input.apply(&features, &mut h, pool);
-        for block in &blocks {
-            block.forward(&mut h, step, &mut tmp, pool);
-        }
-        modulate(
-            &h,
-            &final_ada[step * 2 * D..(step + 1) * 2 * D],
-            &mut tmp.a,
-            pool,
-        );
-        output.apply(&tmp.a, &mut velocity, pool);
-        euler_step(&mut x, &velocity, time(step + 1) - time(step));
-        if !x.iter().all(|v| v.is_finite()) {
-            return Err(format!(
-                "MiniCPM-o flow: non-finite mel at Euler step {}",
-                step + 1
-            ));
-        }
-    }
-    // Prompt frames participate in the entire ODE, including self-attention.
+    let solver = Solver::load(model, &|| false)?;
+    let mut x = solver.run(mu, spk, prompt, x, None, &|| false)?;
+    // Offline prompt frames participate in the full ODE before slicing.
     x.drain(..prompt.len());
     Ok(x)
+}
+
+fn check_interrupt(cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    if cancelled() {
+        Err("MiniCPM-o flow: interrupted".into())
+    } else {
+        Ok(())
+    }
+}
+
+// All chunks share mapped projections, timestep modulation and workers.
+struct Solver<'a> {
+    workers: Option<Arc<Pool>>,
+    input: Linear<'a>,
+    blocks: Vec<Block<'a>>,
+    final_ada: Vec<f32>,
+    output: Linear<'a>,
+}
+
+impl<'a> Solver<'a> {
+    fn load(model: &'a CmfModel, cancelled: &dyn Fn() -> bool) -> Result<Self, String> {
+        check_interrupt(cancelled)?;
+        let workers = Pool::from_env();
+        let pool = workers.as_deref();
+        let times = time_embeddings(model, pool)?;
+        let input = Linear::load(model, "in_proj", &[D, 4 * MEL])?;
+        let blocks = (0..BLOCKS)
+            .map(|i| {
+                check_interrupt(cancelled)?;
+                Block::load(model, i, &times, pool)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let final_ada = modulation(model, "final_layer", &times, 2 * D, pool)?;
+        let output = Linear::load(model, "final_layer.linear", &[MEL, D])?;
+        Ok(Self {
+            workers,
+            input,
+            blocks,
+            final_ada,
+            output,
+        })
+    }
+
+    fn run(
+        &self,
+        mu: &[f32],
+        spk: &[f32],
+        prompt: &[f32],
+        mut x: Vec<f32>,
+        mut cache: Option<&mut [stream::BlockCache]>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<f32>, String> {
+        let pool = self.workers.as_deref();
+        let mut attn_work = stream::AttentionScratch::default();
+
+        let len = 2 * (mu.len() / MEL) * D;
+        let mut h = vec![0.; len];
+        let mut tmp = Scratch {
+            a: vec![0.; len],
+            b: vec![0.; len],
+            wide: vec![0.; 4 * len],
+        };
+        let mut features = conditioning(mu, spk, prompt);
+        let mut velocity = vec![0.; 2 * mu.len()];
+        for step in 0..STEPS {
+            check_interrupt(cancelled)?;
+            for lane in features.chunks_exact_mut(4 * x.len()) {
+                for (row, frame) in lane.chunks_exact_mut(4 * MEL).zip(x.chunks_exact(MEL)) {
+                    row[..MEL].copy_from_slice(frame);
+                }
+            }
+            self.input.apply(&features, &mut h, pool);
+            for (i, block) in self.blocks.iter().enumerate() {
+                check_interrupt(cancelled)?;
+                let history = match cache.as_deref_mut() {
+                    Some(entries) => Some((&mut entries[step * BLOCKS + i], &mut attn_work)),
+                    None => None,
+                };
+                block.forward(&mut h, step, &mut tmp, pool, history);
+            }
+            modulate(
+                &h,
+                &self.final_ada[step * 2 * D..(step + 1) * 2 * D],
+                &mut tmp.a,
+                pool,
+            );
+            self.output.apply(&tmp.a, &mut velocity, pool);
+            euler_step(&mut x, &velocity, time(step + 1) - time(step));
+            if !x.iter().all(|v| v.is_finite()) {
+                return Err(format!(
+                    "MiniCPM-o flow: non-finite mel at Euler step {}",
+                    step + 1
+                ));
+            }
+        }
+        check_interrupt(cancelled)?;
+        Ok(x)
+    }
 }
 
 #[cfg(test)]
@@ -463,7 +563,7 @@ mod tests {
     fn causal_windows_respect_kernel_order_and_lane_boundary() {
         let x = (0..6 * D).map(|i| (i + 1) as f32).collect::<Vec<_>>();
         let mut out = vec![f32::NAN; x.len() * 3];
-        causal_windows(&x, &mut out, 3, None);
+        causal_windows(&x, &mut out, 3, None, None);
         for c in [0, 13, D - 1] {
             let taps = |i: usize| {
                 let p = (i * D + c) * 3;

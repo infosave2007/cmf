@@ -32,10 +32,11 @@ pub fn has_media(messages: &[Value]) -> bool {
 
 enum Input {
     Image(Value),
-    Audio(Value),
-    Voice,
+    Audio(usize, Value),
+    Pcm(usize, Vec<f32>),
+    AudioSpan(usize),
+    VideoFrame,
     Video(Vec<crate::media::RgbFrame>),
-    Encoded(vision::EncodedImage),
 }
 
 // Do not give remote clients file or network access via a URL or a nested
@@ -51,7 +52,11 @@ fn source(v: &Value, local: bool) -> Result<Value, String> {
             .or(v["url"].as_str())
             .or(v["path"].as_str())
             .ok_or("MiniCPM-o: missing media source")?;
-        if !local && !s.starts_with("data:") {
+        if !local
+            && !s
+                .split_once(',')
+                .is_some_and(|(head, _)| head.starts_with("data:") && head.ends_with(";base64"))
+        {
             return Err(
                 "MiniCPM-o server accepts inline media only (data: URL or base64 data)".into(),
             );
@@ -63,7 +68,8 @@ fn source(v: &Value, local: bool) -> Result<Value, String> {
 
 fn inputs(messages: &mut [Value], local: bool, fps: Option<f64>) -> Result<Vec<Input>, String> {
     let mut inputs = vec![];
-    for msg in messages {
+    for (i, msg) in messages.iter_mut().enumerate() {
+        let turn = if msg["role"] == "system" { 0 } else { i + 1 };
         let Some(parts) = msg["content"].as_array_mut() else {
             continue;
         };
@@ -77,21 +83,28 @@ fn inputs(messages: &mut [Value], local: bool, fps: Option<f64>) -> Result<Vec<I
                     out.push(json!({"type":"image"}));
                 }
                 Some("audio" | "audio_url" | "input_audio") => {
-                    inputs.push(Input::Audio(source(get(&["input_audio","audio_url","audio"]),local)?));
+                    inputs.push(Input::Audio(turn,source(get(&["input_audio","audio_url","audio"]),local)?));
                     out.push(json!({"type":"audio"}));
                 }
                 Some("video" | "video_url") if local => {
                     let s = source(get(&["video","video_url"]),true)?;
                     let path = s["url"].as_str().ok_or("MiniCPM-o video needs a local path")?;
                     if fps.is_some_and(|f| !f.is_finite() || f<=0.) { return Err("MiniCPM-o: invalid frame rate".into()); }
-                    let video = crate::egemma2_vision::decode_video(std::path::Path::new(path), fps, &Default::default())?;
-                    if video.frames.is_empty() {return Err("MiniCPM-o: empty video".into());}
-                    out.extend(video.frames.iter().map(|_|json!({"type":"image"})));
+                    let video = crate::minicpmo_video::decode(std::path::Path::new(path),fps)?;
+                    if video.frames.is_empty() || video.frames.len()!=video.pcm.len() {return Err("MiniCPM-o: invalid video".into());}
                     inputs.push(Input::Video(video.frames));
+                    for track in video.pcm {
+                        inputs.push(Input::VideoFrame);
+                        out.push(json!({"type":"image"}));
+                        if let Some(pcm)=track {
+                            inputs.push(Input::Pcm(turn,pcm));
+                            out.push(json!({"type":"audio"}));
+                        }
+                    }
                 }
                 _ => return Err("MiniCPM-o: expected text, image_url or input_audio; send video as ordered frames".into()),
             }
-            if inputs.len() > 128 {
+            if inputs.len() > 256 {
                 return Err("MiniCPM-o: too many media parts".into());
             }
         }
@@ -100,18 +113,91 @@ fn inputs(messages: &mut [Value], local: bool, fps: Option<f64>) -> Result<Vec<I
     Ok(inputs)
 }
 
-struct Canvas {
-    start: usize, // index of <image>, not the image id
-    thumb: (usize, usize),
-    tiles: Option<(usize, usize, usize, usize)>, // cols, rows, height, width
+// Never pass an HTTP client's bytes to an external demuxer. The HTTP API
+// supports inline WAV, whereas local CLI files can use optional FFmpeg.
+fn inline_wav(src: &Value, remaining: usize) -> Result<Vec<f32>, String> {
+    let bytes = crate::media::load_image_bytes(src).map_err(|e| e.replace("image", "audio"))?;
+    let wav = crate::mimo_audio::decode_wav(&bytes)?;
+    if !(8000..=384000).contains(&wav.sample_rate) || wav.channels.len() > 8 {
+        return Err("MiniCPM-o: expected 8–384 kHz WAV with at most eight channels".into());
+    }
+    let samples = (wav.frames() as u64 * 16000).div_ceil(wav.sample_rate as u64);
+    if samples > 3600 * 16000 || audio::token_count(samples as usize) > remaining {
+        return Err("MiniCPM-o: audio exceeds duration or context limit".into());
+    }
+    Ok(crate::egemma2_audio::to_mono_16k(&wav))
+}
+
+// Merge clips from one message before Whisper, keeping one span per clip.
+// The source consumes APM rows as a single stream; fractional pooling
+// windows may leave a trailing row without a placeholder.
+fn audio_turns(inputs: &mut [Input], limit: usize, local: bool) -> Result<Vec<Vec<f32>>, String> {
+    let mut turns: Vec<Vec<f32>> = Vec::new();
+    let mut last = None;
+    let mut total = 0;
+    for input in inputs {
+        let (turn, mut pcm) = match input {
+            Input::Audio(turn, src) if local => {
+                (*turn, crate::egemma2_audio::load_audio_source(src)?)
+            }
+            Input::Audio(turn, src) => (*turn, inline_wav(src, limit - total)?),
+            Input::Pcm(turn, samples) => (*turn, std::mem::take(samples)),
+            _ => continue,
+        };
+        let n = audio::token_count(pcm.len());
+        total += n;
+        if n == 0 || total >= limit {
+            return Err("MiniCPM-o: audio too short or exceeds available context".into());
+        }
+        *input = Input::AudioSpan(pcm.len());
+        if last == Some(turn) {
+            turns.last_mut().unwrap().append(&mut pcm);
+        } else {
+            turns.push(pcm);
+        }
+        last = Some(turn);
+    }
+    Ok(turns)
+}
+
+pub(crate) struct Canvas {
+    pub(crate) start: usize, // index of <image>, not the image id
+    pub(crate) thumb: (usize, usize),
+    pub(crate) tiles: Option<(usize, usize, usize, usize)>, // cols, rows, height, width
 }
 
 fn positions(n: usize, images: &[Canvas]) -> Result<Vec<[i64; 3]>, String> {
+    let (mut out, pos) = append_positions(0, n, images)?;
+    // A single translation works for an offline prompt only. Live sessions
+    // keep both physical KV length and the original logical canvas cursor.
+    for p in &mut out {
+        for v in p {
+            *v += n as i64 - pos;
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn append_positions(
+    mut pos: i64,
+    n: usize,
+    images: &[Canvas],
+) -> Result<(Vec<[i64; 3]>, i64), String> {
     let mut out = Vec::with_capacity(n);
-    let mut pos = 0i64;
     let lin = |i: usize, len: usize, target: usize| {
-        (i as f64 * (target - 1) as f64 / len.saturating_sub(1).max(1) as f64).round_ties_even()
-            as i64
+        // torch.linspace uses f32 and works from both ends. The last
+        // bit affects half-way coordinates on very wide canvases.
+        if len <= 1 {
+            return 0;
+        }
+        let end = (target - 1) as f32;
+        let step = end / (len - 1) as f32;
+        let x = if i < len / 2 {
+            step * i as f32
+        } else {
+            end - step * (len - 1 - i) as f32
+        };
+        x.round_ties_even() as i64
     };
     for im in images {
         if im.start < out.len() || im.start >= n {
@@ -164,14 +250,7 @@ fn positions(n: usize, images: &[Canvas]) -> Result<Vec<[i64; 3]>, String> {
         out.push([pos; 3]);
         pos += 1;
     }
-    // Match the ordinary decode position. A shared translation preserves
-    // every rotary difference, including those between text and images.
-    for p in &mut out {
-        for v in p {
-            *v += n as i64 - pos;
-        }
-    }
-    Ok(out)
+    Ok((out, pos))
 }
 
 const IMAGE: &str = "(<image>./</image>)";
@@ -216,8 +295,9 @@ pub fn prepare(
         } else {
             messages.insert(0, json!({"role":"system","content":system}));
         }
-        sources.insert(0, Input::Voice);
+        sources.insert(0, Input::Pcm(0, voice(model, "pcm")?));
     }
+    let clips = audio_turns(&mut sources, pipeline.kv_cache.max_seq_len, local)?;
     let mut rendered = tok
         .render_chat_json(
             &messages,
@@ -225,7 +305,9 @@ pub fn prepare(
             if speech { Some(false) } else { thinking },
         )
         .ok_or("MiniCPM-o: invalid chat template input")?;
-    if speech {
+    // OpenBMB sets use_tts_template for every audio input, even if
+    // the caller wants only the transcript. Thinking has its own suffix.
+    if !clips.is_empty() && thinking != Some(true) {
         if !rendered.ends_with("</think>\n\n") {
             return Err("MiniCPM-o: expected direct-answer chat template".into());
         }
@@ -237,15 +319,27 @@ pub fn prepare(
     let mut image_index = 0;
     let h = pipeline.hidden_size;
     let mut num_media = 0usize;
-    let mut queue = std::collections::VecDeque::from(sources);
-    while let Some(input) = queue.pop_front() {
-        if let Input::Video(frames) = input {
-            for frame in vision::encode_frames(model, &frames)?.into_iter().rev() {
-                queue.push_front(Input::Encoded(frame));
+    let max_samples = clips.iter().map(Vec::len).max().unwrap_or(0);
+    let mut audio_rows = Vec::new();
+    for pcm in clips {
+        audio_rows.extend(audio::encode_in_batch(model, &pcm, max_samples)?);
+    }
+    let mut audio_rows = audio_rows.into_iter();
+    let mut frames = Vec::new().into_iter();
+    for input in sources {
+        if let Input::Video(batch) = input {
+            if frames.len() != 0 {
+                return Err("MiniCPM-o: video frame count mismatch".into());
             }
+            if vision::frame_token_count(&batch)?
+                >= pipeline.kv_cache.max_seq_len.saturating_sub(num_media)
+            {
+                return Err("MiniCPM-o video exceeds available context".into());
+            }
+            frames = vision::encode_frames(model, &batch)?.into_iter();
             continue;
         }
-        let marker = if matches!(input, Input::Audio(_) | Input::Voice) {
+        let marker = if matches!(input, Input::AudioSpan(_)) {
             AUDIO
         } else {
             IMAGE
@@ -259,17 +353,13 @@ pub fn prepare(
         prompt.push_str(head);
         text = tail;
         let (grids, tiles, rows) = match input {
-            Input::Audio(_) | Input::Voice => {
-                let pcm = if let Input::Audio(src) = input {
-                    crate::egemma2_audio::load_audio_source(&src)?
-                } else {
-                    voice(model, "pcm")?
-                };
-                if num_media + audio::token_count(pcm.len()) >= pipeline.kv_cache.max_seq_len {
-                    return Err("MiniCPM-o audio exceeds available context".into());
+            Input::AudioSpan(samples) => {
+                prompt.push_str(&audio::placeholder(samples)?);
+                let count = audio::token_count(samples) * h;
+                if audio_rows.len() < count {
+                    return Err("MiniCPM-o: too few audio rows".into());
                 }
-                prompt.push_str(&audio::placeholder(pcm.len())?);
-                (vec![], None, audio::encode(model, &pcm)?)
+                (vec![], None, audio_rows.by_ref().take(count).collect())
             }
             src => {
                 let img = match src {
@@ -279,7 +369,7 @@ pub fn prepare(
                             .map_err(|e| format!("MiniCPM-o: {e}"))?;
                         vision::encode(model, &pixels)?
                     }
-                    Input::Encoded(img) => img,
+                    Input::VideoFrame => frames.next().ok_or("MiniCPM-o: missing video frame")?,
                     _ => unreachable!(),
                 };
                 prompt.push_str(&img.placeholder(image_index));
@@ -295,6 +385,9 @@ pub fn prepare(
             return Err("MiniCPM-o media exceeds available context".into());
         }
         groups.push((grids, tiles, rows));
+    }
+    if frames.len() != 0 {
+        return Err("MiniCPM-o: unused video frame".into());
     }
     if text.contains(IMAGE) || text.contains(AUDIO) {
         return Err("MiniCPM-o: media marker without input".into());
@@ -434,19 +527,58 @@ mod tests {
     }
 
     #[test]
+    fn canvas_interpolates_overview_like_torch_linspace() {
+        let image = Canvas {
+            start: 1,
+            thumb: (3, 23),
+            tiles: Some((4, 1, 6, 12)),
+        };
+        let p = positions(370, &[image]).unwrap();
+        assert_eq!(p[13][2] - p[13][0], 23);
+    }
+
+    #[test]
+    fn clips_share_whisper_context_within_one_turn_only() {
+        let mut inputs = [
+            Input::Pcm(0, vec![0.; 16000]),
+            Input::VideoFrame,
+            Input::Pcm(1, vec![1.; 16000]),
+            Input::VideoFrame,
+            Input::Pcm(1, vec![2.; 16000]),
+        ];
+        let turns = audio_turns(&mut inputs, 31, true).unwrap();
+        assert_eq!(
+            turns.iter().map(Vec::len).collect::<Vec<_>>(),
+            [16000, 32000]
+        );
+        assert_eq!(&turns[1][15999..16001], &[1., 2.]);
+        assert!(matches!(inputs[2], Input::AudioSpan(16000)));
+    }
+
+    #[test]
     fn server_rejects_files_and_network_before_encoding() {
         for src in [
             json!("file:///image"),
             json!({"url":"http://localhost"}),
             json!({"path":"a.wav"}),
+            json!("data:invalid"),
+            json!("data:image/png,no-encoding"),
         ] {
             assert!(source(&src, false).is_err());
         }
         let mut msgs = vec![json!({"role":"user","content":[
             {"type":"input_audio","input_audio":{"data":"AQ==","format":"wav"}},
             {"type":"text","text":"What?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]})];
-        let v = inputs(&mut msgs, false, None).unwrap();
-        assert!(matches!(v.as_slice(), [Input::Audio(_), Input::Image(_)]));
+        let mut v = inputs(&mut msgs, false, None).unwrap();
+        assert!(
+            audio_turns(&mut v, 1024, false)
+                .unwrap_err()
+                .contains("RIFF/WAVE")
+        );
+        assert!(matches!(
+            v.as_slice(),
+            [Input::Audio(1, _), Input::Image(_)]
+        ));
         assert_eq!(msgs[0]["content"][1]["text"], "What?");
     }
 }
@@ -462,7 +594,7 @@ pub fn can_speak(model: &CmfModel) -> bool {
             == Some(true)
 }
 
-fn voice(model: &CmfModel, name: &str) -> Result<Vec<f32>, String> {
+pub(crate) fn voice(model: &CmfModel, name: &str) -> Result<Vec<f32>, String> {
     let t = crate::dit::cmf_f32(model, &format!("token2wav.voice.{name}"))?;
     if t.is_empty() || t.iter().any(|x| !x.is_finite()) {
         return Err(format!("invalid voice {name}"));
@@ -470,7 +602,7 @@ fn voice(model: &CmfModel, name: &str) -> Result<Vec<f32>, String> {
     Ok(t)
 }
 
-fn reference_codes(model: &CmfModel) -> Result<Vec<u32>, String> {
+pub(crate) fn reference_codes(model: &CmfModel) -> Result<Vec<u32>, String> {
     voice(model, "codes")?
         .into_iter()
         .map(|x| {
@@ -525,7 +657,6 @@ pub fn speak(
     pipeline.speech_states = Some(Vec::new());
     let result = pipeline.generate_from_embeds(ids, rows, max_tokens.min(4095), mask, None);
     let hidden = pipeline.speech_states.take().unwrap_or_default();
-    pipeline.prompt_mrope = None;
     let answer = result?;
     let text = answer.token_ids.as_slice();
     let Some((last, words)) = text.split_last() else {

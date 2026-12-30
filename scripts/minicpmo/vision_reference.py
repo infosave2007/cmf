@@ -7,7 +7,7 @@
       -- --ignored --nocapture --test-threads=1
 
 Reads only vision tensors from local original safetensors. No downloads,
-transformers, pickle, or model Python code. Requires numpy, Pillow, torch
+transformers, pickle, or model Python code. Requires numpy, Pillow 13, torch
 and safetensors. The RGB image is saved losslessly so JPEG decoder differences
 do not enter the processor comparison.
 """
@@ -48,6 +48,8 @@ def inputs(src):
 
 
 def rgb(path):
+    if int(Image.__version__.split(".")[0]) < 13:
+        raise ValueError("Pillow 13+ required for the two-pass bicubic resizing order")
     if path:
         with Image.open(path) as image:
             if image.width * image.height > 64_000_000:

@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const SCALE: usize = 448;
 const PATCH: usize = 14;
+const DEFAULT_SLICES: usize = 9;
+const VIEWS_PER_BATCH: usize = 16;
 const PIXELS: usize = 3 * PATCH * PATCH;
 const SIDE: usize = 980 / PATCH;
 const D: usize = 1152;
@@ -135,35 +137,97 @@ fn check_pixels(w: usize, h: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn thumbnail(rgb: &RgbFrame) -> Result<View, String> {
-    check_pixels(rgb.width, rgb.height)?;
-    if rgb.data.len() != rgb.width * rgb.height * 3 {
-        return Err("MiniCPM-o: malformed RGB frame".into());
+// Pillow 13 chooses the vertical pass first on a disproportionately
+// large reduction in height. Quantization to u8 after the first pass
+// means that switching the order changes both pixels and embeddings.
+fn resize(rgb: &RgbFrame, h: usize, w: usize) -> RgbFrame {
+    use crate::uocr::pil_bicubic;
+    let shrink_h = rgb.height.saturating_sub(h);
+    if w != rgb.width && shrink_h > 2 * rgb.width.saturating_sub(w) {
+        pil_bicubic(&pil_bicubic(rgb, h, rgb.width), h, w)
+    } else {
+        pil_bicubic(rgb, h, w)
     }
-    let (w, h) = size(rgb.width, rgb.height)?;
-    Ok(patches(&crate::uocr::pil_bicubic(rgb, h, w), 0, 0, w, h))
+}
+
+struct Tiles {
+    cols: usize,
+    rows: usize,
+    width: usize,
+    height: usize,
+}
+
+// Offline chat expands videos into ordinary images before the processor.
+// Use the same geometry for photos, frame preflight and the actual pixels.
+struct Layout {
+    thumbnail: (usize, usize),
+    tiles: Option<Tiles>,
+}
+
+impl Layout {
+    fn new(w: usize, h: usize, max_slices: usize) -> Result<Self, String> {
+        check_pixels(w, h)?;
+        if !(1..=DEFAULT_SLICES).contains(&max_slices) {
+            return Err("MiniCPM-o: expected max_slices in 1..=9".into());
+        }
+        let thumbnail = size(w, h)?;
+        let tiles = if let Some((cols, rows)) = slice_grid(w, h, max_slices) {
+            let (width, height) = size(multiple(w, cols) / cols, multiple(h, rows) / rows)?;
+            Some(Tiles {
+                cols,
+                rows,
+                width,
+                height,
+            })
+        } else {
+            None
+        };
+        Ok(Self { thumbnail, tiles })
+    }
+
+    fn frame(rgb: &RgbFrame) -> Result<Self, String> {
+        let layout = Self::new(rgb.width, rgb.height, DEFAULT_SLICES)?;
+        if rgb.data.len() != rgb.width * rgb.height * 3 {
+            return Err("MiniCPM-o: malformed RGB frame".into());
+        }
+        Ok(layout)
+    }
+
+    fn grid(&self) -> Grid {
+        self.tiles.as_ref().map(|t| (t.cols, t.rows))
+    }
+
+    fn tokens(&self) -> usize {
+        let (w, h) = self.thumbnail;
+        let pixels = self
+            .tiles
+            .as_ref()
+            .map_or(0, |t| t.cols * t.rows * t.width * t.height);
+        (w * h + pixels) / (4 * PATCH).pow(2)
+    }
+
+    fn views(&self, rgb: &RgbFrame) -> Vec<View> {
+        let (w, h) = self.thumbnail;
+        let mut views = vec![patches(&resize(rgb, h, w), 0, 0, w, h)];
+        if let Some(t) = &self.tiles {
+            let (cw, ch) = (t.width, t.height);
+            // Resize only once, before cropping: bicubic taps cross tile edges.
+            let full = resize(rgb, ch * t.rows, cw * t.cols);
+            for y in 0..t.rows {
+                for x in 0..t.cols {
+                    views.push(patches(&full, x * cw, y * ch, cw, ch));
+                }
+            }
+        }
+        views
+    }
 }
 
 fn preprocess(image: &DynamicImage, max_slices: usize) -> Result<(Vec<View>, Grid), String> {
     let (w, h) = (image.width() as usize, image.height() as usize);
-    check_pixels(w, h)?;
-    if !(1..=9).contains(&max_slices) {
-        return Err("MiniCPM-o: expected max_slices in 1..=9".into());
-    }
-    let grid = slice_grid(w, h, max_slices);
+    let layout = Layout::new(w, h, max_slices)?;
     let rgb = RgbFrame::new(w, h, image.to_rgb8().into_raw())?;
-    let mut views = vec![thumbnail(&rgb)?];
-    if let Some((cols, rows)) = grid {
-        let (cw, ch) = size(multiple(w, cols) / cols, multiple(h, rows) / rows)?;
-        // Resize only once, before cropping: bicubic taps cross tile edges.
-        let full = crate::uocr::pil_bicubic(&rgb, ch * rows, cw * cols);
-        for y in 0..rows {
-            for x in 0..cols {
-                views.push(patches(&full, x * cw, y * ch, cw, ch));
-            }
-        }
-    }
-    Ok((views, grid))
+    Ok((layout.views(&rgb), layout.grid()))
 }
 
 fn bucket(i: usize, n: usize) -> usize {
@@ -562,10 +626,10 @@ fn merge(m: &CmfModel, views: &mut [View], pool: Option<&Pool>) -> Result<(), St
 
 /// Encode a photo with the checkpoint's default limit of nine slices.
 pub fn encode(model: &Arc<CmfModel>, image: &DynamicImage) -> Result<EncodedImage, String> {
-    encode_with_limit(model, image, 9)
+    encode_with_limit(model, image, DEFAULT_SLICES)
 }
 
-/// A limit of one keeps just the thumbnail (e.g. a video frame).
+/// A limit of one keeps just the thumbnail (the half-duplex processor).
 pub fn encode_with_limit(
     model: &Arc<CmfModel>,
     image: &DynamicImage,
@@ -575,8 +639,16 @@ pub fn encode_with_limit(
     project(model, views, slice_grid, Pool::from_env().as_deref())
 }
 
-/// As in the upstream video processor, each frame is one thumbnail. Batch
-/// the tower's weights across at most 16 frames; never join their attention.
+/// Visual rows only, before resizing any pixels or loading tower weights.
+pub(crate) fn frame_token_count(frames: &[RgbFrame]) -> Result<usize, String> {
+    frames.iter().try_fold(0usize, |n, frame| {
+        n.checked_add(Layout::frame(frame)?.tokens())
+            .ok_or_else(|| "MiniCPM-o: video token count overflow".into())
+    })
+}
+
+/// ChatCapability.chat uses the photo slice limit on every frame. Batch
+/// at most 16 independent views, even if a tile row crosses a batch boundary.
 pub fn encode_frames(
     model: &Arc<CmfModel>,
     frames: &[RgbFrame],
@@ -586,25 +658,43 @@ pub fn encode_frames(
     }
     let pool = Pool::from_env();
     let mut out = Vec::with_capacity(frames.len());
-    for batch in frames.chunks(16) {
-        let views = batch.iter().map(thumbnail).collect::<Result<Vec<_>, _>>()?;
+    let mut batch = Vec::with_capacity(VIEWS_PER_BATCH);
+    let flush = |batch: &mut Vec<(usize, View)>, out: &mut [EncodedImage]| -> Result<(), String> {
+        let (owners, views): (Vec<_>, Vec<_>) = batch.drain(..).unzip();
         let packed = project(model, views, None, pool.as_deref())?;
-        out.extend(split_frames(packed));
+        append_views(out, &owners, packed);
+        Ok(())
+    };
+    for (index, frame) in frames.iter().enumerate() {
+        let layout = Layout::frame(frame)?;
+        out.push(EncodedImage {
+            rows: Vec::with_capacity(layout.tokens() * TEXT),
+            grids: Vec::new(),
+            slice_grid: layout.grid(),
+        });
+        for view in layout.views(frame) {
+            batch.push((index, view));
+            if batch.len() == VIEWS_PER_BATCH {
+                flush(&mut batch, &mut out)?;
+            }
+        }
+    }
+    if !batch.is_empty() {
+        flush(&mut batch, &mut out)?;
     }
     Ok(out)
 }
 
-fn split_frames(packed: EncodedImage) -> Vec<EncodedImage> {
-    let mut rows = packed.rows.into_iter();
-    packed
-        .grids
-        .into_iter()
-        .map(|(h, w)| EncodedImage {
-            rows: rows.by_ref().take(h * w * TEXT).collect(),
-            grids: vec![(h, w)],
-            slice_grid: None,
-        })
-        .collect()
+fn append_views(out: &mut [EncodedImage], owners: &[usize], packed: EncodedImage) {
+    debug_assert_eq!(owners.len(), packed.grids.len());
+    let mut offset = 0;
+    for (&index, (h, w)) in owners.iter().zip(packed.grids) {
+        let end = offset + h * w * TEXT;
+        out[index].grids.push((h, w));
+        out[index].rows.extend_from_slice(&packed.rows[offset..end]);
+        offset = end;
+    }
+    debug_assert_eq!(offset, packed.rows.len());
 }
 
 fn project(
@@ -643,6 +733,17 @@ fn project(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bicubic_rounds_the_vertical_pass_first_for_tall_reductions() {
+        use crate::uocr::pil_bicubic;
+        let image =
+            RgbFrame::new(10, 12, (0..360).map(|i| (i * 79 % 256) as u8).collect()).unwrap();
+        let vertical = pil_bicubic(&pil_bicubic(&image, 8, 10), 8, 9);
+        assert_ne!(vertical.data, pil_bicubic(&image, 8, 9).data);
+        assert_eq!(resize(&image, 8, 9).data, vertical.data);
+        assert_eq!(resize(&image, 8, 8).data, pil_bicubic(&image, 8, 8).data);
+    }
 
     #[test]
     fn processor_slices_before_and_after_budget() {
@@ -761,25 +862,63 @@ mod tests {
     }
 
     #[test]
-    fn video_frames_keep_their_own_token_counts_and_order() {
-        let frames = split_frames(EncodedImage {
-            rows: [vec![1.; 2 * TEXT], vec![2.; TEXT]].concat(),
-            grids: vec![(1, 2), (1, 1)],
-            slice_grid: None,
-        });
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].rows, vec![1.; 2 * TEXT]);
-        assert_eq!(frames[1].rows, vec![2.; TEXT]);
-        assert_eq!(
-            frames[1].placeholder(1),
-            "<image_id>1</image_id><image><unk></image>"
-        );
+    fn offline_video_uses_the_photo_slice_budget_for_each_frame() {
+        let frame = |w, h| RgbFrame::new(w, h, vec![0; 3 * w * h]).unwrap();
+        let frames = [frame(900, 480), frame(224, 224), frame(480, 900)];
+        let grids = frames.each_ref().map(|f| Layout::frame(f).unwrap().grid());
+        assert_eq!(grids, [Some((2, 1)), None, Some((1, 2))]);
+        // 6x11 thumbnail + two 8x8 crops, one thumbnail, portrait equivalent.
+        assert_eq!(frame_token_count(&frames).unwrap(), 194 + 64 + 194);
+        let hd = Layout::new(1920, 1080, DEFAULT_SLICES).unwrap();
+        assert_eq!(hd.grid(), Some((4, 2)));
+        assert_eq!(hd.tokens(), 66 + 8 * 64);
+        assert_eq!(Layout::new(1920, 1080, 1).unwrap().tokens(), 66);
         let broken = RgbFrame {
             width: 4,
             height: 4,
             data: vec![0; 3],
         };
-        assert!(thumbnail(&broken).is_err());
+        assert!(frame_token_count(&[broken]).is_err());
+    }
+
+    #[test]
+    fn video_tiles_cross_a_batch_without_leaking_into_the_next_frame() {
+        let mut frames = [Some((1, 2)), None].map(|slice_grid| EncodedImage {
+            rows: vec![],
+            grids: vec![],
+            slice_grid,
+        });
+        append_views(
+            &mut frames,
+            &[0, 0],
+            EncodedImage {
+                rows: [vec![1.; 2 * TEXT], vec![2.; TEXT]].concat(),
+                grids: vec![(1, 2), (1, 1)],
+                slice_grid: None,
+            },
+        );
+        append_views(
+            &mut frames,
+            &[0, 1],
+            EncodedImage {
+                rows: [vec![3.; TEXT], vec![4.; TEXT]].concat(),
+                grids: vec![(1, 1), (1, 1)],
+                slice_grid: None,
+            },
+        );
+        assert_eq!(
+            frames[0].rows,
+            [vec![1.; 2 * TEXT], vec![2.; TEXT], vec![3.; TEXT]].concat()
+        );
+        assert_eq!(frames[1].rows, vec![4.; TEXT]);
+        assert_eq!(
+            frames[0].placeholder(0),
+            "<image_id>0</image_id><image><unk><unk></image><slice><unk></slice>\n<slice><unk></slice>"
+        );
+        assert_eq!(
+            frames[1].placeholder(1),
+            "<image_id>1</image_id><image><unk></image>"
+        );
     }
 
     #[test]
@@ -846,7 +985,7 @@ mod tests {
 
         let path = std::env::var_os("CMF_MINICPMO_MODEL").expect("CMF_MINICPMO_MODEL");
         let model = Arc::new(CmfModel::open_sharded(path).unwrap());
-        let got = crate::gpu::cpu_scope(|| encode_with_limit(&model, &image, limit)).unwrap();
+        let got = encode_with_limit(&model, &image, limit).unwrap();
         assert_eq!(got.slice_grid, grid);
         assert_eq!(serde_json::json!(got.grids), meta["grids"]);
         assert_eq!(got.placeholder(0), meta["placeholder"].as_str().unwrap());

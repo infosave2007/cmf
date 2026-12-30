@@ -38,6 +38,7 @@ const studio = (() => {
   let fine = false;        // the finer options are open
   let trouble = "";
   let rec = null;          // the recording that goes on
+  let askingMic = false;   // waiting for browser permission, not safe to start another recording
   let hearing = "";        // what is being put in words for the message
   let doneAway = false;    // something was finished while the tab was hidden
 
@@ -90,7 +91,18 @@ const studio = (() => {
     if (alone() && !mode) mode = all.includes((info.model.makes || [])[0]) ? info.model.makes[0] : all[0] || "";
   }
 
-  function pick(next) {
+  async function pick(next) {
+    // Studio jobs exchange {job,file} references. Chat instead requires
+    // actual inline data, including when switching modes with files attached.
+    if (!next && canSee() && hears()) {
+      for (const f of files) {
+        if (!f.url?.startsWith("/v1/cortiq/media/files/")) continue;
+        try {
+          if (f.sound && typeof f.data !== "string") f.data = await inlined(f.url);
+          else if (!f.sound) f.url = await inlined(f.url);
+        } catch (e) { complain(e.message); return; }
+      }
+    }
     // What the new mode has no use for is left behind.
     files = files.filter((f) => !f.url || (next ? of(next).some((m) => input(m, kindOf(f)).max) : !f.sound || hears()));
     mode = next;
@@ -255,8 +267,24 @@ const studio = (() => {
     $("composer").classList.toggle("wordless", !words);
     $("chat-settings").hidden = Boolean(m) || alone();
     if (m || alone()) { $("chat-panel").hidden = true; $("chat-settings").setAttribute("aria-expanded", "false"); $("room").hidden = true; }
+    $("chat-spoken-row").hidden = Boolean(m) || alone() || !canSpeak();
+    if (!canSpeak()) $("chat-spoken").checked = false;
+    $("chat-spoken").disabled = Boolean(abort);
+    $("chat-live").hidden = Boolean(m) || alone() || info.capabilities?.live_duplex !== true;
+    $("chat-live").disabled = Boolean(abort || rec || askingMic || hearing);
+    const spoken = wantsSpeech();
+    const thinking = $("set-thinking");
+    if (spoken && !thinking.disabled) {
+      thinking.dataset.beforeSpeech = thinking.value;
+      thinking.value = "off";
+    } else if (!spoken && thinking.disabled) {
+      thinking.value = thinking.dataset.beforeSpeech || "";
+      delete thinking.dataset.beforeSpeech;
+    }
+    thinking.disabled = spoken;
     $("set-tools-row").hidden = !toolable();
-    $("set-tools").checked = useTools();
+    $("set-tools").disabled = spoken;
+    $("set-tools").checked = !spoken && useTools();
     $("chat-title").textContent = t(alone() ? title() : "nav.chat");
     $("chat-new").textContent = t(alone() ? "make.clear" : "chat.new");
     $("chat-model").textContent = m ? m.name : info.model.id;
@@ -354,7 +382,9 @@ const studio = (() => {
       if (!fits("audio")) { complain(t("make.noAudio", { m: m.name })); return; }
       files.push(f);
       arrived();
-    } else if (hears() && !spoken) {
+    } else if (hears() && (!spoken || canSee())) {
+      // A model that handles both images and audio takes the original
+      // microphone track, even if an optional transcription job is installed.
       files.push(f);
       drawFiles();
     } else if (of("transcript").length) {
@@ -382,9 +412,14 @@ const studio = (() => {
 
   async function record() {
     if (rec) { rec.stop(); return; }
+    if (askingMic) return;
     if (!navigator.mediaDevices || !window.MediaRecorder) { complain(t("mic.insecure")); return; }
+    askingMic = true;
+    refresh();
     let stream;
-    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); } catch { complain(t("mic.denied")); return; }
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    catch { askingMic = false; complain(t("mic.denied")); return; }
+    askingMic = false;
     const parts = [], r = new MediaRecorder(stream), tick = setInterval(refresh, 1000);
     r.ondataavailable = (e) => parts.push(e.data);
     r.onstop = () => {
@@ -821,7 +856,10 @@ const studio = (() => {
     // Of several pictures a person chooses one: it opens large, with its actions.
     if (!one && pictures.length > 1) return [el("span", { class: "muted" }, t("make.choose"))];
     const wav = ["speech", "music"].includes(job.kind) && ending(job, ".wav")[0];
-    const chip = (text, act) => el("button", { type: "button", class: "copy next", onclick: () => { $("zoom").close(); act(); } }, text);
+    const chip = (text, act) => el("button", { type: "button", class: "copy next", onclick: async () => {
+      $("zoom").close();
+      try { await act(); } catch (e) { complain(e.message); }
+    } }, text);
     const use = async (kind, f, key) => {
       const url = at(job, f.name), name = (job.order.prompt || t(KINDS[job.kind].name)).slice(0, 40);
       if (key === "image") files.push({ name, url, ref: { job: job.id, file: f.name } });
@@ -839,7 +877,11 @@ const studio = (() => {
     return out;
   }
   /** A file of the server as a data URL: the chat model gets the picture itself. */
-  const inlined = async (url) => dataUrl(await (await fetch(url)).blob());
+  const inlined = async (url) => {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return dataUrl(await response.blob());
+  };
 
   // ── An answer read aloud ─────────────────────────────────
 
@@ -877,7 +919,7 @@ const studio = (() => {
   const free = (kind) => of(kind).find((m) => m.file === chosen[kind] && !input(m, "audio").min && (!input(m, "image").min || TOOLS[kind][2].picture)) || of(kind).find((m) => !input(m, "audio").min && (!input(m, "image").min || TOOLS[kind][2].picture));
   const toolable = () => Boolean(!alone() && info.capabilities.tools && Object.keys(TOOLS).some(free));
   // A small model reaches for a tool when nobody asked: it gets them only when a person turns them on.
-  const useTools = () => toolable() && (keep("set-tools") || (info.model.params >= 2e9 ? "on" : "off")) === "on";
+  const useTools = () => toolable() && (keep("set-tools") || (info.model.params >= 2e9 && !nativeMediaTurn() ? "on" : "off")) === "on";
 
   /** The pictures of the conversation in their order: the model names them by number. */
   const gallery = () => chat.flatMap((m) => [...(m.pictures || []), ...(m.made || []).flatMap((job) => (job.state === "done" && ["picture", "upscale"].includes(job.kind) ? ending(job, ".png").map((f) => ({ name: (job.order || {}).prompt || job.kind, url: at(job, f.name), ref: { job: job.id, file: f.name } })) : []))]);

@@ -14,15 +14,46 @@ cortiq run mini-q4tp.cmf --video clip.mp4 --prompt "What changed from start to f
 cortiq serve mini-q4tp.cmf --host 127.0.0.1 --port 8080
 ```
 
+Open the local server URL for chat with picture and audio attachments, or use the CLI.
 Repeat or combine the media options. The CLI puts pictures, sampled video frames, audio clips,
 then text into the user turn. Use the API for interleaved input. Media need a fresh local chat
 prompt: no raw IDs, saved state, peer or split. Use mono WAV at 16 kHz to avoid resampling.
-Video uses the existing Cortiq frame sampler (1 frame/s, up to 32 frames). Y4M and frame
-directories work natively; other containers use ffmpeg and ffprobe. To include the soundtrack
-supply a separate audio clip.
+Video uses one frame per second, up to 64 frames. Y4M and frame directories work natively.
+For other containers install ffmpeg and ffprobe. When present, the soundtrack is paired with
+the sampled frames; a second audio argument is unnecessary.
 
-**Scope:** request/reply chat, not continuous listening, real-time interruption or full duplex.
-Spoken replies use the bundled reference voice and direct-answer mode. Keep the answer short
+### Live conversation
+
+Start `cortiq serve` as above, open `http://localhost:8080`, then choose **Live conversation** in
+chat. Start the microphone in the dialog. Add the camera only when you want it. Speak over the
+response to interrupt it, or use the interrupt button. The live transcript and media are not
+appended to saved chats. Closing the dialog ends the session and releases the devices.
+Browsers require a secure context for the microphone. For a server on another machine, forward
+its loopback port with `ssh -L 8080:127.0.0.1:8080 HOST` and open the same localhost URL, or
+serve the UI and the WebSocket from the same HTTPS origin.
+
+Live mode needs a CMF with the **causal** voice weights, a free local slot and matching CUDA
+prefill and decode graphs (or CPU execution). The session uses its own microphone, KV/GDN,
+canvas, speech and vocoder state. An interrupt stops pending output but keeps the conversation.
+Audio arrives in 100 ms packets; the model processes one second at a time, with at most one
+camera frame per second. The input does not pause for synthesis or playback. The session ends
+when the context fills or if a bounded queue overflows; this avoids silently dropping speech
+or playing responses increasingly late. Availability of the protocol is not a throughput guarantee.
+
+**Live protocol** (Cortiq extension, not the OpenAI Realtime API): connect to
+`ws://localhost:8080/v1/realtime` and wait for a JSON `ready` event. Use binary little-endian
+signed PCM16 mono at 16 kHz for input, 24 kHz for output. A binary message is raw samples, not WAV.
+Optional camera messages are `{"type":"frame","data":"<base64 JPEG>"}` (max 1024×1024,
+512 KiB message) and `{"type":"camera_off"}`. The newest pending frame belongs to the next
+complete second of audio. Each JSON `unit` event carries the one-based input second `seq`,
+`epoch`, `speaking`, `p_speak`, `text` (delta) and `end_of_turn`. Audio follows asynchronously.
+On barge-in, clear local playback, send `{"type":"interrupt"}`, and ignore old output until
+`{"type":"interrupted","epoch":1}` (the epoch increments each time). Continue sending mic audio
+during interruption. A JSON `error` ends the session. Close the socket to hang up.
+
+**CLI and ordinary chat completions** return a complete reply. Use the live socket above for
+continuous input. Spoken replies use the bundled reference voice and direct-answer mode.
+Keep the answer short
 enough to reach the end marker. The synthesis limit is 2,048 acoustic codes at 25 Hz.
 No MTP head is inferred from the wrapper's config: the original weight index has none.
 
@@ -45,7 +76,7 @@ Send a video as ordered images. Omit `modalities` and `audio` to receive text al
 ```
 
 Read `choices[0].message.content` and base64-decode `choices[0].message.audio.data`
-as a mono PCM16 WAV at 24 kHz. Audio output does not accept tools or streaming.
+as a mono PCM16 WAV at 24 kHz. This route does not combine audio output with tools or SSE.
 
 ## Run a public CMF without a separate download step
 
@@ -67,7 +98,7 @@ before conversion. Use Python 3.12 with matching CPU PyTorch and torchaudio, plu
 `numpy safetensors soundfile onnxruntime s3tokenizer librosa`. The packer verifies the
 published SHA-256 of each required asset for revision
 `360ce87c6f5b6d88a0744d1cf1c5e267f2ca91be` and loads only weights. It stores the default
-voice features and float32 flow and HiFT tensors in `assets/token2wav.safetensors`.
+voice features and float32 flow, offline HiFT and causal HiFT tensors in `assets/token2wav.safetensors`.
 
 ```sh
 python scripts/minicpmo/package_voice.py ./MiniCPM-o-5_5
@@ -83,6 +114,23 @@ controls, the non-language matrices and convolutions at higher precision. A conv
 the prepared asset keeps media input but cannot return a WAV.
 
 For developer parity tests, `scripts/minicpmo/{audio,vision}_reference.py` read the original
-shards with PyTorch CPU (vision also needs Pillow). Their headers give the opt-in Rust test
+shards with PyTorch CPU (vision also needs Pillow 13). Their headers give the opt-in Rust test
 commands. The `reference_voice_roundtrip` test takes `CMF_MINICPMO_VOICE` pointing to the
 prepared asset and runs the actual Conformer, flow and HiFT independently of the LLM.
+
+### Test live mode
+
+On an otherwise idle test server bound to 127.0.0.1:18155, run the following from the source
+tree with Python 3, `numpy soundfile websockets>=13 pillow`. Supply two distinct spoken questions,
+the first asking for a long reply. The test streams recorded input at wall-clock speed, interrupts
+after the first audible output, and saves a new directory with local-only audio and timings.
+For the camera run the screen is red before the interruption and blue afterwards.
+
+```sh
+python scripts/minicpmo/live_check.py count-to-thirty.wav capital-of-japan.wav check-audio
+python scripts/minicpmo/live_check.py count-to-thirty.wav what-colour.wav check-camera --camera
+```
+
+Inspect `report.json` and listen to `before.wav` and `after.wav`: transport timing alone cannot
+prove speech intelligibility, comprehension of a new question, or camera grounding.
+`scripts/minicpmo/*reference.py` also document the separate PyTorch parity checks.

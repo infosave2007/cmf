@@ -2,6 +2,7 @@
 """Independent CPU reference for MiniCPM-o 5.5 offline audio embeddings.
 
     python3 audio_reference.py src ap-ref [--wav mono16k.wav] [--threads 8]
+    python3 audio_reference.py src ap-batch-ref --batch-max-samples 26881
     CMF_GPU=0 CMF_MINICPMO_MODEL=/path/full.cmf CMF_MINICPMO_AUDIO_REF=/path/ap-ref \
       cargo test --release --locked -p cortiq-engine --lib minicpmo_audio::tests::ap_reference \
       -- --ignored --nocapture --test-threads=1
@@ -9,6 +10,9 @@
 Only torch and safetensors are needed. No downloads or model Python code.
 Read only the namespaced audio tensors, on CPU in float32, from the original
 BF16 shards. Default input: deterministic noise and silence across two chunks.
+The optional batch fixture also encodes the same clip with the mel padding
+of a longer companion, using the full published attention mask. Only the
+companion's length matters; separate batch items have no shared activations.
 Source contract: openbmb/MiniCPM-o-5_5 @ 360ce87c, MiniCPMAAudioProcessor
 and MiniCPMO.get_audio_embedding with audio_chunk_length=1.0.
 """
@@ -134,6 +138,8 @@ def main():
     parser.add_argument("src", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--wav", type=Path)
+    parser.add_argument("--batch-max-samples", type=int,
+                        help="also test padding to the longest clip in a prompt, in 16 kHz samples")
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--dry-run", action="store_true", help="check config, index and PCM without loading weights")
     args = parser.parse_args()
@@ -141,6 +147,11 @@ def main():
     pcm = samples(args.wav)
     preview = dict(samples=len(pcm), frames=math.ceil(len(pcm) / HOP),
                    tokens=math.ceil(len(pcm) / (2 * HOP)) // 5, shards=dict(Counter(idx.values())))
+    if args.batch_max_samples is not None:
+        if args.batch_max_samples < len(pcm):
+            parser.error("--batch-max-samples must cover the entire input clip")
+        preview.update(batch_max_samples=args.batch_max_samples,
+                       batch_frames=math.ceil(min(args.batch_max_samples, BLOCK) / HOP))
     if args.dry_run:
         print(json.dumps(preview))
         return
@@ -166,10 +177,17 @@ def main():
             raise RuntimeError(f"unused AP tensors: {idx.keys() - used}")
         if tuple(embeddings.shape) != (preview["tokens"], 2048) or not embeddings.isfinite().all():
             raise RuntimeError(f"unexpected reference output: {embeddings.shape}")
+        batch = None
+        if args.batch_max_samples is not None:
+            batch = torch.cat([encode_segment(torch, get, m, preview["batch_frames"]) for m in mels])
+            if batch.shape != embeddings.shape or not batch.isfinite().all():
+                raise RuntimeError(f"unexpected padded reference output: {batch.shape}")
         args.out.mkdir(parents=True)
         write_f32(args.out / "pcm.f32", raw)
         write_f32(args.out / "mel.f32", torch.cat(mels, dim=1).T)
         write_f32(args.out / "embeddings.f32", embeddings)
+        if batch is not None:
+            write_f32(args.out / "batch_embeddings.f32", batch)
         meta = dict(preview, torch=torch.__version__, tensors=len(used), embedding_width=2048,
                     input=args.wav.name if args.wav else "synthetic noise/silence, seed 55")
         (args.out / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
