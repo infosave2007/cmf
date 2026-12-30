@@ -7,7 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.84] — 2026-12-31
+
 ### Added
+- The dashboard and API monitor show the current and maximum PCIe generation and lane count
+  per GPU, including single-card hosts. On NVIDIA, RX/TX show sampled device-wide traffic
+  when available. Apple silicon shows unified memory instead. [Reading the counters](docs/SERVER.md#pcie-link-and-traffic).
 - MiniCPM-o 5.5: Metal via wgpu on Apple silicon can use a single recurrent state for media and
   single-token speech decisions. Short streamed Q4TP batches stage just the selected experts.
 - `cortiq_chat_media` in the C library: inline JPEG/PNG and WAV inputs, text and optional
@@ -17,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - MiniCPM-o live calls: leave space for camera processing and context growth on CUDA cards
   that stream experts. Share CPU workers across the three audio stages by default and
-  report speech synthesis stalls separately from microphone input delays.
+  report speech synthesis stalls separately from microphone input delays. Keep the spoken text
+  and conditioning states aligned after the last speech-start marker.
 
 ### Changed
 - NemoChonk on V100: grouped Q4 expert jobs with 1, 2 or 4 token rows skip tail checks on complete tiles. For a single

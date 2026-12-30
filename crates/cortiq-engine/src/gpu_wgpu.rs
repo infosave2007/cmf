@@ -20872,6 +20872,8 @@ pub struct Ctx {
     /// double-linked list` abort that has been landing after correct answers.
     _instance: wgpu::Instance,
     _adapter: wgpu::Adapter,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pci_address: std::sync::OnceLock<Option<(u32, String)>>,
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
     /// Compiled pipelines, kept between runs where the driver supports
@@ -22688,6 +22690,34 @@ pub fn device_vram_budget() -> u64 {
 /// The current adapter for reports: "<name> / <API>", None without one.
 pub fn device_label() -> Option<String> {
     ctx().map(|c| format!("{} / {:?}", c.adapter_info.name, c.adapter_info.backend))
+}
+
+/// Identify the physical card from the actual wgpu adapter. Neither the
+/// adapter order nor the product name identifies a slot on multi-GPU hosts.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) fn pcie_info() -> Option<crate::gpu::PcieInfo> {
+    use ash::vk;
+    let c = existing_ctx()?;
+    if c.adapter_info.backend != wgpu::Backend::Vulkan || c.adapter_info.device_type != wgpu::DeviceType::DiscreteGpu {
+        return None;
+    }
+    let (domain, bdf) = c.pci_address.get_or_init(|| {
+        let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+        // SAFETY: the HAL guard keeps this adapter and its instance alive.
+        // Query only a properties struct supported by this physical device.
+        unsafe {
+            let hal = c._adapter.as_hal::<wgpu::hal::api::Vulkan>()?;
+            if hal.shared_instance().instance_api_version() < vk::API_VERSION_1_1
+                || !hal.physical_device_capabilities().supports_extension(vk::EXT_PCI_BUS_INFO_NAME)
+            {
+                return None;
+            }
+            let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut pci);
+            hal.shared_instance().raw_instance().get_physical_device_properties2(hal.raw_physical_device(), &mut props);
+        }
+        Some((pci.pci_domain, format!("{:02x}:{:02x}.{}", pci.pci_bus, pci.pci_device, pci.pci_function)))
+    }).as_ref()?;
+    crate::pcie::cached(*domain, bdf, c.adapter_info.vendor == 0x10de)
 }
 
 /// Bytes the allocator holds on the current adapter (its memory blocks, the
@@ -24711,6 +24741,8 @@ fn init(dev: usize) -> Result<Ctx, String> {
     Ok(Ctx {
         _instance: instance,
         _adapter: adapter,
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        pci_address: Default::default(),
         device,
         queue,
         pipeline_cache: pcache,

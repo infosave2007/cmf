@@ -58,6 +58,8 @@ pub mod inkling;
 pub mod ideogram;
 pub mod ideogramgen;
 pub mod gpu;
+#[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
+mod pcie;
 #[cfg(target_os = "macos")]
 pub mod gpu_metal;
 #[cfg(feature = "cuda")]

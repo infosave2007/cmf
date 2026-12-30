@@ -1983,6 +1983,24 @@ pub fn resident_bytes() -> u64 {
     0
 }
 
+/// Negotiated PCIe link, reported capabilities, and sampled device-wide traffic.
+/// Directions are relative to the GPU. Missing counters are not zero traffic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct PcieInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r#gen: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_gen: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_kb_s: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_kb_s: Option<u32>,
+}
+
 /// Per-card inventory and telemetry entry for server health/dashboard reporting.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct GpuCardInfo {
@@ -2013,6 +2031,17 @@ pub struct GpuCardInfo {
     pub temperature_c: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub power_w: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pcie: Option<PcieInfo>,
+    /// True on Apple silicon: the GPU shares system memory, not a PCIe link.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unified_memory: bool,
+}
+
+#[test]
+fn pcie_serializes_partial_readings_and_zero_traffic() {
+    let sample = PcieInfo { r#gen: Some(4), width: Some(8), rx_kb_s: Some(0), ..Default::default() };
+    assert_eq!(serde_json::to_value(sample).unwrap(), serde_json::json!({"gen": 4, "width": 8, "rx_kb_s": 0}));
 }
 
 /// Multi-GPU cluster inventory for the active execution backend.
@@ -2052,6 +2081,11 @@ pub fn cards_info(num_layers: usize, replica_devices: &[usize]) -> GpuInventory 
                 utilization_pct: None,
                 temperature_c: None,
                 power_w: None,
+                #[cfg(all(feature = "gpu", any(target_os = "linux", target_os = "windows")))]
+                pcie: crate::gpu_wgpu::pcie_info(),
+                #[cfg(not(all(feature = "gpu", any(target_os = "linux", target_os = "windows"))))]
+                pcie: None,
+                unified_memory: cfg!(all(target_vendor = "apple", target_arch = "aarch64")) && api == "Metal",
             }],
             mode: "single".into(),
             peer_p2p: false,
