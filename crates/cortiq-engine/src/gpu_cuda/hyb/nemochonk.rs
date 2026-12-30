@@ -9932,6 +9932,11 @@ impl Stack for Dev {
                     let mut cache = cache.lock().unwrap();
                     cache.ahead.clear();
                     cache.told = 0;
+                    // With shared places, hit_count counts picks in this prompt
+                    // and answer. Heat and the long-term profile still carry over.
+                    if c.is_volta() && self.promoter.is_some() && places::on() && cache_admit_hits() > 1 {
+                        cache.hit_count.fill(0);
+                    }
                 }
             }
         }

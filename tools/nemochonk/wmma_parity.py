@@ -1,7 +1,8 @@
 """V100 grouped Q4 parity and timing: python3 wmma_parity.py OLD.cu NEW.cu.
 
 Run on an idle V100 with Python 3.9+ and CUDA 12 NVRTC + driver (no nvcc).
-Use the original per-pick grid or the full per-token grid as OLD and the compact grid as NEW.
+Use any supported grid as OLD and the compact grid as NEW (including two current versions).
+GDP replay is checked only for the original pre-tape vs fused-tape comparison.
 Only use trusted source files: the test compiles and launches both modules.
 """
 
@@ -27,8 +28,9 @@ def module(cu, path):
     signature = code.split("void nc_moe_gather_h2(", 1)[1].split(")", 1)[0]
     per_pick = "src" in signature
     compact = "const int* __restrict__ count" in code.split("#define NC_Q4(", 1)[1].split("PDL_PRO()", 1)[0]
-    tape = "tape_q" in code.split("void nc_gdp_conv_silu_qkv(", 1)[1].split(")", 1)[0]
-    if compact != tape or (compact and per_pick):
+    gdp = code.split("void nc_gdp_conv_silu_qkv(", 1)[1].split(")", 1)[0]
+    tape = "tape_q" in gdp
+    if compact != (tape or "slots" in gdp) or (compact and per_pick):
         raise ValueError("unsupported combination of GDP and expert kernel ABIs")
     rtc = c.CDLL("libnvrtc.so.12")
     prog = c.c_void_p()
@@ -49,7 +51,7 @@ def module(cu, path):
     check(rtc.nvrtcDestroyProgram(c.byref(prog)))
     mod = c.c_void_p()
     check(cu.cuModuleLoadData(c.byref(mod), buf))
-    return mod, per_pick, compact
+    return mod, per_pick, compact, tape
 
 
 def bind(cu, mod, name, grid, threads, *args):
@@ -138,6 +140,10 @@ def case(cu, modules, n, layout, timing=False):
     rng = random.Random(1337 + n)
     nk = n * K
     lat, exp = (1536, 7168) if timing else (352, 224)
+    if layout == "tails":
+        # W1 has whole tiles. On W2, 512 columns take the specialised
+        # path but 480 and 448 require the masked loop in the same grid.
+        lat, exp = 256, 512
     label = f"n={n} layout={layout} {lat=} {exp=}"
     owned = []
 
@@ -170,21 +176,37 @@ def case(cu, modules, n, layout, timing=False):
         if layout == "skew":
             # Almost every pick is local and distinct, forcing many grid passes.
             row = [E - 1] + list(range(r * K, r * K + K - 1))
+        elif layout == "single":
+            # Distinct token picks, only one card's share of the experts resident.
+            row = list(range(r * K, (r + 1) * K))
+        elif layout == "mixed":
+            # Four local experts shared by exactly 1, 2, 3 and 4 tokens.
+            row = list(range(r + 1, 5))
+            row += list(range(10 + r * K, 10 + (r + 1) * K - len(row)))
         rng.shuffle(row)
         picks.extend(row)
     pidx = alloc(nk * 4, array("i", picks).tobytes())
     x = alloc(n * lat * 4, array("f", (rng.uniform(-1, 1) for _ in range(n * lat))).tobytes())
     t1, t2 = bytearray(E * JOB.size), bytearray(E * JOB.size)
     active = set(picks)
-    if layout == "quarter":
+    if layout in ("quarter", "single"):
         active = {e for e in active if e % 4 == 0}
+    elif layout == "mixed":
+        active = {1, 2, 3, 4}
     elif layout == "empty":
         active.clear()
     elif layout == "skew":
         active.discard(E - 1)
-    expected = sum((picks.count(e) + 3) // 4 for e in active)
+    expected = []
+    for e in active:
+        count = picks.count(e)
+        expected.extend(min(4, count - i) for i in range(0, count, 4))
+    expected.sort()
+    label += f" jobs(nr=1..4)={[expected.count(i) for i in range(1, 5)]}"
     for e in sorted(active):
         width = exp - (0 if timing else (e % 3) * 32)
+        if timing and layout in ("single", "mixed"):
+            width = (4352, 5632, 7168)[e % 3]
         start = e * JOB.size
         t1[start:start + JOB.size] = matrix(width, lat)
         t2[start:start + JOB.size] = matrix(lat, width, width != exp)
@@ -196,7 +218,7 @@ def case(cu, modules, n, layout, timing=False):
     j1, j2, pos, src, x0, x1, sc, q0, q1, qsc, y2 = bufs.values()
     bpj1, bpj2 = exp // 32, lat // 16
     calls = []
-    for new, (mod, per_pick, compact) in enumerate(modules):
+    for new, (mod, per_pick, compact, _) in enumerate(modules):
         def group(scale):
             return bind(cu, mod, "moe_group_relu2", (1, 1), ((nk + 31) // 32) * 32,
                         pidx, nk, K, E, 4, nk, *tables, j1, j2, pos, src,
@@ -225,10 +247,14 @@ def case(cu, modules, n, layout, timing=False):
                       x, *((src,) if per_pick else ()), x0, x1, sc, rows, lat)
         seq = [group(qsc), gather, wmma(2, bpj1, j1, x0, x1, sc, lat), wmma(1, bpj2, j2, q0, q1, qsc, exp)]
         seq[0]()
-        if new:
+        if compact:
             count, = struct.unpack("<i", read(src, 4))
-            if count != expected:
-                raise ValueError(f"{label}: got {count} jobs instead of {expected}")
+            if count != len(expected):
+                raise ValueError(f"{label}: got {count} jobs instead of {len(expected)}")
+            for name in ("j1", "j2"):
+                jobs = read(bufs[name], JOB.size * count) if count else b""
+                if sorted(job[10] for job in JOB.iter_unpack(jobs)) != expected:
+                    raise ValueError(f"{label}: wrong {name} job sizes, variant {new}")
         for call in seq[1:]:
             call()
         calls.append(seq)
@@ -263,17 +289,22 @@ if __name__ == "__main__":
     check(cu.cuCtxCreate_v2(c.byref(ctx), 0, 0))
     try:
         modules = [module(cu, p) for p in (args.old, args.new)]
-        if modules[0][2] or not modules[1][2]:
-            raise ValueError("expected the pre-tape and fused-tape modules, in that order")
-        check_replay(cu, modules)
+        if not modules[1][2]:
+            raise ValueError("expected a compact WMMA grid in NEW")
+        if not modules[0][2] and modules[1][3]:
+            check_replay(cu, modules)
         for n in [*range(1, 9), 16]:
             for layout in ("all", "quarter", "empty", "skew"):
                 case(cu, modules, n, layout)
-        print("36 dense/sparse/empty/skew cases bitwise equal: plain jobs, pos, q0/q1, scales, y2", flush=True)
+        case(cu, modules, 4, "mixed")
+        for n in (4, 8, 16):
+            case(cu, modules, n, "tails")
+        print("40 small cases bitwise equal: plain jobs, pos, q0/q1, scales, y2", flush=True)
         for n in (2, 3, 4, 8):
             case(cu, modules, n, "quarter", timing=True)
-        for layout in ("empty", "all", "skew"):
+            case(cu, modules, n, "single", timing=True)
+        for layout in ("empty", "all", "skew", "mixed"):
             case(cu, modules, 4, layout, timing=True)
-        print("7 full-size cases bitwise equal")
+        print("12 full-size cases bitwise equal")
     finally:
         check(cu.cuCtxDestroy_v2(ctx))

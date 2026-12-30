@@ -7591,6 +7591,53 @@ unsafe fn ladder_4(lo4: &[f32; 4], st4: &[f32; 4], tabc: &mut [f32; 128]) {
     }
 }
 
+/// Decode eight contiguous rows at once. The f32 ladder keeps the
+/// multiplication order of ladder_4, with two four-row blocks side by side.
+/// # Safety
+/// AVX2 + F16C, eight complete Q4 rows starting at r, a positive multiple
+/// of eight groups per row, and space for eight rows of scales.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn q4tp_scales_eight(v: &Q4tpView<'_>, r: usize, gpr: usize, sc: &mut [f32]) {
+    use core::arch::x86_64::*;
+    debug_assert!(sc.len() >= 8 * gpr && v.params.len() >= (r + 8) * 4);
+    debug_assert!(!v.zero_rung && gpr != 0 && gpr % 8 == 0);
+    // SAFETY: each 128-bit load spans four complete (lo, step) pairs.
+    // The gathered indices are at most 31 * 8 + 7 in the 256-float table.
+    unsafe {
+        let params = |row: usize| {
+            let v = _mm256_cvtph_ps(_mm_loadu_si128(v.params.as_ptr().add(4 * row).cast()));
+            let ord = _mm256_permutevar8x32_ps(v, _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7));
+            (exp2_128(_mm256_castps256_ps128(ord)), exp2_128(_mm256_extractf128_ps::<1>(ord)))
+        };
+        let (a, x) = params(r);
+        let (b, y) = params(r + 4);
+        let mut t = _mm256_set_m128(b, a);
+        let ratio = _mm256_set_m128(y, x);
+        let mut tab = [0.0f32; 256];
+        _mm256_storeu_ps(tab.as_mut_ptr(), t);
+        for k in 1..32 {
+            t = _mm256_mul_ps(t, ratio);
+            _mm256_storeu_ps(tab.as_mut_ptr().add(8 * k), t);
+        }
+        for (l, dst) in sc.chunks_exact_mut(gpr).take(8).enumerate() {
+            let off = (r + l) * v.stride;
+            let codes = &v.codes[off..off + (gpr / 8) * 5];
+            for (c, code) in dst.as_chunks_mut::<8>().0.iter_mut().zip(codes.as_chunks::<5>().0) {
+                let lo = u32::from_le_bytes(code[..4].try_into().unwrap());
+                let hi = u32::from_le_bytes(code[1..].try_into().unwrap());
+                // Two overlapping loads cover exactly five bytes; code
+                // four begins at bit 12 in the word starting at byte one.
+                let pair = _mm256_set_m128i(_mm_set1_epi32(hi as i32), _mm_set1_epi32(lo as i32));
+                let ix = _mm256_srlv_epi32(pair, _mm256_setr_epi32(0, 5, 10, 15, 12, 17, 22, 27));
+                let ix = _mm256_slli_epi32::<3>(_mm256_and_si256(ix, _mm256_set1_epi32(31)));
+                let values = _mm256_i32gather_ps::<4>(tab.as_ptr().add(l), ix);
+                _mm256_storeu_ps(c.as_mut_ptr(), values);
+            }
+        }
+    }
+}
+
 /// Decode FOUR rows' q4tp group scales at once. The scalar
 /// [`Q4tpView::scales_into`] costs ~364 cycles a row — two libm `exp2`
 /// calls plus the 31-step serial `t *= ratio` ladder chain — and the
@@ -7673,21 +7720,20 @@ unsafe fn q4tp_scales_lanes(
             let v = vs4[l];
             let codes = &v.codes[r * v.stride..(r + 1) * v.stride];
             let dst = &mut out[(done + l) * gpr..(done + l + 1) * gpr];
-            let mut chunks = dst.chunks_exact_mut(8);
-            let mut ci = 0usize;
-            for c in &mut chunks {
-                let w = u64::from(codes[ci])
-                    | u64::from(codes[ci + 1]) << 8
-                    | u64::from(codes[ci + 2]) << 16
-                    | u64::from(codes[ci + 3]) << 24
-                    | u64::from(codes[ci + 4]) << 32;
-                for (k, o) in c.iter_mut().enumerate() {
-                    *o = tabc[(((w >> (5 * k)) & 31) as usize) * 4 + l];
+            // Eight 5-bit codes fit in two overlapping 32-bit loads, even
+            // at the end of the last row. Code 4 starts at bit 20 - 8 of hi.
+            // Count full blocks by groups, not bytes: seven codes also take five bytes.
+            let (chunks, rest) = dst.as_chunks_mut::<8>();
+            let (blocks, tail) = codes.split_at(chunks.len() * 5);
+            for (c, code) in chunks.iter_mut().zip(blocks.as_chunks::<5>().0) {
+                let lo = u32::from_le_bytes(code[..4].try_into().unwrap());
+                let hi = u32::from_le_bytes(code[1..].try_into().unwrap());
+                for k in 0..4 {
+                    c[k] = tabc[(((lo >> (5 * k)) & 31) as usize) * 4 + l];
+                    c[k + 4] = tabc[(((hi >> (12 + 5 * k)) & 31) as usize) * 4 + l];
                 }
-                ci += 5;
             }
-            let tail = &codes[ci..];
-            for (k, o) in chunks.into_remainder().iter_mut().enumerate() {
+            for (k, o) in rest.iter_mut().enumerate() {
                 *o = tabc[q4tp_code(tail, k) * 4 + l];
             }
         }
@@ -8844,6 +8890,7 @@ unsafe fn q4tp_rows_float_multi_avx2<const R: usize, const B: usize, const FMA: 
     debug_assert!(scales.len() >= R * gpr);
     let mut acc = [[0.0f32; B]; R];
     let mut acc4 = _mm_setzero_ps();
+    let mut tail = _mm_setzero_ps();
     unsafe {
         let base_w = nib.as_ptr().add(r * gpr * Q4TP_NIB);
         for gi in (0..gpr).step_by(8) {
@@ -8919,9 +8966,10 @@ unsafe fn q4tp_rows_float_multi_avx2<const R: usize, const B: usize, const FMA: 
                 pair_b!(2);
                 pair_b!(3);
             }
-            if FMA && R * B == 4 {
-                // Four rows of one input, two of two, or one of four.
-                let mut scaled = [_mm256_setzero_ps(); 4];
+            if FMA && (4..=6).contains(&(R * B)) {
+                // Reduce four independent results and keep any remaining
+                // cells in a second register, never reordering their sums.
+                let mut scaled = [_mm256_setzero_ps(); 8];
                 let perm = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
                 for q in 0..R {
                     let scv = _mm256_permutevar8x32_ps(_mm256_loadu_ps(scales.as_ptr().add(q * gpr + gi)), perm);
@@ -8932,6 +8980,9 @@ unsafe fn q4tp_rows_float_multi_avx2<const R: usize, const B: usize, const FMA: 
                     }
                 }
                 acc4 = q4tp_add_groups4(acc4, &scaled);
+                if R * B > 4 {
+                    tail = q4tp_add_groups4(tail, &scaled[4..]);
+                }
                 continue;
             }
             let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
@@ -8953,9 +9004,14 @@ unsafe fn q4tp_rows_float_multi_avx2<const R: usize, const B: usize, const FMA: 
                 }
             }
         }
-        if FMA && R * B == 4 {
+        if FMA && (4..=6).contains(&(R * B)) {
             // Four contiguous f32 cells, in row-major order.
             _mm_storeu_ps(acc.as_flattened_mut().as_mut_ptr(), acc4);
+            if R * B > 4 {
+                let mut rest = [0.0f32; 4];
+                _mm_storeu_ps(rest.as_mut_ptr(), tail);
+                acc.as_flattened_mut()[4..].copy_from_slice(&rest[..R * B - 4]);
+            }
         }
     }
     *out = acc;
@@ -8978,6 +9034,32 @@ unsafe fn q4tp_host_float_chunk<const B: usize, const LEVEL: u8>(
         return unsafe { q4tp_host_float_chunk_avx512::<B>(v, start, end, xps, cols, rows, out_off, out) };
     }
     let gpr = cols / GROUP_SIZE;
+    let mut start = start;
+    // One input per expert is the common decode miss, even when the
+    // verifier processes several tokens. Share ladder setup between two
+    // four-row dots without changing the order of their accumulations.
+    if B == 1 && LEVEL == 1 && !v.zero_rung && gpr != 0 && std::is_x86_feature_detected!("f16c") {
+        with_krow(8 * gpr, |sc| {
+            while start + 8 <= end {
+                // SAFETY: the caller validated the rows and AVX2/FMA.
+                // These eight rows belong to this worker, even on a split job.
+                unsafe {
+                    q4tp_scales_eight(v, start, gpr, sc);
+                    for offset in [0, 4] {
+                        let mut vals = [[0.0f32; B]; 4];
+                        q4tp_rows_float_multi_avx2::<4, B, true>(v.nib, start + offset, gpr, xps, &sc[offset * gpr..], &mut vals);
+                        for (q, row) in vals.iter().enumerate() {
+                            *out.at(out_off * rows + start + offset + q) = row[0];
+                        }
+                    }
+                }
+                start += 8;
+            }
+        });
+        if start == end {
+            return;
+        }
+    }
     with_krow(4 * gpr, |sc| {
         for r in (start..end).step_by(4) {
             let n = (end - r).min(4);
@@ -9869,14 +9951,13 @@ pub(crate) fn tiledp_matmat_host_own_then(
                 i += 1;
             }
         };
-        // The host kernel decodes four scale ladders together. End each
-        // grain on a tile boundary instead of paying for up to three
-        // single-row ladders per worker chunk. Short down projections
-        // also need enough chunks to keep the last workers busy.
+        // Keep worker boundaries on full ladder tiles. The AVX2 single-input
+        // path decodes eight rows together; the other paths need four.
         let rows = first[sets.len()].min(ROW_LIMIT.with(|c| c.get()));
         let dispatch = |job: &(dyn Fn(usize, usize) + Sync)| match pool {
             Some(p) if rows >= 256 => {
-                let grain = (rows / ((p.n_workers() + 1) * 8)).max(16).next_multiple_of(4);
+                let tile = if level == 1 && std::is_x86_feature_detected!("f16c") && inputs.iter().any(|x| x.len() == 1) { 8 } else { 4 };
+                let grain = (rows / ((p.n_workers() + 1) * 8)).max(16).next_multiple_of(tile);
                 p.run_rows_grain(rows, grain, job);
             }
             _ => job(0, rows),
@@ -20293,6 +20374,55 @@ mod tests {
 
     #[test]
     #[cfg(target_arch = "x86_64")]
+    fn q4tp_scale_blocks_match_individual_rows_with_every_tail() {
+        if !avx2_enabled() {
+            return;
+        }
+        let rows = [3, 1, 0, 2];
+        for gpr in 1..=24 {
+            let cols = gpr * GROUP_SIZE;
+            let bytes = synth_q4tp(rows.len(), cols);
+            let v = Q4tpView::new(&bytes, rows.len(), cols);
+            let mut got = vec![f32::NAN; rows.len() * gpr];
+            // SAFETY: AVX2 checked, four valid rows and one output per group.
+            unsafe { q4tp_scales_lanes(&[&v; 4], &rows, gpr, &mut got) };
+            for (r, scales) in rows.into_iter().zip(got.chunks_exact(gpr)) {
+                let mut want = vec![0.0; gpr];
+                v.scales_into(r, gpr, &mut want);
+                assert!(scales.iter().zip(want).all(|(a, b)| a.to_bits() == b.to_bits()), "gpr={gpr} row={r}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn q4tp_eight_scales_match_two_four_row_ladders() {
+        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c")) {
+            return;
+        }
+        // The last load ends on the last byte of the last row, with a
+        // nonzero start and an unaligned destination. Include all 32 codes.
+        let ids = [1, 2, 3, 4, 5, 6, 7, 8];
+        for gpr in [8, 32, 48, 136, 176, 224] {
+            let cols = gpr * GROUP_SIZE;
+            let bytes = synth_q4tp(9, cols);
+            let v = Q4tpView::new(&bytes, 9, cols);
+            let mut expected = vec![0.0; 8 * gpr];
+            let mut actual = vec![f32::NAN; 8 * gpr + 2];
+            // SAFETY: CPU features checked; rows 1..9 and both outputs are complete.
+            unsafe {
+                q4tp_scales_lanes(&[&v; 8], &ids, gpr, &mut expected);
+                q4tp_scales_eight(&v, 1, gpr, &mut actual[1..=8 * gpr]);
+            }
+            assert!(actual[0].is_nan() && actual[8 * gpr + 1].is_nan());
+            for (i, (&got, want)) in actual[1..].iter().zip(expected).enumerate() {
+                assert_eq!(got.to_bits(), want.to_bits(), "gpr={gpr} at {i}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
     fn q4tp_packed_inputs_are_bitwise_scalar() {
         let mut packed = Vec::new();
         for cols in [0, 256, 1536, 5120, 7168, 256] {
@@ -20403,7 +20533,8 @@ mod tests {
         let gpr = cols / GROUP_SIZE;
         let mut sc = vec![0.0f32; gpr];
         let levels: &[u8] = if std::is_x86_feature_detected!("avx512f") { &[1, 2] } else { &[1] };
-        for (b, &level) in [1usize, 2, 3, 4, 5, 6, 8].iter().flat_map(|&b| levels.iter().map(move |l| (b, l))) {
+        // Include the single-input fast path at a nonzero output offset (6+1).
+        for (b, &level) in (1usize..=12).flat_map(|b| levels.iter().map(move |l| (b, l))) {
             let xs: Vec<f32> = (0..b * cols).map(|i| (((i * 7919 + 31) % 1009) as f32 - 504.0) / 400.0).collect();
             let packed: Vec<Vec<f32>> = xs.chunks_exact(cols).map(|x| q4tp_float_groups_input(x, level == 1)).collect();
             let xps: Vec<&[f32]> = packed.iter().map(Vec::as_slice).collect();
