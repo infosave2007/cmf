@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.83] — 2026-12-30
+
 ### Added
 - MiniCPM-o 5.5: convert the upstream checkpoint, then use text, images, video frames and audio
   together in one local turn. With the built-in Token2wav pack, `--speech-out` and non-streaming
