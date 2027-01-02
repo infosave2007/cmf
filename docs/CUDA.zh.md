@@ -5,6 +5,9 @@
 cortiq 通过 wgpu（Vulkan、DX12、Metal）和自己的 Metal 路径在 GPU 上运行。在 NVIDIA 显卡上还有第三条路：
 原生 CUDA 后端。它是实验性的，默认关闭：由构建 feature 打开，由环境变量选择。
 
+从 v0.9.85 起，Linux x86-64 版本还提供 `cortiq-x86_64-unknown-linux-gnu-cuda.tar.gz`。
+该构建已启用 CUDA 功能。使用 `CMF_GPU=cuda` 选择此后端，仍需安装下文列出的驱动程序和库。
+
 ```bash
 cargo install cortiq-cli --features cuda      # 或在源码目录中：cargo build --release -p cortiq-cli --features cuda
 CMF_GPU=cuda cortiq run spark-x2.6-4b-q4tp-turbo.cmf --prompt "..." --greedy --no-think

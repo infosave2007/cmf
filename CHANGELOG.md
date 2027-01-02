@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added single-stream benchmarks for long prompts, code, and exact answers. CUDA is
   optional: `cargo install cortiq-cli --version =0.9.85 --locked --features cuda`.
 
+### Distribution
+- Added `cortiq-x86_64-unknown-linux-gnu-cuda.tar.gz` for native CUDA on Linux x86-64.
+  The standard archives are unchanged. See [runtime requirements](docs/CUDA.md).
+
 ## [0.9.84] — 2026-12-31
 
 ### Added
