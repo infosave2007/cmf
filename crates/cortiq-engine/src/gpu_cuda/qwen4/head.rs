@@ -132,9 +132,14 @@ pub(super) struct ScanFuncs {
 
 impl ScanFuncs {
     /// None without BF16 tensor cores or with `CMF_QWEN_HEAD_SCAN=0`. Default
-    /// to the draft scan on Blackwell and on the RTX 3060's architecture.
+    /// to the draft scan on Blackwell, SM 8.6 and L4. Other Ada cards
+    /// have very different bandwidth; don't opt them in on L4 measurements.
     pub(super) fn load(c: &Ctx, get: impl Fn(&str) -> Res<cs::CUfunction>) -> Res<Option<Self>> {
-        let scan = if arch_num(c) == 86 { tc_switch_86("CMF_QWEN_HEAD_SCAN") } else { tc_switch("CMF_QWEN_HEAD_SCAN") };
+        let scan = if arch_num(c) == 86 || c.name == "NVIDIA L4" {
+            tc_switch_86("CMF_QWEN_HEAD_SCAN")
+        } else {
+            tc_switch("CMF_QWEN_HEAD_SCAN")
+        };
         if !scan || arch_num(c) < 80 {
             return Ok(None);
         }
