@@ -2292,6 +2292,80 @@ fn q4t_attend_sp2(@builtin(workgroup_id) wid: vec3<u32>,
     }
 }
 
+// Apple, eight query heads per KV head and 256 channels. Keep sp2's
+// eight interleaved slices, left-to-right score/denominator sums and
+// chunk boundaries. One lane now owns one score and one V dimension.
+// All scratch read below is written for every live key, even on a short
+// last chunk; no reliance on zero-initialized threadgroup memory.
+@group(0) @binding(0) var<storage, read> sp8_q: array<vec4<f32>>;
+var<workgroup> sp8_qs: array<vec4<f32>, 512>;
+var<workgroup> sp8_part: array<f32, 2048>;
+var<workgroup> sp8_sc: array<f32, 256>;
+@compute @workgroup_size(256)
+fn q4t_attend_sp8(@builtin(workgroup_id) wid: vec3<u32>,
+                  @builtin(local_invocation_index) lid: u32) {
+    let t = wid.z;
+    let tab = sp_tab[t];
+    let j0 = wid.y * 32u;
+    let base = (t * sp_p.nsp + wid.y) * sp_p.nh + wid.x * 8u;
+    if (j0 >= tab.w) {
+        if (lid < 8u) { sp_ml[base + lid] = vec2<f32>(-3.0e38, 0.0); }
+        return;
+    }
+    let n = min(32u, tab.w - j0);
+    let qb = t * (sp_p.qs >> 2u) + wid.x * 512u;
+    sp8_qs[lid] = sp8_q[qb + lid];
+    sp8_qs[lid + 256u] = sp8_q[qb + lid + 256u];
+    if (lid < n) {
+        var key = j0 + lid;
+        if (tab.z != tab.y) { key = sp_idx[t * sp_p.is + key]; }
+        sp_kp[lid] = (wid.x * sp_p.cap + key) * 256u;
+    }
+    workgroupBarrier();
+    let j = lid >> 3u;
+    let sl = lid & 7u;
+    if (j < n) {
+        let kb = (sp_kp[j] >> 2u) + sl;
+        var kr: array<vec4<f32>, 8>;
+        for (var e = 0u; e < 8u; e++) { kr[e] = sp2_k4[kb + 8u * e]; }
+        for (var g = 0u; g < 8u; g++) {
+            var a = 0.0;
+            for (var e = 0u; e < 8u; e++) {
+                a = a + dot(kr[e], sp8_qs[g * 64u + sl + 8u * e]);
+            }
+            sp8_part[g * 256u + lid] = a;
+        }
+    }
+    workgroupBarrier();
+    let key = lid & 31u;
+    let head = lid >> 5u;
+    if (key < n) {
+        var a = 0.0;
+        for (var i = 0u; i < 8u; i++) { a = a + sp8_part[lid * 8u + i]; }
+        sp8_sc[lid] = a * sp_p.scale;
+    }
+    workgroupBarrier();
+    if (lid < 8u) {
+        var mx = -3.0e38;
+        for (var i = 0u; i < n; i++) { mx = max(mx, sp8_sc[lid * 32u + i]); }
+        sp_mx[lid] = mx;
+    }
+    workgroupBarrier();
+    if (key < n) { sp8_sc[lid] = exp(sp8_sc[lid] - sp_mx[head]); }
+    workgroupBarrier();
+    if (lid < 8u) {
+        var den = 0.0;
+        for (var i = 0u; i < n; i++) { den = den + sp8_sc[lid * 32u + i]; }
+        sp_ml[base + lid] = vec2<f32>(sp_mx[lid], den);
+    }
+    var acc: array<f32, 8>;
+    for (var i = 0u; i < n; i++) {
+        let v = sp_v[sp_kp[i] + lid];
+        for (var g = 0u; g < 8u; g++) { acc[g] = acc[g] + sp8_sc[g * 32u + i] * v; }
+    }
+    for (var g = 0u; g < 8u; g++) { sp_o[(base + g) * 256u + lid] = acc[g]; }
+}
+
 // Fold the chunks of every (head, token): out = gate(σ) · Σ e^{m_s−M} o_s / Σ e^{m_s−M} l_s.
 struct TcbP { nh: u32, hd: u32, ch: u32, nsp: u32, ps: u32, gs: u32, os: u32, _a: u32 };
 @group(0) @binding(0) var<storage, read>       cb_o    : array<f32>;
@@ -6800,6 +6874,7 @@ pub(crate) struct Pipes {
     t_idx_build: wgpu::ComputePipeline,
     t_attend: wgpu::ComputePipeline,
     t_attend_sp: wgpu::ComputePipeline,
+    t_attend_sp8: Option<wgpu::ComputePipeline>,
     t_attend_cmb: wgpu::ComputePipeline,
     t_f16_pair_mm: wgpu::ComputePipeline,
     t_pair_sum: wgpu::ComputePipeline,
@@ -7671,13 +7746,16 @@ const SM_KC: usize = 8;
 /// staged `SM_KC` groups at once in workgroup memory, each weight word dequantized once
 /// for all of them (nibble − 8, scale exp2(lo + code·step)) into `tb` f32 sums a matrix.
 /// The per-winner kernels (`q4g_gu_q4tp4`) dequantize a word once a (token, expert) winner.
-fn sm_wgsl(tb: usize) -> String {
+fn sm_wgsl(tb: usize, packed: bool, tail: bool) -> String {
     use std::fmt::Write;
     let kc = SM_KC;
     let xs = tb * kc * 8;
     let mut s = String::new();
     s += "enable wgpu_binding_array;\n";
-    s += "struct SmBank { words: array<u32> };\n";
+    // mm_ok requires both Q4TP matrix dimensions to be multiples of 64:
+    // each bank slot, nibble plane and 32-column group is 16-byte aligned.
+    let word = if packed { "vec4<u32>" } else { "u32" };
+    let _ = writeln!(s, "struct SmBank {{ words: array<{word}> }};");
     s += "struct SmGuP { gpr: u32, inter: u32, slots: u32, mat16: u32, lim: f32, segment_slots: u32, p0: u32, p1: u32 };\n";
     s += "struct SmDnP { gpr: u32, hidden: u32, slots: u32, mat16: u32, segment_slots: u32, p0: u32, p1: u32, p2: u32 };\n";
     s += "@group(0) @binding(0) var<storage, read>       smg_gw  : binding_array<SmBank, 8>;\n";
@@ -7700,6 +7778,23 @@ fn sm_wgsl(tb: usize) -> String {
     s += "fn sm_n4(w: u32, sh: u32) -> vec4<f32> {\n";
     s += "    return vec4<f32>((vec4<u32>(w >> sh) >> vec4<u32>(0u, 4u, 8u, 12u)) & vec4<u32>(15u)) - vec4<f32>(8.0);\n}\n";
     for (f, b) in [("sm_gw", "smg_gw"), ("sm_uw", "smg_uw"), ("sm_dw", "smd_w")] {
+        if packed {
+            // Eight groups share five scale-code bytes. Read the two covering
+            // words just once, including at unaligned offsets; clamp the second
+            // address at the row end for a final tile shorter than eight groups.
+            // Normalize into two sets of four 5-bit codes. The split shift
+            // handles shift == 0 without a shift by the word width.
+            let _ = writeln!(s, r#"
+fn {f}(seg: u32, o: u32) -> u32 {{ return {b}[seg].words[o >> 2u][o & 3u]; }}
+fn {f}c(seg: u32, off: u32, last: u32) -> vec2<u32> {{
+    let shift = (off & 3u) * 8u;
+    let a = {f}(seg, off >> 2u);
+    let b = {f}(seg, min(off + 4u, last) >> 2u);
+    let lo = (a >> shift) | ((b << 1u) << (31u - shift));
+    return vec2<u32>(lo, (lo >> 20u) | ((b >> shift) << 12u));
+}}"#);
+            continue;
+        }
         let _ = writeln!(s, "fn {f}(seg: u32, o: u32) -> u32 {{ return {b}[seg].words[o]; }}");
         // five code bits at bit `bit` of the code bytes from byte `c0`
         let _ = writeln!(
@@ -7727,6 +7822,9 @@ fn sm_wgsl(tb: usize) -> String {
             "    if (lid == 0u) {{ var h = vec4<u32>(0u); if (wid.y < {seg}[4096].x) {{ h = {seg}[wid.y]; }} sm_hdr = h; }}"
         );
         s += "    let hdr = workgroupUniformLoad(&sm_hdr);\n    let cnt = hdr.z;\n";
+        if tail {
+            s += "    if (cnt == 0u) { return; }\n";
+        }
         let _ = writeln!(s, "    let seg = hdr.x / {p}.segment_slots;\n    let local = hdr.x - seg * {p}.segment_slots;");
         let _ = writeln!(s, "    let gpr = {p}.gpr;\n    let rows = {p}.{rows};\n    let base16 = local * {p}.mat16;");
         s += "    let cst = (gpr * 5u + 7u) / 8u;\n    let row = wid.x * 64u + lid;\n    let r = min(row, rows - 1u);\n";
@@ -7755,14 +7853,34 @@ fn sm_wgsl(tb: usize) -> String {
         }
         let _ = writeln!(s, "        for (var k0 = 0u; k0 < gpr; k0 = k0 + {kc}u) {{");
         s += "            workgroupBarrier();\n";
-        let _ = writeln!(s, "            for (var e = lid; e < {xs}u; e = e + 64u) {{");
+        if tail {
+            // One group handles one expert; active rows are uniform over
+            // every lane. No workgroup barrier depends on the last tile's size.
+            let _ = writeln!(s, "            let live = min(cnt - tb, {tb}u);");
+            let _ = writeln!(s, "            for (var e = lid; e < live * {}u; e = e + 64u) {{", kc * 8);
+        } else {
+            let _ = writeln!(s, "            for (var e = lid; e < {xs}u; e = e + 64u) {{");
+        }
         let _ = writeln!(s, "                let t = e / {}u;\n                let o = e - t * {}u;", kc * 8, kc * 8);
         s += "                let xr = sm_xr[t];\n                var v = vec4<f32>(0.0);\n";
         let _ = writeln!(s, "                if (xr != 0xFFFFFFFFu && k0 * 8u + o < gpr * 8u) {{ v = {xin}[xr + k0 * 8u + o]; }}");
         s += "                sm_x[e] = v;\n            }\n            workgroupBarrier();\n";
         let _ = writeln!(s, "            let kn = min({kc}u, gpr - k0);");
+        let planes: &[(&str, &str)] = if gu { &[("g", "smg_gw"), ("u", "smg_uw")] } else { &[("d", "smd_w")] };
+        if packed {
+            s += "            let off = cod8 + ((k0 * 5u) >> 3u);\n";
+            for &(a, _) in planes {
+                let _ = writeln!(s, "            let codes_{a} = sm_{a}wc(seg, off, cod8 + cst - 1u);");
+            }
+        }
         s += "            for (var kk = 0u; kk < kn; kk = kk + 1u) {\n                let k = k0 + kk;\n";
-        if gu {
+        if packed {
+            for &(a, bank) in planes {
+                let _ = writeln!(s, "                let code_{a} = (codes_{a}[kk >> 2u] >> ((kk & 3u) * 5u)) & 31u;");
+                let _ = writeln!(s, "                let s{a} = exp2(pl{a}.x + f32(code_{a}) * pl{a}.y);");
+                let _ = writeln!(s, "                let word_{a} = {bank}[seg].words[(w0 >> 2u) + k];");
+            }
+        } else if gu {
             s += "                let sg = exp2(plg.x + f32(sm_gwc(seg, cod8, k * 5u)) * plg.y);\n";
             s += "                let su = exp2(plu.x + f32(sm_uwc(seg, cod8, k * 5u)) * plu.y);\n";
         } else {
@@ -7770,15 +7888,25 @@ fn sm_wgsl(tb: usize) -> String {
         }
         for j in 0..4 {
             s += "                {\n";
+            for &(a, _) in planes {
+                if packed {
+                    let _ = writeln!(s, "                    let q{a} = word_{a}[{j}u];");
+                } else {
+                    let _ = writeln!(s, "                    let q{a} = sm_{a}w(seg, w0 + k * 4u + {j}u);");
+                }
+            }
             if gu {
-                let _ = writeln!(s, "                    let qg = sm_gw(seg, w0 + k * 4u + {j}u);\n                    let qu = sm_uw(seg, w0 + k * 4u + {j}u);");
                 s += "                    let ga = sm_n4(qg, 0u) * sg;\n                    let gb = sm_n4(qg, 16u) * sg;\n";
                 s += "                    let ua = sm_n4(qu, 0u) * su;\n                    let ub = sm_n4(qu, 16u) * su;\n";
             } else {
-                let _ = writeln!(s, "                    let qd = sm_dw(seg, w0 + k * 4u + {j}u);");
                 s += "                    let da = sm_n4(qd, 0u) * sd;\n                    let db = sm_n4(qd, 16u) * sd;\n";
             }
             for t in 0..tb {
+                // Keep each valid row's k/j/dot walk unchanged. Row zero
+                // always exists; do not touch unstaged padding in shorter runs.
+                if tail && t > 0 {
+                    let _ = writeln!(s, "                    if (live > {t}u) {{");
+                }
                 let o = t * kc * 8;
                 let _ = writeln!(
                     s,
@@ -7790,6 +7918,9 @@ fn sm_wgsl(tb: usize) -> String {
                     let _ = writeln!(s, "                      g{t} = g{t} + dot(ga, xa) + dot(gb, xb); u{t} = u{t} + dot(ua, xa) + dot(ub, xb); }}");
                 } else {
                     let _ = writeln!(s, "                      d{t} = d{t} + dot(da, xa) + dot(db, xb); }}");
+                }
+                if tail && t > 0 {
+                    s += "                    }\n";
                 }
             }
             s += "                }\n";
@@ -7912,7 +8043,10 @@ fn build_sm(
     let si = c.device.push_error_scope(wgpu::ErrorFilter::Internal);
     let sv = c.device.push_error_scope(wgpu::ErrorFilter::Validation);
     let tb = sm_tb();
-    let module = qwen_module(c, "qwen4-sm", &sm_wgsl(tb));
+    let apple = c.adapter_info.backend == wgpu::Backend::Metal && c.adapter_info.name.starts_with("Apple");
+    let packed = apple && std::env::var("CMF_QWEN_SM_PACKED").as_deref() != Ok("0");
+    let tail = apple && std::env::var("CMF_QWEN_SM_TAIL").as_deref() != Ok("0");
+    let module = qwen_module(c, "qwen4-sm", &sm_wgsl(tb, packed, tail));
     let mk = |ep: &str, layout: &wgpu::PipelineLayout| {
         c.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(ep),
@@ -7935,7 +8069,7 @@ fn build_sm(
         let _ = c.device.poll(wgpu::PollType::wait_indefinitely());
         return None;
     }
-    tracing::info!("qwen4 prompt experts on scalar tiles (q4g_sm_gu / q4g_sm_dn, {tb} tokens a pass)");
+    tracing::info!("qwen4 prompt experts on scalar tiles (q4g_sm_gu / q4g_sm_dn, {tb} tokens a pass, packed={packed}, tail={tail})");
     Some((pg, pd))
 }
 
@@ -8523,6 +8657,10 @@ fn build_pipes(c: &Ctx) -> Option<Pipes> {
         t_idx_build: pipe("q4t_idx_build"),
         t_attend: pipe("q4t_attend"),
         t_attend_sp: pipe(if attn_sp2() { "q4t_attend_sp2" } else { "q4t_attend_sp" }),
+        t_attend_sp8: (attn_sp2() && c.adapter_info.backend == wgpu::Backend::Metal
+            && c.adapter_info.name.starts_with("Apple")
+            && std::env::var("CMF_QWEN_SP8").as_deref() != Ok("0"))
+            .then(|| pipe("q4t_attend_sp8")),
         t_attend_cmb: pipe("q4t_attend_cmb"),
         t_f16_pair_mm: pipe("q4t_f16_pair_mm"),
         t_pair_sum: pipe("q4t_pair_sum"),
@@ -13402,6 +13540,8 @@ pub(crate) struct Pending {
     total: u64,
     parts: Vec<(u64, u64)>,
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// An early route readback must not block on the following warm MoE.
+    until: Option<wgpu::SubmissionIndex>,
 }
 
 /// Submit the encoder with copies of `parts` into one of the staging
@@ -13445,6 +13585,7 @@ pub(crate) fn submit_async(
         total: total.max(16),
         parts: offs,
         done,
+        until: None,
     })
 }
 
@@ -13464,13 +13605,25 @@ pub(crate) fn submit_chain(
 /// still runs the previous one, instead of on the critical path between
 /// that frame's fence and this frame's submit.
 /// One frame's ordered command buffers (deferred Metal 4 CBs + final wgpu CB).
-pub(crate) struct FrameBatch(pub(crate) Vec<wgpu::CommandBuffer>);
+pub(crate) struct FrameBatch {
+    commands: Vec<wgpu::CommandBuffer>,
+    warm: Option<wgpu::CommandBuffer>,
+}
 
 /// Replay a frame's encoder into a `FrameBatch` (draining any deferred Metal 4 CBs).
 pub(crate) fn finish_frame(enc: wgpu::CommandEncoder) -> FrameBatch {
     let mut cbs = super::metal4::take_deferred();
     cbs.push(finish_enc(enc));
-    FrameBatch(cbs)
+    FrameBatch { commands: cbs, warm: None }
+}
+
+/// A split frame has already copied the picks and MoE inputs into its
+/// readback stage before the warm experts. Finish both halves ahead of time.
+pub(crate) fn finish_routed_frame(enc: wgpu::CommandEncoder, route: Option<wgpu::CommandEncoder>) -> FrameBatch {
+    let Some(first) = route else { return finish_frame(enc) };
+    let mut batch = finish_frame(first);
+    batch.warm = Some(finish_enc(enc));
+    batch
 }
 
 /// Submit a finished frame (after `pre`, the staged expert copies, in the
@@ -13494,7 +13647,7 @@ pub(crate) fn submit_frame(
         return None;
     }
     note_submit(c);
-    c.queue.submit(pre.into_iter().chain(cb.0));
+    let index = c.queue.submit(pre.into_iter().chain(cb.commands));
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let d2 = done.clone();
     stage
@@ -13502,11 +13655,18 @@ pub(crate) fn submit_frame(
         .map_async(wgpu::MapMode::Read, move |_| {
             d2.store(true, std::sync::atomic::Ordering::Release);
         });
+    // Queue the warm half before returning: the next frame's remap and
+    // expert uploads may reuse slots, but their writes cannot overtake it.
+    let until = cb.warm.map(|warm| {
+        submit(c, warm);
+        index
+    });
     Some(Pending {
         stage,
         total: total.max(16),
         parts: vec![(0, total.max(16))],
         done,
+        until,
     })
 }
 
@@ -13522,6 +13682,7 @@ impl Pending {
     pub(crate) fn wait(self) -> Option<Vec<u8>> {
         let c = ctx()?;
         let slice = self.stage.slice(..self.total);
+        let fence = wgpu::PollType::Wait { submission_index: self.until, timeout: None };
         if spin_wait() {
             let t0 = std::time::Instant::now();
             let limit = spin_limit();
@@ -13531,7 +13692,7 @@ impl Pending {
                     break;
                 }
                 if t0.elapsed() > limit {
-                    if c.device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
+                    if c.device.poll(fence).is_err() {
                         crate::gpu::mark_lost("qwen4 frame readback");
                         self.stage.unmap();
                         return None;
@@ -13540,7 +13701,7 @@ impl Pending {
                 }
                 std::hint::spin_loop();
             }
-        } else if c.device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
+        } else if c.device.poll(fence).is_err() {
             crate::gpu::mark_lost("qwen4 frame readback");
             self.stage.unmap();
             return None;
@@ -14729,8 +14890,13 @@ pub(crate) fn can_split_route() -> bool {
         && !ts_probe() && !skip("route") && !skip("experts")
 }
 
-/// With an identity remap the router writes expert IDs instead of slots. Allow
-/// the streamed prompt to fill just those slots before the expert dispatches.
+pub(crate) enum RouteSplit<'a> {
+    /// Streamed prompt: read logical IDs and fill slots before encoding the MoE.
+    Admit(&'a mut dyn FnMut(&mut [u32], std::time::Duration) -> Option<()>),
+    /// Decode: keep the first encoder to append readback copies after routing.
+    Early(&'a mut Option<wgpu::CommandEncoder>),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_layer_with_admission(
     enc: &mut wgpu::CommandEncoder,
@@ -14747,7 +14913,7 @@ pub(crate) fn encode_layer_with_admission(
     ple_rows: &[Vec<f32>],
     inject_prev: bool,
     snapshot: bool,
-    admit: Option<&mut dyn FnMut(&mut [u32], std::time::Duration) -> Option<()>>,
+    split: Option<RouteSplit<'_>>,
 ) -> Option<LayerOut> {
     let c = ctx()?;
     let p = pipes(c)?;
@@ -16226,7 +16392,8 @@ pub(crate) fn encode_layer_with_admission(
                             dispatch(
                                 c,
                                 &mut pass,
-                                &p.t_attend_sp,
+                                p.t_attend_sp8.as_ref().filter(|_| groups == 8 && hd == 256 && CH == 32)
+                                    .unwrap_or(&p.t_attend_sp),
                                 bc,
                                 524,
                                 "qwen4t-attend-sp",
@@ -16880,7 +17047,11 @@ pub(crate) fn encode_layer_with_admission(
         ts_pass(pass, 6);
         capture_rows(c, pass, d.phys(li), nt, &x2, hs, &logits, es(g.n_experts * 4), hidden, g.n_experts);
     }
-    if let Some(admit) = admit {
+    if let Some(RouteSplit::Early(first)) = split {
+        drop(pass_opt.take());
+        flush_pass(&*enc);
+        *first = Some(std::mem::replace(enc, new_encoder("qwen4-warm-experts")?));
+    } else if let Some(RouteSplit::Admit(admit)) = split {
         // One fence per layer, not per token. Keep the activations, router
         // scores, softmax weights and shared gate on device. submit_readback
         // rounds each part up to 16 bytes; padding is not another selection.
@@ -18762,7 +18933,7 @@ pub(crate) fn whole(b: &wgpu::Buffer) -> Rng {
 pub(crate) fn submit_indexed(pre: Option<wgpu::CommandBuffer>, cb: FrameBatch) -> Option<wgpu::SubmissionIndex> {
     let c = ctx()?;
     note_submit(c);
-    Some(c.queue.submit(pre.into_iter().chain(cb.0)))
+    Some(c.queue.submit(pre.into_iter().chain(cb.commands).chain(cb.warm)))
 }
 
 /// Block until submission `idx` has run on the card.
@@ -19611,8 +19782,10 @@ mod shader_tests {
     /// The scalar-tile expert GEMMs (`sm_wgsl`) at every token count `sm_tb` takes.
     #[test]
     fn qwen4_sm_shader_validates() {
-        for tb in [4, 8, 16] {
-            let src = super::sm_wgsl(tb);
+        for (tb, packed, tail) in [4, 8, 16].into_iter().flat_map(|tb| {
+            [(tb, false, false), (tb, true, false), (tb, false, true), (tb, true, true)]
+        }) {
+            let src = super::sm_wgsl(tb, packed, tail);
             let module = wgpu::naga::front::wgsl::parse_str(&src)
                 .unwrap_or_else(|e| panic!("qwen4 sm WGSL ({tb}) must parse: {}", e.emit_to_string(&src)));
             wgpu::naga::valid::Validator::new(
@@ -19690,6 +19863,7 @@ mod shader_tests {
             "q4t_attend",
             "q4t_attend_sp",
             "q4t_attend_sp2",
+            "q4t_attend_sp8",
             "q4t_attend_cmb",
             "q4t_f16_pair_mm",
             "q4t_pair_sum",
@@ -19961,8 +20135,8 @@ mod hc3_device_tests {
     }
 
     /// The split-key GQA attention (`q4t_attend_sp` + `q4t_attend_cmb`) against the
-    /// per-head kernel it replaces: three tokens attending 70, 33 and 1 positions of a
-    /// two-KV-head cache, 24 query heads of 256, each through its sigmoid gate.
+    /// per-head kernel it replaces. Also compare the Metal 8-head specialization
+    /// bit for bit against sp2, including the chunk fold and sigmoid gate.
     #[test]
     fn split_attend_matches_per_head_kernel() {
         let Some(c) = ctx() else {
@@ -19973,8 +20147,16 @@ mod hc3_device_tests {
             eprintln!("qwen4 kernels unavailable on this adapter: skipped");
             return;
         };
-        let (nh, nkv, hd, cap, nt) = (24usize, 2usize, 256usize, 96usize, 3usize);
-        let ms = [70usize, 33, 1];
+        check_split_attend(c, p, 24);
+        if p.t_attend_sp8.is_some() {
+            check_split_attend(c, p, 16);
+        }
+    }
+
+    fn check_split_attend(c: &Ctx, p: &Pipes, nh: usize) {
+        let (nkv, hd, cap) = (2usize, 256usize, 96usize);
+        let ms = [70usize, 33, 1, 32, 64];
+        let nt = ms.len();
         let is = 128usize;
         let mut r = Rnd(0x5A11_7E2D);
         let fill = |r: &mut Rnd, n: usize| -> Vec<f32> { (0..n).map(|_| r.n()).collect() };
@@ -19985,12 +20167,13 @@ mod hc3_device_tests {
         let mut idx = vec![0u32; nt * is];
         let mut tab = vec![0u32; nt * 4];
         for t in 0..nt {
+            // Exercise both sparse and identity lists, short and full chunks.
+            let identity = t >= 3;
             for j in 0..ms[t] {
-                idx[t * is + j] = ((j * 7 + t * 3) % cap) as u32;
+                idx[t * is + j] = if identity { j } else { (j * 7 + t * 3) % cap } as u32;
             }
-            // one complete block, none kept: the kernels read the index list
-            // (kept == complete would take the identity list)
             tab[t * 4 + 1] = 1;
+            tab[t * 4 + 2] = u32::from(identity);
             tab[t * 4 + 3] = ms[t] as u32;
         }
         let up_f = |label: &str, data: &[f32]| -> wgpu::Buffer {
@@ -20039,6 +20222,27 @@ mod hc3_device_tests {
         submit(c, enc.finish());
         let a = train_ops::download(c, &out_a, nt * nh * hd).unwrap();
         let b = train_ops::download(c, &out_b, nt * nh * hd).unwrap();
+        if nh / nkv == 8 && let Some(sp8) = &p.t_attend_sp8 {
+            let bg = bind(sp8, &[&qb, &kb, &vb, &ib, &tb, &po, &pml, &usp]);
+            let mut enc = new_encoder("compare-sp8").unwrap();
+            for buf in [&po, &pml, &out_b] {
+                enc.clear_buffer(buf, 0, None);
+            }
+            {
+                let mut pass = begin_pass(&mut enc);
+                pass.set_pipeline(sp8);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(nkv as u32, nsp as u32, nt as u32);
+                pass.set_pipeline(&p.t_attend_cmb);
+                pass.set_bind_group(0, &bgc, &[]);
+                pass.dispatch_workgroups(nh as u32, nt as u32, 1);
+            }
+            submit(c, enc.finish());
+            let got = train_ops::download(c, &out_b, nt * nh * hd).unwrap();
+            for (i, (x, y)) in b.iter().zip(&got).enumerate() {
+                assert_eq!(x.to_bits(), y.to_bits(), "sp8 element {i}: {x} vs {y}");
+            }
+        }
         let mut worst = 0f32;
         for (i, (x, y)) in a.iter().zip(&b).enumerate() {
             let d = (x - y).abs();

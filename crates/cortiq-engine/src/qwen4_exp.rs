@@ -9509,6 +9509,15 @@ fn forward_tokens_card(
     // speculative prefetch does not bypass `F_NOCACHE` or walk Linux resident caches).
     let la_env = std::env::var("CMF_QWEN_LOOKAHEAD").unwrap_or_default();
     let store_nocache = arena.store.as_ref().is_some_and(|s| s.is_nocache());
+    // A single ungated frame can return its picks while the GPU is still
+    // computing its warm experts. The next frame consumes both results in
+    // the usual order, including during MTP verification.
+    let early_route = store_nocache && !resident_all && chain_len == 1 && cold_on_device
+        && ntok <= q4::TMAX && !latent && !gu_q2 && slots.is_none() && dev.o1.is_none()
+        && (g.n_experts, g.hidden, g.inter) == (256, 2048, 512)
+        && !check && !export && !feed_due && dump_hyper.is_none() && state.span.is_none()
+        && state.profile.is_none() && q4::can_split_route() && !q4::capture_on()
+        && std::env::var("CMF_QWEN_EARLY_ROUTE").as_deref() != Ok("0");
     let store_mmap = arena
         .store
         .as_ref()
@@ -9565,10 +9574,11 @@ fn forward_tokens_card(
                             pf: &mut DevProf,
                             vocab_out: &mut usize|
          -> Result<
-            (wgpu::CommandEncoder, u64, Option<usize>, usize),
+            (q4::FrameBatch, u64, Option<usize>, usize),
             &'static str,
         > {
             let mut enc = q4::new_encoder("qwen4-chain").ok_or("encoder")?;
+            let mut route = None;
             // (the launch probe needs CMF_QWEN_CHAINS=1: the next chain's encode would clear this one's marks)
             q4::dts_reset();
             let merge = q4::merge_guard(&enc);
@@ -9697,7 +9707,9 @@ fn forward_tokens_card(
                     }
                     inject_layer = false;
                 }
-                let out = q4::encode_layer(
+                // All slots present: no I/O to overlap, keep the single submit.
+                let early = early_route && remap.contains(&u32::MAX);
+                let out = q4::encode_layer_with_admission(
                     &mut enc,
                     dev,
                     &model,
@@ -9712,14 +9724,16 @@ fn forward_tokens_card(
                     &ple_rows[pl],
                     inject_layer,
                     snapshot,
+                    early.then_some(q4::RouteSplit::Early(&mut route)),
                 )
                 .ok_or("layer frame declined")?;
                 if lean {
                     continue;
                 }
-                if !q4::copy_to_stage(&mut enc, dev, &out.cold, 0, stage_off, (ntok * cs) as u64)
+                let dst = route.as_mut().unwrap_or(&mut enc);
+                if !q4::copy_to_stage(dst, dev, &out.cold, 0, stage_off, (ntok * cs) as u64)
                     || !q4::copy_to_stage(
-                        &mut enc,
+                        dst,
                         dev,
                         &out.x2,
                         0,
@@ -9735,7 +9749,10 @@ fn forward_tokens_card(
             q4::ts_resolve(&mut enc);
             dev.arm_chain(lo, hi);
             drop(merge);
-            Ok((enc, stage_off, logits_off, lstride))
+            let tf = std::time::Instant::now();
+            let cb = q4::finish_routed_frame(enc, route);
+            pf.finish += tf.elapsed();
+            Ok((cb, stage_off, logits_off, lstride))
         };
         let (cb, stage_off, logits_off, ls) = match prepared.take() {
             Some(p) => p,
@@ -9748,12 +9765,7 @@ fn forward_tokens_card(
                 &mut pf,
                 &mut vocab_out,
             ) {
-                Ok((e, a, b, c)) => {
-                    let tf = std::time::Instant::now();
-                    let cb = q4::finish_frame(e);
-                    pf.finish += tf.elapsed();
-                    (cb, a, b, c)
-                }
+                Ok(frame) => frame,
                 Err(why) => {
                     failed = Some(why);
                     break;
@@ -9836,11 +9848,7 @@ fn forward_tokens_card(
                 &mut pf,
                 &mut vocab_out,
             ) {
-                Ok((e, a, b, c)) => {
-                    let tf = std::time::Instant::now();
-                    prepared = Some((q4::finish_frame(e), a, b, c));
-                    pf.finish += tf.elapsed();
-                }
+                Ok(frame) => prepared = Some(frame),
                 Err(why) => {
                     failed = Some(why);
                     break;
@@ -10753,7 +10761,7 @@ fn forward_stream_device(
             };
             if q4::encode_layer_with_admission(
                 &mut enc, dev, &model, &g, &w, f, pos0 + a, nt, inv_freq, remap, shared_slot, ple, inject_layer, false,
-                if split { Some(&mut admit) } else { None },
+                if split { Some(q4::RouteSplit::Admit(&mut admit)) } else { None },
             ).is_none() {
                 failed = Some("layer frame declined");
                 break 'layers;
