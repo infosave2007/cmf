@@ -2629,32 +2629,6 @@ fn qsa_union() -> bool {
     *V.get_or_init(|| !std::env::var("CMF_QWEN_QSA_UNION").is_ok_and(|v| v.trim() == "0"))
 }
 
-/// Both dense GEMMs traverse every key up to the last query of the tile. On the initial prefix,
-/// bound the work discarded by the causal mask, keeping a short tail with the preceding tile.
-fn dense_tile(pos0: usize, n: usize, left: usize) -> usize {
-    if pos0 == 0 && n >= 512 && left > 256 + 32 { 256 } else { left.min(2048) }
-}
-
-#[test]
-fn dense_tile_covers_prefix_once() {
-    for n in [1, 511, 512, 513, 1928, 2048, 2051, 4097] {
-        let mut done = 0;
-        let mut pairs = 0;
-        while done < n {
-            let r = dense_tile(0, n, n - done);
-            assert!(r > 0 && r <= n - done);
-            assert!(n < 512 || (33..=288).contains(&r));
-            done += r;
-            pairs += r * done;
-        }
-        assert_eq!(done, n);
-        if n == 2048 {
-            assert_eq!(pairs, n * n * 9 / 16);
-        }
-        assert_eq!(dense_tile(4096, n, n), n.min(2048));
-    }
-}
-
 /// `CMF_QWEN_LAT_T=1`: the parts of a decode window's latent expert stage, timed with a wait after each.
 fn lat_t() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
@@ -11696,7 +11670,9 @@ impl Core {
                     t0 += r;
                     continue;
                 }
-                let mut r = if self.ampere_prompt() { dense_tile(pos0, n_dense, n_dense - t0) } else { (n_dense - t0).min(2048) };
+                // Keep the dense GEMM shape: splitting a causal prefix into shorter tiles
+                // changes cuBLAS reductions and the next-token logits, even with the same mask.
+                let mut r = (n_dense - t0).min(2048);
                 while r > 1 && r * (p + r) > budget {
                     r -= r.div_ceil(8);
                 }
