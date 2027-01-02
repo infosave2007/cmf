@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1118" viewBox="0 0 1440 1118" role="img" aria-labelledby="title desc">
+<title id="title">Qwen4-35B-A3B на одной RTX 3060: скорость чтения и ответа</title>
+<desc id="desc">Один пользователь, контекст 8192. Для чтения измерено время от отправки до первого текста. Для ответа — до конца потока. Веса и квантизация отличаются.</desc>
+<rect width="1440" height="1118" fill="#FAFBF9"/>
+<g font-family="Arial, DejaVu Sans, sans-serif">
+<rect x="65" y="69" width="9.000" height="15" rx="2" fill="#03997F"/>
+<rect x="79" y="58" width="9.000" height="26" rx="2" fill="#03997F"/>
+<rect x="93" y="45" width="9.000" height="39" rx="2" fill="#03997F"/>
+<text x="124" y="83" font-size="27" font-weight="700" fill="#006C59" text-anchor="start" letter-spacing="3">CORTIQ</text>
+<text x="1376" y="81" font-size="20" font-weight="700" fill="#476171" text-anchor="end" letter-spacing="1.9">ТЕСТ НА ОДНОЙ ВИДЕОКАРТЕ</text>
+<text x="61" y="162" font-size="66" font-weight="700" fill="#112938" text-anchor="start" letter-spacing="-1.8">Qwen4-35B-A3B на RTX 3060</text>
+<text x="65" y="213" font-size="26" font-weight="400" fill="#476171" text-anchor="start" letter-spacing="0">12 ГБ видеопамяти    /    Core i9-11900K    /    один запрос за раз    /    контекст 8 192</text>
+<rect x="64" y="256" width="1312.000" height="1.6" rx="0" fill="#CCD9DE"/>
+<text x="64" y="314" font-size="29" font-weight="700" fill="#112938" text-anchor="start" letter-spacing="0">Движок</text>
+<text x="64" y="350" font-size="22" font-weight="400" fill="#476171" text-anchor="start" letter-spacing="0">Веса и черновик</text>
+<text x="348" y="314" font-size="28" font-weight="700" fill="#112938" text-anchor="start" letter-spacing="0">Старт, мс</text>
+<text x="348" y="350" font-size="22" font-weight="400" fill="#476171" text-anchor="start" letter-spacing="0">Короткий ввод</text>
+<text x="555" y="314" font-size="28" font-weight="700" fill="#112938" text-anchor="start" letter-spacing="0">Ответ, токенов/с</text>
+<text x="555" y="350" font-size="22" font-weight="400" fill="#476171" text-anchor="start" letter-spacing="0">21 запрос × 256 токенов</text>
+<text x="987" y="314" font-size="28" font-weight="700" fill="#112938" text-anchor="start" letter-spacing="0">Чтение, токенов/с</text>
+<text x="987" y="350" font-size="22" font-weight="400" fill="#476171" text-anchor="start" letter-spacing="0">3 запроса × 7 691 токен</text>
+<text x="64" y="428" font-size="31" font-weight="700" fill="#006C59" text-anchor="start" letter-spacing="0">Cortiq</text>
+<text x="65" y="459" font-size="21" font-weight="400" fill="#476171" text-anchor="start" letter-spacing="0">Q4TP  ·  MTP</text>
+<text x="461" y="439" font-size="31" font-weight="700" fill="#006C59" text-anchor="end" letter-spacing="0">208</text>
+<rect x="555" y="419" width="266.000" height="20" rx="4" fill="#E2E9ED"/>
+<rect x="555" y="419" width="266.000" height="20" rx="4" fill="#03997F"/>
+<text x="924" y="439" font-size="31" font-weight="700" fill="#006C59" text-anchor="end" letter-spacing="0">118,7</text>
+<rect x="987" y="419" width="275.000" height="20" rx="4" fill="#E2E9ED"/>
+<rect x="987" y="419" width="186.589" height="20" rx="4" fill="#03997F"/>
+<text x="1376" y="439" font-size="31" font-weight="700" fill="#006C59" text-anchor="end" letter-spacing="0">2 400</text>
+<rect x="64" y="480" width="1312.000" height="1.6" rx="0" fill="#CCD9DE"/>
+<text x="64" y="531" font-size="31" font-weight="700" fill="#112938" text-anchor="start" letter-spacing="0">Shifter</text>
+<text x="65" y="562" font-size="21" font-weight="400" fill="#476171" text-anchor="start" letter-spacing="0">SQ3_K_XL  ·  DFlash2</text>
+<text x="461" y="542" font-size="31" font-weight="700" fill="#112938" text-anchor="end" letter-spacing="0">248</text>
+<rect x="555" y="522" width="266.000" height="20" rx="4" fill="#E2E9ED"/>
+<rect x="555" y="522" width="260.559" height="20" rx="4" fill="#5677B3"/>
+<text x="924" y="542" font-size="31" font-weight="700" fill="#112938" text-anchor="end" letter-spacing="0">116,3</text>
+<rect x="987" y="522" width="275.000" height="20" rx="4" fill="#E2E9ED"/>
+<rect x="987" y="522" width="275.000" height="20" rx="4" fill="#5677B3"/>
+<text x="1376" y="542" font-size="31" font-weight="700" fill="#112938" text-anchor="end" letter-spacing="0">3 538</text>
+<rect x="64" y="583" width="1312.000" height="1.6" rx="0" fill="#CCD9DE"/>
+<text x="64" y="634" font-size="31" font-weight="700" fill="#112938" text-anchor="start" letter-spacing="0">Basalt-Ampere</text>
+<text x="65" y="665" font-size="21" font-weight="400" fill="#476171" text-anchor="start" letter-spacing="0">STQ 2,750  ·  DFlash2</text>
+<text x="461" y="645" font-size="31" font-weight="700" fill="#112938" text-anchor="end" letter-spacing="0">810</text>
+<rect x="555" y="625" width="266.000" height="20" rx="4" fill="#E2E9ED"/>
+<rect x="555" y="625" width="214.882" height="20" rx="4" fill="#5677B3"/>
+<text x="924" y="645" font-size="31" font-weight="700" fill="#112938" text-anchor="end" letter-spacing="0">95,9</text>
+<rect x="987" y="625" width="275.000" height="20" rx="4" fill="#E2E9ED"/>
+<rect x="987" y="625" width="173.907" height="20" rx="4" fill="#5677B3"/>
+<text x="1376" y="645" font-size="31" font-weight="700" fill="#112938" text-anchor="end" letter-spacing="0">2 237</text>
+<rect x="64" y="686" width="1312.000" height="1.6" rx="0" fill="#CCD9DE"/>
+<text x="64" y="737" font-size="31" font-weight="700" fill="#112938" text-anchor="start" letter-spacing="0">Strata</text>
+<text x="65" y="768" font-size="21" font-weight="400" fill="#476171" text-anchor="start" letter-spacing="0">Compact v3  ·  MTP</text>
+<text x="461" y="748" font-size="31" font-weight="700" fill="#112938" text-anchor="end" letter-spacing="0">354</text>
+<rect x="555" y="728" width="266.000" height="20" rx="4" fill="#E2E9ED"/>
+<rect x="555" y="728" width="160.696" height="20" rx="4" fill="#5677B3"/>
+<text x="924" y="748" font-size="31" font-weight="700" fill="#112938" text-anchor="end" letter-spacing="0">71,7</text>
+<rect x="987" y="728" width="275.000" height="20" rx="4" fill="#E2E9ED"/>
+<rect x="987" y="728" width="180.558" height="20" rx="4" fill="#5677B3"/>
+<text x="1376" y="748" font-size="31" font-weight="700" fill="#112938" text-anchor="end" letter-spacing="0">2 323</text>
+<rect x="43" y="807" width="1354.000" height="175" rx="18" fill="#112938"/>
+<text x="75" y="859" font-size="26" font-weight="700" fill="#C9DDDF" text-anchor="start" letter-spacing="0">Cortiq  /  ускорение чтения</text>
+<text x="72" y="939" font-size="70" font-weight="700" fill="#74E7C2" text-anchor="start" letter-spacing="-1.5">+16,8%</text>
+<text x="555" y="859" font-size="24" font-weight="400" fill="#C9DDDF" text-anchor="start" letter-spacing="0">Токенов в секунду</text>
+<text x="554" y="926" font-size="39" font-weight="700" fill="#FFFFFF" text-anchor="start" letter-spacing="0">2 055 → 2 400</text>
+<text x="987" y="859" font-size="24" font-weight="400" fill="#C9DDDF" text-anchor="start" letter-spacing="0">До первого текста</text>
+<text x="986" y="926" font-size="39" font-weight="700" fill="#FFFFFF" text-anchor="start" letter-spacing="0">3,74 → 3,20 с</text>
+<text x="65" y="1041" font-size="24" font-weight="400" fill="#112938" text-anchor="start" letter-spacing="0">Старт и чтение измерены до первого текста, ответ — от отправки запроса до конца потока.</text>
+<text x="65" y="1080" font-size="23" font-weight="400" fill="#476171" text-anchor="start" letter-spacing="0">Веса разные: у Cortiq — Obliterated, у остальных — базовая Qwen4. Сравниваем конфигурации.</text>
+</g></svg>
