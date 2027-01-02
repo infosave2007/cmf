@@ -131,10 +131,11 @@ pub(super) struct ScanFuncs {
 }
 
 impl ScanFuncs {
-    /// None where the switch is off (`CMF_QWEN_HEAD_SCAN`; on by default where it was measured, on Blackwell) or the card
-    /// has no BF16 tensor cores.
+    /// None without BF16 tensor cores or with `CMF_QWEN_HEAD_SCAN=0`. Default
+    /// to the draft scan on Blackwell and on the RTX 3060's architecture.
     pub(super) fn load(c: &Ctx, get: impl Fn(&str) -> Res<cs::CUfunction>) -> Res<Option<Self>> {
-        if !tc_switch("CMF_QWEN_HEAD_SCAN") || arch_num(c) < 80 {
+        let scan = if arch_num(c) == 86 { tc_switch_86("CMF_QWEN_HEAD_SCAN") } else { tc_switch("CMF_QWEN_HEAD_SCAN") };
+        if !scan || arch_num(c) < 80 {
             return Ok(None);
         }
         Ok(Some(Self { pack: get("q4_sc_pack2")?, x: get("q4_sc_x")?, scan: get("q4_sc_scan2")?, part: get("q4_sc_part")?, pick: get("q4_sc_pick")? }))
@@ -164,7 +165,9 @@ impl Build {
         }
         let held = self.held;
         let blocks16 = lm.rows * (lm.cols / 16);
-        let of = vocab.filter(|_| lm.rows > PREFIX).and_then(|v| scripts_of(v, lm.rows));
+        // Only automatic selection asks for a script. A fixed draft vocabulary
+        // is a prefix in original token-id order, even when larger than PREFIX.
+        let of = vocab.filter(|_| lm.rows > PREFIX && draft_vocab(&[], lm.rows).is_none()).and_then(|v| scripts_of(v, lm.rows));
         let (scripts, place) = match of.map(Scripts::new) {
             Some((s, p)) => (Some(s), p),
             None => (None, (0..lm.rows as u32).collect()),

@@ -277,6 +277,22 @@ __device__ __forceinline__ void stage_q8a(int* xq, const float* base, int n, int
         }
     }
 }
+// The host builds the units after it sees the picks. Keep the ordinary warp router's
+// normalization (not route_units2_b's) and pack each input once beside it. Block 0
+// has a warp for each of up to eight tokens; the CPU still gets the original floats.
+extern "C" __global__ void __launch_bounds__(256) q4_route_host_q8(const float* __restrict__ logits, int* __restrict__ picks,
+        float* __restrict__ wts, int ne, int R, int topk, float tail, int n, const float* __restrict__ folded, int* __restrict__ xq)
+{
+    PDL_PRO();
+    if (blockIdx.x == 0) {
+        if (ne <= 256) route_w<8>(logits, picks, wts, ne, R, topk, tail, nullptr, n);
+        else route_w<16>(logits, picks, wts, ne, R, topk, tail, nullptr, n);
+    } else {
+        const u64 t = blockIdx.x - 1;
+        const int hid = 2048;
+        stage_q8a(xq + t * (hid >> 5) * XQ_G, folded + t * hid, hid, threadIdx.x, blockDim.x, 0);
+    }
+}
 // `q4_route_units2` in block 0 and, in block 1 + t, token t's row of the experts' input as int8 groups: xq [n][hid / 32][XQ_G].
 extern "C" __global__ void __launch_bounds__(256) q4_route_units2x(const float* __restrict__ logits, int* __restrict__ picks,
         float* __restrict__ wts, const unsigned long long* __restrict__ mask_tbl, const unsigned long long* __restrict__ tbl,

@@ -495,6 +495,8 @@ struct QSmall {
     exp_d7: cs::CUfunction,
     /// The router's choice and the unit list from its logits (`route2`).
     route_units2: cs::CUfunction,
+    /// The warp router with Q4TP input packing for host-built units.
+    route_host_q8: Option<cs::CUfunction>,
     /// `route_units2` that quantizes the experts' input beside its choice, and the kernels that ask for their weights first
     /// (`ask`): gate and up of q4tp, q2tp and NVFP4 experts, down of theirs (4 bits in the first two) and of q8_2f ones.
     route_units2x: cs::CUfunction,
@@ -565,6 +567,18 @@ impl QSmall {
         let (exp_gu6, exp_d6) = (func(module, "q4_exp_gu6")?, func(module, "q4_exp_d6")?);
         let (exp_gu7, exp_d7) = (func(module, "q4_exp_gu7")?, func(module, "q4_exp_d7")?);
         let route_units2 = func(module, "q4_route_units2")?;
+        // The partial-residency route has its own switch: the rest of
+        // `ask` need not be faster on the same card.
+        let host_ask = if arch_num(c) == 86 {
+            crate::qwen4_exp::measured_switch("CMF_QWEN_HOST_ASK")
+        } else {
+            arch_num(c) >= 80 && env_flag("CMF_QWEN_HOST_ASK")
+        };
+        let route_host_q8 = if host_ask && exp_d4_on() {
+            Some(func(module, "q4_route_host_q8")?)
+        } else {
+            None
+        };
         let (exp_gu8, exp_d8) = (func(module, "q4_exp_gu_q8")?, func(module, "q4_exp_d_q8")?);
         let (tube_gu, tube_d) = (func(module, "q4_tube_gu")?, func(module, "q4_tube_d")?);
         let (tube_gu_dp4a, tube_d_dp4a) = (func(module, "q4_tube_gu_dp4a")?, func(module, "q4_tube_d_dp4a")?);
@@ -694,6 +708,7 @@ impl QSmall {
             exp_gu7,
             exp_d7,
             route_units2,
+            route_host_q8,
             route_units2x,
             exp_gu9,
             exp_gu9_2,
@@ -1779,13 +1794,13 @@ fn wait_stream(c: &Ctx) -> Res<()> {
     }
 }
 
-/// The unweighted down outputs of the experts `miss` for the places `by_expert[e]` (token = place / `kk`),
+/// The unweighted down outputs of the experts `miss` for the places `places_of(e)` (token = place / `kk`),
 /// on the host, into `out`: `[place in that order][hid]`. Whole experts in one dispatch at the speed of the
 /// memory bus where the cores have AVX-512 VNNI, the two row kernels otherwise. False: a matrix the CPU kernels
 /// do not cover.
 #[allow(clippy::too_many_arguments)]
-fn cpu_expert_rows(moe: &MoeFfn, miss: &[usize], by_expert: &[Vec<usize>], kk: usize, xs: &[f32], hid: usize, out: &mut [f32], pool: &crate::pool::Pool) -> bool {
-    let groups: Vec<Vec<usize>> = miss.iter().map(|&e| by_expert[e].iter().map(|&p| p / kk).collect()).collect();
+fn cpu_expert_rows<'a>(moe: &MoeFfn, miss: &[usize], places_of: impl Fn(usize) -> &'a [usize], kk: usize, xs: &[f32], hid: usize, out: &mut [f32], pool: &crate::pool::Pool) -> bool {
+    let groups: Vec<Vec<usize>> = miss.iter().map(|&e| places_of(e).iter().map(|&p| p / kk).collect()).collect();
     let n_pairs: usize = groups.iter().map(|g| g.len()).sum();
     let Some(&first) = miss.first() else { return false };
     if out.len() != n_pairs * hid {
@@ -8486,6 +8501,7 @@ impl Seg {
             let p = p.lock().unwrap();
             (p.acc, p.steps)
         });
+        let ids = k.draft_ids(recent);
         if let Some(emb_m) = m.embed.as_ref()
             && lm.kind == 7
             && k.small
@@ -8497,7 +8513,7 @@ impl Seg {
             let cells: Vec<i32> = (0..SMALL_ROWS).map(|j| (pos - 1 + j) as i32).collect();
             k.put_pin(m.cells.ptr, &cells)?;
             for j in 0..kmax {
-                Self::draft_cell(k, arena, maskb, held, m, head, lm, j, pos - 1 + j, k.draft_ids(recent), None)?;
+                Self::draft_cell(k, arena, maskb, held, m, head, lm, j, pos - 1 + j, ids, None)?;
             }
             let mut got = vec![0i32; kmax];
             unsafe { cu::memcpy_dtoh_async(got.as_mut_slice(), s.ids.ptr + 4, c.stream) }.map_err(derr)?;
@@ -8527,9 +8543,24 @@ impl Seg {
                 k.hc_mix_inj(&m.lw.mlp, s.hyper.ptr, 1, true)?;
                 k.moe(&m.lw.moe, head, m.li, arena, 1, false)?;
                 k.inject(1)?;
-                let mut ids: Vec<u32> = Vec::new();
-                k.head_rows_v(&m.mixer, lm, 1, &mut ids, draft_vocab(recent, d.vocab).unwrap_or(0), true)?;
-                tok = ids.first().copied().unwrap_or(0);
+                // A host-resident embedding table needs one id back per
+                // cell, not a full vocabulary pass. Use the device chain's
+                // two-stage draft scan when available; only the target's
+                // unchanged full head can accept the proposed token.
+                if k.small && s.ids.bytes >= 12 && k.head_scans(lm, ids) {
+                    k.hc_mix(&m.mixer, s.hyper.ptr, 1)?;
+                    if !k.head_best(lm, s.folded.ptr, d.h, 1, ids, 1, s.ids.ptr)? {
+                        k.head_id_dev(lm, s.ids.ptr, ids.plain(d.vocab), true)?;
+                    }
+                } else {
+                    k.head_rows_launch(&m.mixer, lm, 1, ids.plain(d.vocab), true)?;
+                }
+                let mut best = [0i32];
+                // SAFETY: the stream has written the leading id and we
+                // wait for the transfer before reading or reusing it.
+                unsafe { cu::memcpy_dtoh_async(&mut best[..], s.ids.ptr, c.stream) }.map_err(derr)?;
+                c.sync()?;
+                tok = best[0].max(0) as u32;
                 out.push(tok);
             }
         }
@@ -12024,6 +12055,25 @@ impl Core {
                 } else {
                     lw.shared.as_ref().map_or(0u64, |b| b.ptr)
                 };
+                // The host path cannot use route_units2x: there is no table of slots until
+                // the host splits the misses. Its usual warp route can still pack the
+                // same int8 inputs once for both waves, without touching the CPU's rows.
+                let host_ask = sm.route_host_q8.filter(|_| {
+                    cpu_on && mask_p == 0 && route_warp(c.is_volta())
+                        && (1..=32).contains(&topk) && topk <= lw.ne && lw.ne <= 512
+                        && (d.gbits, d.h, d.inter) == (4, 2048, 512) && unit_rows() == 4
+                        && n <= SMALL_ROWS && s.xq8.bytes >= n * (d.h / 32) * 48
+                });
+                let route = || -> Res<()> {
+                    if let Some(f) = host_ask {
+                        go!(c, f, (1 + n as u32, 1), 256;
+                            s.logits.ptr, s.picks.ptr, s.wts.ptr, lw.ne as i32, lw.r as i32, topk as i32,
+                            self.tail, n as i32, s.folded.ptr, s.xq8.ptr);
+                        Ok(())
+                    } else {
+                        self.route(s.logits.ptr, s.picks.ptr, s.wts.ptr, n, lw.ne, lw.r, topk, self.tail, mask_p)
+                    }
+                };
                 if small && router_units_on() && lw.router.kind == 17 && d.h.is_multiple_of(8) {
                     if fused_route && topk == 8 && route2() {
                         unsafe {
@@ -12092,7 +12142,7 @@ impl Core {
                                 s.slots.ptr, refs_at, n as i32, lw.ne as i32, lw.r as i32, topk as i32,
                                 self.tail, kk as i32, nu as i32, nsh as i32, s.units_meta.ptr);
                         } else {
-                            self.route(s.logits.ptr, s.picks.ptr, s.wts.ptr, n, lw.ne, lw.r, topk, self.tail, mask_p)?;
+                            route()?;
                         }
                     }
                 } else {
@@ -12112,7 +12162,7 @@ impl Core {
                             s.slots.ptr, refs_at, n as i32, lw.ne as i32, lw.r as i32, topk as i32,
                             self.tail, kk as i32, nu as i32, nsh as i32, s.units_meta.ptr);
                     } else {
-                        self.route(s.logits.ptr, s.picks.ptr, s.wts.ptr, n, lw.ne, lw.r, topk, self.tail, mask_p)?;
+                        route()?;
                     }
                 }
                 if !head
@@ -12259,7 +12309,10 @@ impl Core {
                 let mut flat_places = [0usize; 128];
                 let mut flat_off = [0u8; 256];
                 let mut flat_cnt = [0u8; 256];
-                let use_flat = !cpu_on && lw.ne <= 256 && picks.len() <= 128;
+                // The host and GPU must agree on the order of each expert's
+                // rows. Reuse the bounded prefix table for both, without
+                // allocating an inner vector per expert per decode layer.
+                let use_flat = lw.ne <= 256 && picks.len() <= 128;
                 if use_flat {
                     for &e in picks {
                         if valid(e) {
@@ -12327,7 +12380,7 @@ impl Core {
                             None => cpu_miss.push(e),
                         }
                     }
-                    let over = arena.by_bus(li, &mut cpu_miss, |e| by_expert[e].len());
+                    let over = arena.by_bus(li, &mut cpu_miss, |e| places_of(e).len());
                     if !over.is_empty() {
                         arena.send(li, &over, &layer.moe.experts, d, c, slot_of)?;
                         unsafe { cs::cuEventRecord(self.dma.done, self.dma.stream) }.result().map_err(derr)?;
@@ -12418,7 +12471,7 @@ impl Core {
                 let cpu_base = nu * unit_rows();
                 let mut cpu_rows = 0usize;
                 for &e in &cpu_miss {
-                    for &p in &by_expert[e] {
+                    for &p in places_of(e) {
                         refs[p] = (cpu_base + cpu_rows) as i32;
                         cpu_rows += 1;
                     }
@@ -12437,19 +12490,31 @@ impl Core {
                 self.put_u32_pin(s.slots.ptr, &units)?;
                 let gsh = self.gate_sh(cmax);
                 let dsh = (cmax * (32 * (gd | 1) + gd) + t.d_rb * 32) * 4;
+                let run_units = |first: usize, count: usize| -> Res<()> {
+                    if host_ask.is_some() {
+                        // Unit indices in the kernels are local to this wave. Their token
+                        // indices still refer to the full window of prepacked inputs.
+                        let slots = s.slots.ptr + (first * unit_words() * 4) as u64;
+                        let gate = s.g.ptr + (first * unit_rows() * d.inter * 4) as u64;
+                        let down = s.d.ptr + (first * unit_rows() * d.h * 4) as u64;
+                        go!(c, sm.exp_gu9, ((d.inter / 8) as u32, count as u32), 256; slots, s.xq8.ptr, gate, d.inter as i32);
+                        go!(c, sm.exp_d9, ((d.h / 64) as u32, count as u32), 256; slots, gate, down, d.h as i32, d.sgu as u64);
+                        Ok(())
+                    } else {
+                        self.exp_gate_up_at(first, count, gsh, 0)?;
+                        self.exp_down_at(first, count, dsh, 0)
+                    }
+                };
                 if use_ov {
                     if nu_a > 0 {
-                        self.exp_gate_up_at(0, nu_a, gsh, 0)?;
-                        self.exp_down_at(0, nu_a, dsh, 0)?;
+                        run_units(0, nu_a)?;
                     }
                     unsafe { cs::cuStreamWaitEvent(c.stream, self.dma.done, 0) }.result().map_err(derr)?;
                     if nu_q > nu_a {
-                        self.exp_gate_up_at(nu_a, nu_q - nu_a, gsh, 0)?;
-                        self.exp_down_at(nu_a, nu_q - nu_a, dsh, 0)?;
+                        run_units(nu_a, nu_q - nu_a)?;
                     }
                 } else if nu_q > 0 {
-                    self.exp_gate_up(nu_q, gsh, 0)?;
-                    self.exp_down(nu_q, dsh, 0)?;
+                    run_units(0, nu_q)?;
                 }
                 if nu > nu_q {
                     // the tubes: 16 rows a block, both matrices staged for every row of a unit
@@ -12518,13 +12583,13 @@ impl Core {
                     let t0 = Instant::now();
                     let rows = &mut rows_host[..cpu_rows * d.h];
                     let pool = if cpu_experts() { cpu_pool() } else { beside_pool() };
-                    if !cpu_expert_rows(&layer.moe, &cpu_miss, &by_expert, kk, xs_host, d.h, rows, pool) {
+                    if !cpu_expert_rows(&layer.moe, &cpu_miss, places_of, kk, xs_host, d.h, rows, pool) {
                         return Err("qwen4 cuda: the CPU expert kernels do not cover this layer (CMF_QWEN_CPU_EXPERTS)".into());
                     }
                     t_rows = Instant::now();
                     arena.cpu_ms += (t_rows - t0).as_secs_f64() * 1e3;
                     if let Some(sh) = &mut arena.shared {
-                        sh.pace.took(cpu_miss.iter().map(|&e| by_expert[e].len()), (t_rows - t0).as_secs_f32() * 1e3);
+                        sh.pace.took(cpu_miss.iter().map(|&e| places_of(e).len()), (t_rows - t0).as_secs_f32() * 1e3);
                         sh.count[1] += cpu_miss.len() as u64;
                     }
                     self.put(s.d.ptr + (cpu_base * d.h * 4) as u64, rows)?;
