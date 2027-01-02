@@ -18,7 +18,7 @@
 #define XG2_ST 3
 #endif
 #ifndef XG2_WG
-#if __CUDA_ARCH__ == 890
+#if __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 860
 #define XG2_WG 4
 #else
 #define XG2_WG 1
@@ -118,9 +118,21 @@ __device__ __forceinline__ void xg_run2(float (&acc)[2][8][4], float (&rs)[2][2]
         const int q = (tid + R * i) / WG, b = q / (16 * NW);
         wsrc[i] = (b ? m1 : m0) + (u64)(r0 + ((q >> 4) - b * NW) * WR + b * TB + (q & 15)) * gpr * wb + (tid % WG) * wb;
     }
+    // A 64-byte row would send the eight rows read by the warp to just two sets of four banks.
+    // Rotate the 16-byte groups per pair of rows, retaining coalesced global copies.
+    auto col = [](int row, int group) {
+#if __CUDA_ARCH__ == 860
+        return (group % WG) ^ ((row >> 1) & (WG - 1));
+#else
+        return group % WG;
+#endif
+    };
     auto wide = [&](int g) {
 #pragma unroll
-        for (int i = 0; i < WG; i++) if (g + tid % WG < gpr) xg_cp16(ws[g / WG % WS][(tid + R * i) / WG] + 4 * (tid % WG), wsrc[i] + (u64)g * wb, true);
+        for (int i = 0; i < WG; i++) if (g + tid % WG < gpr) {
+            const int row = (tid + R * i) / WG;
+            xg_cp16(ws[g / WG % WS][row] + 4 * col(row, tid), wsrc[i] + (u64)g * wb, true);
+        }
     };
 #pragma unroll
     for (int s = 0; s < ST - 1; s++) {
@@ -221,7 +233,7 @@ __device__ __forceinline__ void xg_run2(float (&acc)[2][8][4], float (&rs)[2][2]
                     A[b][4 + e] = xg_two(v1, k, 0u); A[b][6 + e] = xg_two(v1, k, 0x0202u);
                     sc[b][e] = scs[buf * R + q];
                 } else {
-                    const uint4 w = *(const uint4*)(WG > 1 ? ws[g / WG % WS][q] + 4 * (g % WG) : ws[buf][q]);
+                    const uint4 w = *(const uint4*)(WG > 1 ? ws[g / WG % WS][q] + 4 * col(q, g) : ws[buf][q]);
                     if (GB == 4) {
                         A[b][e] = xg_two(w.x, k, 0u); A[b][2 + e] = xg_two(w.y, k, 0u);
                         A[b][4 + e] = xg_two(w.z, k, 0u); A[b][6 + e] = xg_two(w.w, k, 0u);

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.85] — 2027-01-02
+
+### Performance
+- Qwen4-35B-A3B on CUDA: batch prompt routing per layer and overlap pinned expert transfers
+  with the mixer. On SM86 with Q4TP, reuse expanded linear-attention projections across
+  chunks, fold the previous expert output into the next normalization, and visit adjacent
+  output tiles together. Keep the original activation precision and the decode workspace.
+- Hybrid Q4TP decoding reuses packed inputs across expert groups and shares the MTP draft
+  scan. On a single NVIDIA L4 with room for both drafters, allow the engine to choose
+  between MTP and DFlash. [Earlier streaming measurements](docs/research/QWEN4_HYBRID_CUDA.ru.md).
+- Added single-stream benchmarks for long prompts, code, and exact answers. CUDA is
+  optional: `cargo install cortiq-cli --version =0.9.85 --locked --features cuda`.
+
+### Distribution
+- Added `cortiq-x86_64-unknown-linux-gnu-cuda.tar.gz` for native CUDA on Linux x86-64.
+  The standard archives are unchanged. See [runtime requirements](docs/CUDA.md).
+
 ## [0.9.84] — 2026-12-31
 
 ### Added

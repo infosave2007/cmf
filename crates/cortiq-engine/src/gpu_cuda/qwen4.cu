@@ -9646,7 +9646,16 @@ extern "C" __global__ void __launch_bounds__(128) q4_xg_dn(const int4* __restric
 { PDL_PRO();
     __shared__ __align__(16) u16 xs[XG_ST][64][XG_ROW];
     __shared__ float lad[128 * XG_LP];
-    const int4 un = units[blockIdx.x];
+    // Visit all the output tiles of a unit while its input rows are still hot.
+    unsigned unit = blockIdx.x, tile = blockIdx.y;
+#if __CUDA_ARCH__ == 860
+    if (gbits == 4 && gridDim.y == 16 && gridDim.x >= 256) {
+        const unsigned linear = blockIdx.y * gridDim.x + blockIdx.x;
+        unit = linear / 16;
+        tile = linear % 16;
+    }
+#endif
+    const int4 un = units[unit];
     const u64 slot = ((u64)(u32)un.y << 32) | (u64)(u32)un.x;
     const int off = un.z, cnt = un.w;
     if (!slot || cnt <= 0) return;
@@ -9661,7 +9670,7 @@ extern "C" __global__ void __launch_bounds__(128) q4_xg_dn(const int4* __restric
     for (int b = 0; b < 2; b++)
 #pragma unroll
         for (int t = 0; t < 8; t++) acc[b][t][0] = acc[b][t][1] = acc[b][t][2] = acc[b][t][3] = 0.0f;
-    const int r0 = blockIdx.y * 128;
+    const int r0 = tile * 128;
     xg_run<4>(acc, (const u8*)pd, (const u8*)pd, r0, 32, 16, hid, inter, act, nullptr, off, cnt, xs, lad);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, gid = lane >> 2, tig = lane & 3;
     const int ntl = min(8, (cnt + 7) >> 3);

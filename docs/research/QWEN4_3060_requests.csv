@@ -1,0 +1,388 @@
+series,task,request,case,prompt_hash16,input_tokens,output_tokens,ttft_s,wall_s,finish,answer_hash16,exact
+Cortiq до,prefill,1,Archive,90d13bbccb8f7b89,7691,6,3.7405141,3.8059162,stop,aec0573e66eba645,1
+Cortiq до,prefill,2,Directory,c89a8c77d1181077,7691,6,3.7533808,3.8121255,stop,bcaf6c01250d4b98,1
+Cortiq до,prefill,3,Catalog,9bc66dabf2d8363d,7691,6,3.7338115,3.7931228,stop,926adaf7a6d122d3,1
+Cortiq до,mixed,1,review,ab57f161071ede8b,1569,192,1.0907576,2.802831,length,2f08345b47605c8a,
+Cortiq до,mixed,2,russian,329abbf9468545ec,1961,192,1.2249725,3.1009561,length,130b908075501eb2,
+Cortiq до,mixed,3,combined,f8e440695219799f,4787,192,2.6334541,4.2314347,length,bcd981c134bfb94e,
+Cortiq до,quality,1,arithmetic,84e3330e334011a8,42,5,0.200864,0.2407322,stop,4ab34cdf3e765ab1,1
+Cortiq до,quality,2,time_ru,a99c95634e12d03f,66,8,0.1499316,0.2048005,stop,677e01ac7a320a7a,0
+Cortiq до,quality,3,format,076072005cbe2102,67,17,0.1519593,0.2439337,stop,78df3222d255bbe9,1
+Cortiq до,quality,4,filter_ru,7f16ecf0812cbfdb,72,6,0.1326373,0.186383,stop,1ec6602af47a2dd6,0
+Cortiq до,quality,5,logic,43b88df352332dfb,53,64,0.1363538,0.6183612,length,d43f1ef6a47de80b,0
+Cortiq до,quality,6,count_ru,534e801395b05c63,68,64,0.1402575,0.5496806,length,8f42a820bea23c63,0
+Cortiq до,quality,7,python,fd38e13a722fe6a2,81,57,0.1927982,0.6280036,stop,40123e0fa42a9310,0
+Cortiq до,quality,8,scope,c319ae9f45a524b4,84,4,0.18006,0.2242723,stop,93232623385ea242,0
+Cortiq до,quality,9,json_ru,242368d200fb1777,86,45,0.1863005,0.4711231,stop,c463971a5157fad0,0
+Cortiq до,quality,10,aggregate,a6a320bce1f77193,71,15,0.1620513,0.2640133,stop,364728a884156b55,1
+Cortiq до,quality,11,extract,213f9a2469e6d556,78,5,0.1690603,0.210669,stop,eba794b7afe72d0c,0
+Cortiq до,quality,12,logic_ru,6b93e1c304cc1e54,79,2,0.1640952,0.1832205,stop,dc9337ff5b423e68,1
+Cortiq до,quality,13,translation,a02f84415d45a4b8,42,2,0.1067076,0.1303332,stop,fc2662062ffdef96,1
+Cortiq до,quality,14,missing,ca3bddcc05c4d4bf,71,4,0.170909,0.1900469,stop,37fa464bebea99e3,1
+Cortiq до,quality,15,long_lookup,5ad772569f57bac0,1501,5,0.8755944,0.9208266,stop,c73b27ea7035f309,1
+Cortiq до,quality,16,long_pair_ru,006ffb20092b0fc4,1751,9,0.9607357,1.0207642,stop,e3ec7cb0bad5e198,1
+Cortiq до,answers,1,python,cb1245d8d81eec08,70,256,0.2003127,1.9481537,length,29a6ce01bb52bce1,
+Cortiq до,answers,2,jsonl,c7b4846ee65d035a,78,256,0.2328605,1.8193148,length,f9c9fc7bc4a78a85,
+Cortiq до,answers,3,sql,264546002a0b5989,60,256,0.1964041,2.1232215,length,52fa74225caa4ef4,
+Cortiq до,answers,4,csv,2304f46ca5c642c1,79,256,0.2207839,1.9886797,length,662aca3e41f13660,
+Cortiq до,answers,5,math,55846a7cd16a806a,76,256,0.212001,1.8697878,length,9aa5f4d7a56887af,
+Cortiq до,answers,6,prose,0dc84b5e9d71b78c,71,256,0.2184217,2.8352013,length,c9b9a1db48ac74be,
+Cortiq до,answers,7,ru,b4ea298c3e36890e,90,256,0.1936011,2.6701406,length,9204834701f93a3c,
+Cortiq до,answers,8,python,6bdeb0d5a3f7dae3,70,256,0.2263726,1.8121764,length,c77f7d9c6f81c82d,
+Cortiq до,answers,9,jsonl,d6d85326039f370d,78,256,0.235998,1.9013984,length,9e51f7fc19ea56bc,
+Cortiq до,answers,10,sql,1bbad9350296e979,60,256,0.2031428,2.1288344,length,925b6777423b549f,
+Cortiq до,answers,11,csv,8696859a39e8a428,79,256,0.2310682,2.1876854,length,92c1d193b67e1754,
+Cortiq до,answers,12,math,537c820549ca7d53,76,256,0.2096082,1.83815,length,680c377faa447ce3,
+Cortiq до,answers,13,prose,369a15ae112c1280,71,256,0.2212205,2.5265888,length,4b388e3b671f1dfe,
+Cortiq до,answers,14,ru,e2a944e24b9c8ef8,90,256,0.1890293,2.6411972,length,4b8596c2e203dcc2,
+Cortiq до,answers,15,python,d36a043c96e2930d,70,256,0.2376533,1.8507897,length,d3e5f437ae19c76f,
+Cortiq до,answers,16,jsonl,06e4d0bfce26ac2a,78,256,0.2348455,1.8424851,length,b8c5d4d948ebc56e,
+Cortiq до,answers,17,sql,98e9279f8ad6feb2,60,256,0.199611,2.0371057,length,4a990441e44e6280,
+Cortiq до,answers,18,csv,4d066d2f45cc74a3,79,256,0.2287447,2.2177844,length,2934001e24687987,
+Cortiq до,answers,19,math,f798baf839915e9b,76,256,0.2140629,1.8715799,length,3f3b5118c5f2fb22,
+Cortiq до,answers,20,prose,dd816bb0007dd918,71,256,0.2193177,2.8539801,length,5ac5e59113178739,
+Cortiq до,answers,21,ru,9ae9178ae5501236,90,256,0.1960523,2.5993424,length,3f359cecc4688362,
+Cortiq,prefill,1,Archive,90d13bbccb8f7b89,7691,6,3.2088954,3.2759132,stop,aec0573e66eba645,1
+Cortiq,prefill,2,Directory,c89a8c77d1181077,7691,6,3.2033209,3.2634674,stop,bcaf6c01250d4b98,1
+Cortiq,prefill,3,Catalog,9bc66dabf2d8363d,7691,6,3.2000638,3.2605362,stop,926adaf7a6d122d3,1
+Cortiq,mixed,1,review,ab57f161071ede8b,1569,192,0.7891474,2.6126218,length,fc0a6335c17f3c21,
+Cortiq,mixed,2,russian,329abbf9468545ec,1961,192,0.8682273,2.7530406,length,9302646a73cc3dbb,
+Cortiq,mixed,3,combined,f8e440695219799f,4787,192,2.0022025,3.6273516,length,dc3b0208f8e7d23b,
+Cortiq,quality,1,arithmetic,84e3330e334011a8,42,5,0.1953651,0.234548,stop,4ab34cdf3e765ab1,1
+Cortiq,quality,2,time_ru,a99c95634e12d03f,66,8,0.1432145,0.2011272,stop,677e01ac7a320a7a,0
+Cortiq,quality,3,format,076072005cbe2102,67,17,0.1484489,0.2565116,stop,78df3222d255bbe9,1
+Cortiq,quality,4,filter_ru,7f16ecf0812cbfdb,72,6,0.1273966,0.18392,stop,1ec6602af47a2dd6,0
+Cortiq,quality,5,logic,43b88df352332dfb,53,64,0.1309795,0.5749394,length,d43f1ef6a47de80b,0
+Cortiq,quality,6,count_ru,534e801395b05c63,68,64,0.1352142,0.5656765,length,49f420ac2fbb6db5,0
+Cortiq,quality,7,python,fd38e13a722fe6a2,81,57,0.1868405,0.5922702,stop,40123e0fa42a9310,0
+Cortiq,quality,8,scope,c319ae9f45a524b4,84,4,0.167081,0.2125313,stop,93232623385ea242,0
+Cortiq,quality,9,json_ru,242368d200fb1777,86,45,0.1846438,0.4438631,stop,c463971a5157fad0,0
+Cortiq,quality,10,aggregate,a6a320bce1f77193,71,15,0.1565823,0.2485667,stop,364728a884156b55,1
+Cortiq,quality,11,extract,213f9a2469e6d556,78,5,0.1605566,0.2120392,stop,eba794b7afe72d0c,0
+Cortiq,quality,12,logic_ru,6b93e1c304cc1e54,79,2,0.1585209,0.1800994,stop,dc9337ff5b423e68,1
+Cortiq,quality,13,translation,a02f84415d45a4b8,42,2,0.095877,0.1201643,stop,fc2662062ffdef96,1
+Cortiq,quality,14,missing,ca3bddcc05c4d4bf,71,4,0.1652511,0.1875373,stop,37fa464bebea99e3,1
+Cortiq,quality,15,long_lookup,5ad772569f57bac0,1501,5,0.7128705,0.7636295,stop,c73b27ea7035f309,1
+Cortiq,quality,16,long_pair_ru,006ffb20092b0fc4,1751,9,0.7816844,0.828758,stop,e3ec7cb0bad5e198,1
+Cortiq,answers,1,python,cb1245d8d81eec08,70,256,0.2006886,1.85971,length,5a37aaf34a701e85,
+Cortiq,answers,2,jsonl,c7b4846ee65d035a,78,256,0.228436,1.8409833,length,76fd0365d988f737,
+Cortiq,answers,3,sql,264546002a0b5989,60,256,0.1943829,2.1135182,length,52fa74225caa4ef4,
+Cortiq,answers,4,csv,2304f46ca5c642c1,79,256,0.2125486,2.0481094,length,2ef60c2eb3b8385e,
+Cortiq,answers,5,math,55846a7cd16a806a,76,256,0.1966028,1.8905021,length,2ff7e947d79ab5d8,
+Cortiq,answers,6,prose,0dc84b5e9d71b78c,71,256,0.2109213,2.7093347,length,862e32bfdacebd68,
+Cortiq,answers,7,ru,b4ea298c3e36890e,90,256,0.1810255,2.8306806,length,5cff1a877be69019,
+Cortiq,answers,8,python,6bdeb0d5a3f7dae3,70,256,0.228104,1.9331891,length,4640251a2bfbe06e,
+Cortiq,answers,9,jsonl,d6d85326039f370d,78,256,0.2304967,1.7815556,length,b8c5d4d948ebc56e,
+Cortiq,answers,10,sql,1bbad9350296e979,60,256,0.1930977,2.1095974,length,71fa195e0363199f,
+Cortiq,answers,11,csv,8696859a39e8a428,79,256,0.2210752,2.1575205,length,34a8d04dc5b8d4aa,
+Cortiq,answers,12,math,537c820549ca7d53,76,256,0.2021327,1.8499408,length,b8f135868c8b8744,
+Cortiq,answers,13,prose,369a15ae112c1280,71,256,0.2142294,2.7097642,length,e64be86c019c5d09,
+Cortiq,answers,14,ru,e2a944e24b9c8ef8,90,256,0.1939295,2.7324159,length,41d92a56f321f8dd,
+Cortiq,answers,15,python,d36a043c96e2930d,70,256,0.2220687,1.9099308,length,71b9db3405d2a3b0,
+Cortiq,answers,16,jsonl,06e4d0bfce26ac2a,78,256,0.2238903,1.8693994,length,512abf3edff93b2e,
+Cortiq,answers,17,sql,98e9279f8ad6feb2,60,256,0.195233,2.0810304,length,64f593f682af9d5b,
+Cortiq,answers,18,csv,4d066d2f45cc74a3,79,256,0.2189533,1.9284826,length,56588c2fb790e325,
+Cortiq,answers,19,math,f798baf839915e9b,76,256,0.2032422,1.8074686,length,e6ffd87e434529a6,
+Cortiq,answers,20,prose,dd816bb0007dd918,71,256,0.2157013,2.5987509,length,c0dec398f71f9633,
+Cortiq,answers,21,ru,9ae9178ae5501236,90,256,0.1763523,2.5137106,length,b2b43f64e7712b98,
+Shifter,prefill,1,Archive,90d13bbccb8f7b89,7691,6,2.201709,2.2723403,stop,aec0573e66eba645,1
+Shifter,prefill,2,Directory,c89a8c77d1181077,7691,6,2.1582453,2.2295592,stop,bcaf6c01250d4b98,1
+Shifter,prefill,3,Catalog,9bc66dabf2d8363d,7691,6,2.162043,2.2602713,stop,926adaf7a6d122d3,1
+Shifter,mixed,1,review,ab57f161071ede8b,1569,192,0.7324676,2.4607928,length,71e1ce5e7c26d36d,
+Shifter,mixed,2,russian,329abbf9468545ec,1961,192,0.5620052,2.6678565,length,957492e677639e4a,
+Shifter,mixed,3,combined,f8e440695219799f,4787,192,1.5971539,3.0621877,length,ec90f1b17b302982,
+Shifter,quality,1,arithmetic,84e3330e334011a8,42,5,0.2081202,0.3067147,stop,4ab34cdf3e765ab1,1
+Shifter,quality,2,time_ru,a99c95634e12d03f,66,8,0.1799641,0.2770086,stop,677e01ac7a320a7a,0
+Shifter,quality,3,format,076072005cbe2102,67,17,0.1909005,0.2954242,stop,78df3222d255bbe9,1
+Shifter,quality,4,filter_ru,7f16ecf0812cbfdb,72,8,0.1857174,0.2865442,stop,3cefbd6f5fc9f43a,0
+Shifter,quality,5,logic,43b88df352332dfb,53,64,0.1916533,0.5927954,length,db5252a278dfb6f8,0
+Shifter,quality,6,count_ru,534e801395b05c63,68,48,0.1932879,0.5063558,stop,edce1fdebc4afdd3,0
+Shifter,quality,7,python,fd38e13a722fe6a2,81,60,0.2342486,0.626173,stop,ef67bf8453f53646,0
+Shifter,quality,8,scope,c319ae9f45a524b4,84,64,0.2368959,0.7117889,length,fe3fba8e3cca2d16,0
+Shifter,quality,9,json_ru,242368d200fb1777,86,45,0.2553624,0.5238959,stop,c463971a5157fad0,0
+Shifter,quality,10,aggregate,a6a320bce1f77193,71,20,0.2234856,0.3484944,stop,c824a6ac4055e519,0
+Shifter,quality,11,extract,213f9a2469e6d556,78,3,0.233966,0.273577,stop,81b8a03f97e8787c,1
+Shifter,quality,12,logic_ru,6b93e1c304cc1e54,79,2,0.2095266,0.2482573,stop,dc9337ff5b423e68,1
+Shifter,quality,13,translation,a02f84415d45a4b8,42,2,0.1483177,0.1821782,stop,fc2662062ffdef96,1
+Shifter,quality,14,missing,ca3bddcc05c4d4bf,71,4,0.2048545,0.2456115,stop,37fa464bebea99e3,1
+Shifter,quality,15,long_lookup,5ad772569f57bac0,1501,5,0.6070189,0.6648749,stop,c73b27ea7035f309,1
+Shifter,quality,16,long_pair_ru,006ffb20092b0fc4,1751,9,0.5507096,0.6470438,stop,e3ec7cb0bad5e198,1
+Shifter,answers,1,python,cb1245d8d81eec08,70,256,0.2592333,2.0591327,length,ee253972582b087b,
+Shifter,answers,2,jsonl,c7b4846ee65d035a,78,256,0.2603533,1.6603407,length,985625023daf7fca,
+Shifter,answers,3,sql,264546002a0b5989,60,256,0.2303156,2.151407,length,dd1611bd0a1f3b08,
+Shifter,answers,4,csv,2304f46ca5c642c1,79,256,0.2470411,1.8359395,length,4a4bc3a8f5c53e0f,
+Shifter,answers,5,math,55846a7cd16a806a,76,256,0.255941,1.679809,length,743dd8708f224632,
+Shifter,answers,6,prose,0dc84b5e9d71b78c,71,256,0.2480952,2.7602171,length,0200e2d357f83886,
+Shifter,answers,7,ru,b4ea298c3e36890e,90,256,0.2343803,3.4221227,length,c518152acb8195f5,
+Shifter,answers,8,python,6bdeb0d5a3f7dae3,70,256,0.2612778,2.047553,length,785eb45d4fe64e24,
+Shifter,answers,9,jsonl,d6d85326039f370d,78,256,0.2562258,1.5997146,length,82b424ee9e4de74d,
+Shifter,answers,10,sql,1bbad9350296e979,60,256,0.2296879,2.1276824,length,ec7b6e1b47902731,
+Shifter,answers,11,csv,8696859a39e8a428,79,256,0.2500674,1.9078506,length,984c2820c74ad5a9,
+Shifter,answers,12,math,537c820549ca7d53,76,256,0.2519313,1.7561281,length,8810c75587b7ff3a,
+Shifter,answers,13,prose,369a15ae112c1280,71,256,0.246256,2.8377169,length,6a4f2004b13410c4,
+Shifter,answers,14,ru,e2a944e24b9c8ef8,90,256,0.2286179,3.2034462,length,a2a050e85f3c7517,
+Shifter,answers,15,python,d36a043c96e2930d,70,256,0.2610125,1.7461939,length,1e0bd2418b25aae8,
+Shifter,answers,16,jsonl,06e4d0bfce26ac2a,78,256,0.2683281,1.5593876,length,32bb3bad94604540,
+Shifter,answers,17,sql,98e9279f8ad6feb2,60,256,0.228329,2.1363704,length,bcdc1ecbee26be9c,
+Shifter,answers,18,csv,4d066d2f45cc74a3,79,256,0.2521941,1.9389373,length,026baeb4c45b3ae9,
+Shifter,answers,19,math,f798baf839915e9b,76,256,0.2567737,1.6817999,length,f76e35cd961f8dab,
+Shifter,answers,20,prose,dd816bb0007dd918,71,256,0.2531369,2.8703068,length,cc4b3d1790265247,
+Shifter,answers,21,ru,9ae9178ae5501236,90,256,0.2286639,3.2389839,length,52d2c3fc61e3c59e,
+Basalt-Ampere,prefill,1,Archive,90d13bbccb8f7b89,7691,6,3.4373312,3.4822332,stop,aec0573e66eba645,1
+Basalt-Ampere,prefill,2,Directory,c89a8c77d1181077,7691,6,3.4455624,3.4727737,stop,bcaf6c01250d4b98,1
+Basalt-Ampere,prefill,3,Catalog,9bc66dabf2d8363d,7691,6,3.4303588,3.4738745,stop,926adaf7a6d122d3,1
+Basalt-Ampere,mixed,1,review,ab57f161071ede8b,1569,192,2.0328328,3.5789935,length,f04f4ca4a6cf3939,
+Basalt-Ampere,mixed,2,russian,329abbf9468545ec,1961,192,2.1261266,4.1135572,length,6ff16e3e4ce812a5,
+Basalt-Ampere,mixed,3,combined,f8e440695219799f,4787,192,2.8799878,4.184153,length,9a27a69317859674,
+Basalt-Ampere,quality,1,arithmetic,84e3330e334011a8,42,5,0.2067456,0.2765238,stop,4ab34cdf3e765ab1,1
+Basalt-Ampere,quality,2,time_ru,a99c95634e12d03f,66,8,0.2523319,0.3097503,stop,677e01ac7a320a7a,0
+Basalt-Ampere,quality,3,format,076072005cbe2102,67,17,0.2409203,0.3351027,stop,78df3222d255bbe9,1
+Basalt-Ampere,quality,4,filter_ru,7f16ecf0812cbfdb,72,6,0.7928549,0.8724528,stop,1ec6602af47a2dd6,0
+Basalt-Ampere,quality,5,logic,43b88df352332dfb,53,64,0.1977348,0.5691538,length,ca3a1e03844c6cc2,0
+Basalt-Ampere,quality,6,count_ru,534e801395b05c63,68,49,0.2404643,0.4579632,stop,c91256852b58a199,0
+Basalt-Ampere,quality,7,python,fd38e13a722fe6a2,81,3,0.8891698,0.9306875,stop,1a6562590ef19d10,0
+Basalt-Ampere,quality,8,scope,c319ae9f45a524b4,84,64,0.910538,1.2269548,length,b9c61b846c0c3a8e,0
+Basalt-Ampere,quality,9,json_ru,242368d200fb1777,86,45,0.9077798,1.0674934,stop,c463971a5157fad0,0
+Basalt-Ampere,quality,10,aggregate,a6a320bce1f77193,71,20,0.8509047,0.9303802,stop,c824a6ac4055e519,0
+Basalt-Ampere,quality,11,extract,213f9a2469e6d556,78,5,0.9125977,0.939637,stop,eba794b7afe72d0c,0
+Basalt-Ampere,quality,12,logic_ru,6b93e1c304cc1e54,79,2,0.8169245,0.8398314,stop,dc9337ff5b423e68,1
+Basalt-Ampere,quality,13,translation,a02f84415d45a4b8,42,2,0.1605484,0.1828614,stop,fc2662062ffdef96,1
+Basalt-Ampere,quality,14,missing,ca3bddcc05c4d4bf,71,4,0.8985068,0.9228819,stop,37fa464bebea99e3,1
+Basalt-Ampere,quality,15,long_lookup,5ad772569f57bac0,1501,5,1.6511286,1.6776605,stop,c73b27ea7035f309,1
+Basalt-Ampere,quality,16,long_pair_ru,006ffb20092b0fc4,1751,9,1.7102106,1.7572912,stop,e3ec7cb0bad5e198,1
+Basalt-Ampere,answers,1,python,cb1245d8d81eec08,70,256,0.8406814,2.362744,length,13a4887e5a3a7d00,
+Basalt-Ampere,answers,2,jsonl,c7b4846ee65d035a,78,256,0.9539847,2.2320752,length,be52e52e8ef776f1,
+Basalt-Ampere,answers,3,sql,264546002a0b5989,60,256,0.2331918,1.8994168,length,fab7b73d4a68f20d,
+Basalt-Ampere,answers,4,csv,2304f46ca5c642c1,79,256,0.9400977,2.8326318,length,db4cd215adcf2f73,
+Basalt-Ampere,answers,5,math,55846a7cd16a806a,76,256,0.9091346,2.216712,length,52e30bbf97c08f03,
+Basalt-Ampere,answers,6,prose,0dc84b5e9d71b78c,71,256,0.889698,3.4620126,length,46ea54be268b9890,
+Basalt-Ampere,answers,7,ru,b4ea298c3e36890e,90,256,0.8932235,4.1147894,length,762298f468e30896,
+Basalt-Ampere,answers,8,python,6bdeb0d5a3f7dae3,70,256,0.8507768,2.3531557,length,8c9d0f6ccd6c2437,
+Basalt-Ampere,answers,9,jsonl,d6d85326039f370d,78,256,0.9626992,2.1964838,length,007fa6d56fb058a5,
+Basalt-Ampere,answers,10,sql,1bbad9350296e979,60,256,0.2387113,1.6344548,length,fcd27cd29b09eff5,
+Basalt-Ampere,answers,11,csv,8696859a39e8a428,79,256,0.9509197,2.5438126,length,39bf46ec002aeb77,
+Basalt-Ampere,answers,12,math,537c820549ca7d53,76,256,0.9005942,2.2396924,length,2b2938534ab46661,
+Basalt-Ampere,answers,13,prose,369a15ae112c1280,71,256,0.8897392,3.4307245,length,8fe655296c89d97b,
+Basalt-Ampere,answers,14,ru,e2a944e24b9c8ef8,90,256,0.8792333,3.7815354,length,d586770cdea7da0e,
+Basalt-Ampere,answers,15,python,d36a043c96e2930d,70,256,0.8523351,2.2943777,length,20a33bd1151aec47,
+Basalt-Ampere,answers,16,jsonl,06e4d0bfce26ac2a,78,256,0.9644232,2.1366778,length,014832d376bac88e,
+Basalt-Ampere,answers,17,sql,98e9279f8ad6feb2,60,256,0.2287474,1.7921941,length,639da30c4c65e773,
+Basalt-Ampere,answers,18,csv,4d066d2f45cc74a3,79,256,0.9531187,2.8045014,length,a4fec304784feb09,
+Basalt-Ampere,answers,19,math,f798baf839915e9b,76,256,0.8999746,2.156854,length,2d4daee33a7d0568,
+Basalt-Ampere,answers,20,prose,dd816bb0007dd918,71,256,0.886463,3.5373316,length,c93b4665d40aa40a,
+Basalt-Ampere,answers,21,ru,9ae9178ae5501236,90,256,0.8926887,4.0238873,length,5f5a65bab4090d04,
+Strata,prefill,1,Archive,90d13bbccb8f7b89,7691,15,3.325523,3.5147609,stop,77419fcaf050e754,0
+Strata,prefill,2,Directory,c89a8c77d1181077,7691,6,3.3042758,3.3762656,stop,bcaf6c01250d4b98,1
+Strata,prefill,3,Catalog,9bc66dabf2d8363d,7691,15,3.3035674,3.4579119,stop,a0ae3f9cc9d87603,0
+Strata,mixed,1,review,ab57f161071ede8b,1569,192,1.1217824,3.6236594,length,2810e6dd5c1a2dc1,
+Strata,mixed,2,russian,329abbf9468545ec,1961,192,1.2850888,3.272446,length,2a64650efa4aa55b,
+Strata,mixed,3,combined,f8e440695219799f,4787,192,2.3390274,5.3718288,length,1461052c2dcd6cb6,
+Strata,quality,1,arithmetic,84e3330e334011a8,42,5,0.3713833,0.4585326,stop,2f5903a7888abd6b,0
+Strata,quality,2,time_ru,a99c95634e12d03f,66,6,0.5247878,0.6278481,stop,89e97291e77b9363,1
+Strata,quality,3,format,076072005cbe2102,67,17,0.5337662,0.7369093,stop,78df3222d255bbe9,1
+Strata,quality,4,filter_ru,7f16ecf0812cbfdb,72,5,0.2536326,0.3328198,stop,02069e3cbc3d2a1c,0
+Strata,quality,5,logic,43b88df352332dfb,53,64,0.4121337,1.2425391,length,0d45c574ae267161,0
+Strata,quality,6,count_ru,534e801395b05c63,68,4,0.495843,0.5584934,stop,c3ea99f86b2f8a74,0
+Strata,quality,7,python,fd38e13a722fe6a2,81,3,0.2837714,0.347869,stop,3d914f9348c9cc0f,0
+Strata,quality,8,scope,c319ae9f45a524b4,84,64,0.2696177,1.0661094,length,fe473f691205e542,0
+Strata,quality,9,json_ru,242368d200fb1777,86,45,0.274616,0.7239923,stop,c463971a5157fad0,0
+Strata,quality,10,aggregate,a6a320bce1f77193,71,20,0.2656924,0.4630604,stop,c824a6ac4055e519,0
+Strata,quality,11,extract,213f9a2469e6d556,78,5,0.286336,0.3498023,stop,eba794b7afe72d0c,0
+Strata,quality,12,logic_ru,6b93e1c304cc1e54,79,2,0.2646083,0.3010704,stop,dc9337ff5b423e68,1
+Strata,quality,13,translation,a02f84415d45a4b8,42,2,0.3437634,0.3762338,stop,fc2662062ffdef96,1
+Strata,quality,14,missing,ca3bddcc05c4d4bf,71,4,0.2718677,0.3092536,stop,37fa464bebea99e3,1
+Strata,quality,15,long_lookup,5ad772569f57bac0,1501,5,0.8715379,0.9243797,stop,c73b27ea7035f309,1
+Strata,quality,16,long_pair_ru,006ffb20092b0fc4,1751,9,0.9714821,1.0487906,stop,e3ec7cb0bad5e198,1
+Strata,answers,1,python,cb1245d8d81eec08,70,256,0.3031859,4.907766,length,774e64eee6f7fc43,
+Strata,answers,2,jsonl,c7b4846ee65d035a,78,256,0.5201174,4.6963779,length,c112617557d2b206,
+Strata,answers,3,sql,264546002a0b5989,60,256,0.5248095,5.9752249,length,b1386813d557a343,
+Strata,answers,4,csv,2304f46ca5c642c1,79,256,0.4878054,3.7604645,length,acaa035096e77150,
+Strata,answers,5,math,55846a7cd16a806a,76,256,0.3113126,2.8661706,length,313f9e1e7d230dfe,
+Strata,answers,6,prose,0dc84b5e9d71b78c,71,256,0.3072684,3.7921542,length,8159ed723f348411,
+Strata,answers,7,ru,b4ea298c3e36890e,90,256,0.2957007,3.9788686,length,276a058fe096f9f2,
+Strata,answers,8,python,6bdeb0d5a3f7dae3,70,256,0.3295987,3.1786462,length,f5d84b62f65ab179,
+Strata,answers,9,jsonl,d6d85326039f370d,78,256,0.3115249,2.7476857,length,6841b4cf40111d10,
+Strata,answers,10,sql,1bbad9350296e979,60,256,0.500088,3.2162656,length,035a0fbfb8faaf52,
+Strata,answers,11,csv,8696859a39e8a428,79,256,0.2902942,2.9453509,length,d7c1716f113fcc92,
+Strata,answers,12,math,537c820549ca7d53,76,256,0.3144255,2.7404634,length,2b0c82abf620a627,
+Strata,answers,13,prose,369a15ae112c1280,71,256,0.3027381,3.7709481,length,fa30350ba1021e12,
+Strata,answers,14,ru,e2a944e24b9c8ef8,90,256,0.2862592,3.8241056,length,600fe67803eb6195,
+Strata,answers,15,python,d36a043c96e2930d,70,256,0.3268745,3.2189449,length,4b07265d5810497e,
+Strata,answers,16,jsonl,06e4d0bfce26ac2a,78,256,0.3186344,2.7314198,length,3668c60907ac5fd2,
+Strata,answers,17,sql,98e9279f8ad6feb2,60,256,0.4949105,3.3155871,length,37479f619268b539,
+Strata,answers,18,csv,4d066d2f45cc74a3,79,256,0.2899318,2.8778012,length,6f6937d9c33494da,
+Strata,answers,19,math,f798baf839915e9b,76,256,0.314158,2.8165927,length,f4cc44f29a2e7989,
+Strata,answers,20,prose,dd816bb0007dd918,71,256,0.3043912,3.762079,length,bf84ecff13298d4d,
+Strata,answers,21,ru,9ae9178ae5501236,90,256,0.2925744,3.8217466,length,32edda9103524698,
+Cortiq до / 512 MiB,prefill,1,Archive,90d13bbccb8f7b89,7691,6,3.7209668,3.7628109,stop,aec0573e66eba645,1
+Cortiq до / 512 MiB,prefill,2,Directory,c89a8c77d1181077,7691,6,3.7387863,3.797876,stop,bcaf6c01250d4b98,1
+Cortiq до / 512 MiB,prefill,3,Catalog,9bc66dabf2d8363d,7691,6,3.726246,3.7860838,stop,926adaf7a6d122d3,1
+Cortiq до / 512 MiB,mixed,1,review,ab57f161071ede8b,1569,192,1.0893286,2.8930905,length,2f08345b47605c8a,
+Cortiq до / 512 MiB,mixed,2,russian,329abbf9468545ec,1961,192,1.2334692,3.4137272,length,1ec84c0bf1c438db,
+Cortiq до / 512 MiB,mixed,3,combined,f8e440695219799f,4787,192,2.6264336,4.2410523,length,776cc1338f3b9875,
+Cortiq до / 512 MiB,quality,1,arithmetic,84e3330e334011a8,42,5,0.2006096,0.2469162,stop,4ab34cdf3e765ab1,1
+Cortiq до / 512 MiB,quality,2,time_ru,a99c95634e12d03f,66,8,0.1542016,0.2120089,stop,677e01ac7a320a7a,0
+Cortiq до / 512 MiB,quality,3,format,076072005cbe2102,67,17,0.1577818,0.2567032,stop,78df3222d255bbe9,1
+Cortiq до / 512 MiB,quality,4,filter_ru,7f16ecf0812cbfdb,72,6,0.1351151,0.1896652,stop,1ec6602af47a2dd6,0
+Cortiq до / 512 MiB,quality,5,logic,43b88df352332dfb,53,64,0.1405368,0.6096006,length,f5b3b7aac694965d,0
+Cortiq до / 512 MiB,quality,6,count_ru,534e801395b05c63,68,64,0.1548487,0.6122459,length,8f42a820bea23c63,0
+Cortiq до / 512 MiB,quality,7,python,fd38e13a722fe6a2,81,57,0.2029675,0.6216224,stop,40123e0fa42a9310,0
+Cortiq до / 512 MiB,quality,8,scope,c319ae9f45a524b4,84,4,0.1947109,0.2434028,stop,93232623385ea242,0
+Cortiq до / 512 MiB,quality,9,json_ru,242368d200fb1777,86,45,0.2032899,0.4717379,stop,c463971a5157fad0,0
+Cortiq до / 512 MiB,quality,10,aggregate,a6a320bce1f77193,71,15,0.1776814,0.2742825,stop,364728a884156b55,1
+Cortiq до / 512 MiB,quality,11,extract,213f9a2469e6d556,78,5,0.1911403,0.2444409,stop,eba794b7afe72d0c,0
+Cortiq до / 512 MiB,quality,12,logic_ru,6b93e1c304cc1e54,79,2,0.1817738,0.2043222,stop,dc9337ff5b423e68,1
+Cortiq до / 512 MiB,quality,13,translation,a02f84415d45a4b8,42,2,0.1144541,0.1384019,stop,fc2662062ffdef96,1
+Cortiq до / 512 MiB,quality,14,missing,ca3bddcc05c4d4bf,71,4,0.1839812,0.206901,stop,37fa464bebea99e3,1
+Cortiq до / 512 MiB,quality,15,long_lookup,5ad772569f57bac0,1501,5,0.8848054,0.9422363,stop,c73b27ea7035f309,1
+Cortiq до / 512 MiB,quality,16,long_pair_ru,006ffb20092b0fc4,1751,9,0.9677117,1.0406073,stop,e3ec7cb0bad5e198,1
+Cortiq до / 512 MiB,answers,1,python,cb1245d8d81eec08,70,256,0.2246149,1.9633733,length,29a6ce01bb52bce1,
+Cortiq до / 512 MiB,answers,2,jsonl,c7b4846ee65d035a,78,256,0.2485468,1.8778931,length,131596e04d156e88,
+Cortiq до / 512 MiB,answers,3,sql,264546002a0b5989,60,256,0.2148149,2.1533065,length,925b6777423b549f,
+Cortiq до / 512 MiB,answers,4,csv,2304f46ca5c642c1,79,256,0.2413958,1.9418571,length,c79310dd8c5afef1,
+Cortiq до / 512 MiB,answers,5,math,55846a7cd16a806a,76,256,0.221301,1.8766382,length,b4bb76674e5caf47,
+Cortiq до / 512 MiB,answers,6,prose,0dc84b5e9d71b78c,71,256,0.2377608,2.7967764,length,bf6a3d7f46561465,
+Cortiq до / 512 MiB,answers,7,ru,b4ea298c3e36890e,90,256,0.2055087,2.7427719,length,ea3c564ab5b15327,
+Cortiq до / 512 MiB,answers,8,python,6bdeb0d5a3f7dae3,70,256,0.2469321,2.0298349,length,f6d870cf765a329d,
+Cortiq до / 512 MiB,answers,9,jsonl,d6d85326039f370d,78,256,0.2451036,1.8792062,length,fce78d35dc45e1c8,
+Cortiq до / 512 MiB,answers,10,sql,1bbad9350296e979,60,256,0.2169824,2.1005042,length,dd76d71c4e45cf92,
+Cortiq до / 512 MiB,answers,11,csv,8696859a39e8a428,79,256,0.2429593,2.1758572,length,853a4381f02ebbe3,
+Cortiq до / 512 MiB,answers,12,math,537c820549ca7d53,76,256,0.2248389,1.8660411,length,97e0671eb3276f52,
+Cortiq до / 512 MiB,answers,13,prose,369a15ae112c1280,71,256,0.2325175,2.7209023,length,ec26af3a4da027d3,
+Cortiq до / 512 MiB,answers,14,ru,e2a944e24b9c8ef8,90,256,0.2084479,2.709637,length,58f6af1ebc6d2af1,
+Cortiq до / 512 MiB,answers,15,python,d36a043c96e2930d,70,256,0.2475246,2.0013475,length,4f7cfac1dce50acc,
+Cortiq до / 512 MiB,answers,16,jsonl,06e4d0bfce26ac2a,78,256,0.242753,1.8497299,length,512abf3edff93b2e,
+Cortiq до / 512 MiB,answers,17,sql,98e9279f8ad6feb2,60,256,0.2142705,2.1070052,length,603072bdef06baa4,
+Cortiq до / 512 MiB,answers,18,csv,4d066d2f45cc74a3,79,256,0.2493284,1.9046558,length,42a54e910272dd09,
+Cortiq до / 512 MiB,answers,19,math,f798baf839915e9b,76,256,0.2268455,1.9387253,length,931b59462f27a82b,
+Cortiq до / 512 MiB,answers,20,prose,dd816bb0007dd918,71,256,0.2368861,2.7856818,length,7547631fd12e184a,
+Cortiq до / 512 MiB,answers,21,ru,9ae9178ae5501236,90,256,0.2036995,2.6472587,length,d72c8c61a9fb6406,
+Cortiq / 512 MiB,prefill,1,Archive,90d13bbccb8f7b89,7691,6,3.2133132,3.2564408,stop,aec0573e66eba645,1
+Cortiq / 512 MiB,prefill,2,Directory,c89a8c77d1181077,7691,6,3.1931845,3.2541528,stop,bcaf6c01250d4b98,1
+Cortiq / 512 MiB,prefill,3,Catalog,9bc66dabf2d8363d,7691,6,3.1773521,3.2388459,stop,926adaf7a6d122d3,1
+Cortiq / 512 MiB,mixed,1,review,ab57f161071ede8b,1569,192,1.1404083,3.4366751,length,2e8c0c9eb6c819fb,
+Cortiq / 512 MiB,mixed,2,russian,329abbf9468545ec,1961,192,0.8679585,3.0316615,length,5a0dc627e6016da9,
+Cortiq / 512 MiB,mixed,3,combined,f8e440695219799f,4787,192,1.9875731,3.6608852,length,c7a05fbc9bccc105,
+Cortiq / 512 MiB,quality,1,arithmetic,84e3330e334011a8,42,5,0.1893755,0.2286602,stop,4ab34cdf3e765ab1,1
+Cortiq / 512 MiB,quality,2,time_ru,a99c95634e12d03f,66,8,0.1508133,0.2060952,stop,677e01ac7a320a7a,0
+Cortiq / 512 MiB,quality,3,format,076072005cbe2102,67,17,0.1536554,0.2467841,stop,78df3222d255bbe9,1
+Cortiq / 512 MiB,quality,4,filter_ru,7f16ecf0812cbfdb,72,6,0.1323994,0.1869637,stop,1ec6602af47a2dd6,0
+Cortiq / 512 MiB,quality,5,logic,43b88df352332dfb,53,64,0.1354562,0.6073218,length,d43f1ef6a47de80b,0
+Cortiq / 512 MiB,quality,6,count_ru,534e801395b05c63,68,64,0.1503649,0.5822722,length,1dd74f377e97f839,0
+Cortiq / 512 MiB,quality,7,python,fd38e13a722fe6a2,81,57,0.1960416,0.6149366,stop,40123e0fa42a9310,0
+Cortiq / 512 MiB,quality,8,scope,c319ae9f45a524b4,84,4,0.1859712,0.2342695,stop,93232623385ea242,0
+Cortiq / 512 MiB,quality,9,json_ru,242368d200fb1777,86,45,0.199177,0.4438718,stop,c463971a5157fad0,0
+Cortiq / 512 MiB,quality,10,aggregate,a6a320bce1f77193,71,15,0.1715346,0.2681222,stop,364728a884156b55,1
+Cortiq / 512 MiB,quality,11,extract,213f9a2469e6d556,78,5,0.1843928,0.237976,stop,eba794b7afe72d0c,0
+Cortiq / 512 MiB,quality,12,logic_ru,6b93e1c304cc1e54,79,2,0.1708237,0.1934407,stop,dc9337ff5b423e68,1
+Cortiq / 512 MiB,quality,13,translation,a02f84415d45a4b8,42,2,0.105096,0.1301282,stop,fc2662062ffdef96,1
+Cortiq / 512 MiB,quality,14,missing,ca3bddcc05c4d4bf,71,4,0.1764522,0.1998538,stop,37fa464bebea99e3,1
+Cortiq / 512 MiB,quality,15,long_lookup,5ad772569f57bac0,1501,5,0.7209288,0.7729425,stop,c73b27ea7035f309,1
+Cortiq / 512 MiB,quality,16,long_pair_ru,006ffb20092b0fc4,1751,9,0.7821479,0.8305827,stop,e3ec7cb0bad5e198,1
+Cortiq / 512 MiB,answers,1,python,cb1245d8d81eec08,70,256,0.2142789,1.9158381,length,5a37aaf34a701e85,
+Cortiq / 512 MiB,answers,2,jsonl,c7b4846ee65d035a,78,256,0.2374929,1.88964,length,131596e04d156e88,
+Cortiq / 512 MiB,answers,3,sql,264546002a0b5989,60,256,0.2071277,2.1499999,length,977d16e03b6e483d,
+Cortiq / 512 MiB,answers,4,csv,2304f46ca5c642c1,79,256,0.2303071,1.9508449,length,02a7e652b01232ab,
+Cortiq / 512 MiB,answers,5,math,55846a7cd16a806a,76,256,0.2102547,1.9360844,length,9aa5f4d7a56887af,
+Cortiq / 512 MiB,answers,6,prose,0dc84b5e9d71b78c,71,256,0.2280081,2.7475371,length,d0ac64cf41b2cf78,
+Cortiq / 512 MiB,answers,7,ru,b4ea298c3e36890e,90,256,0.1989851,2.8414866,length,8d8464e3a83d9832,
+Cortiq / 512 MiB,answers,8,python,6bdeb0d5a3f7dae3,70,256,0.2382605,1.9537048,length,4640251a2bfbe06e,
+Cortiq / 512 MiB,answers,9,jsonl,d6d85326039f370d,78,256,0.2373911,1.9255558,length,992b7abb076349ec,
+Cortiq / 512 MiB,answers,10,sql,1bbad9350296e979,60,256,0.2093418,2.2210698,length,9ebeb235662ead2a,
+Cortiq / 512 MiB,answers,11,csv,8696859a39e8a428,79,256,0.2384532,2.4623672,length,b29aa7241b2fa887,
+Cortiq / 512 MiB,answers,12,math,537c820549ca7d53,76,256,0.2158855,2.1142013,length,97e0671eb3276f52,
+Cortiq / 512 MiB,answers,13,prose,369a15ae112c1280,71,256,0.229134,2.8520645,length,2042af76e835bea3,
+Cortiq / 512 MiB,answers,14,ru,e2a944e24b9c8ef8,90,256,0.2051162,2.6697885,length,47ed342d1e687e44,
+Cortiq / 512 MiB,answers,15,python,d36a043c96e2930d,70,256,0.2363433,1.8914702,length,6fc42427997987f4,
+Cortiq / 512 MiB,answers,16,jsonl,06e4d0bfce26ac2a,78,256,0.2404266,1.8600322,length,a3435aacf38aa18e,
+Cortiq / 512 MiB,answers,17,sql,98e9279f8ad6feb2,60,256,0.2092845,2.1650828,length,0d379e5e98666f76,
+Cortiq / 512 MiB,answers,18,csv,4d066d2f45cc74a3,79,256,0.2300824,1.949739,length,52326df632ccad8f,
+Cortiq / 512 MiB,answers,19,math,f798baf839915e9b,76,256,0.213016,1.8488001,length,208aa2014e393b20,
+Cortiq / 512 MiB,answers,20,prose,dd816bb0007dd918,71,256,0.2251447,2.7784606,length,4e5ea09259309424,
+Cortiq / 512 MiB,answers,21,ru,9ae9178ae5501236,90,256,0.2047354,2.7875859,length,249274a5f48e5c16,
+Cortiq / G6,prefill,1,Archive,90d13bbccb8f7b89,7691,6,3.2316008,3.2735419,stop,aec0573e66eba645,1
+Cortiq / G6,prefill,2,Directory,c89a8c77d1181077,7691,6,3.2273359,3.2876674,stop,bcaf6c01250d4b98,1
+Cortiq / G6,prefill,3,Catalog,9bc66dabf2d8363d,7691,6,3.2254947,3.2859317,stop,926adaf7a6d122d3,1
+Cortiq / G6,mixed,1,review,ab57f161071ede8b,1569,192,1.0663921,2.9720181,length,077241f79d2ec5f4,
+Cortiq / G6,mixed,2,russian,329abbf9468545ec,1961,192,1.1875905,3.0224679,length,48f8881db3b1a000,
+Cortiq / G6,mixed,3,combined,f8e440695219799f,4787,192,1.9908681,3.5573574,length,c9c2a8a4591a9980,
+Cortiq / G6,quality,1,arithmetic,84e3330e334011a8,42,5,0.1927927,0.2328492,stop,4ab34cdf3e765ab1,1
+Cortiq / G6,quality,2,time_ru,a99c95634e12d03f,66,8,0.1490338,0.2087353,stop,677e01ac7a320a7a,0
+Cortiq / G6,quality,3,format,076072005cbe2102,67,17,0.1517746,0.2605414,stop,78df3222d255bbe9,1
+Cortiq / G6,quality,4,filter_ru,7f16ecf0812cbfdb,72,6,0.1288785,0.1853943,stop,1ec6602af47a2dd6,0
+Cortiq / G6,quality,5,logic,43b88df352332dfb,53,64,0.1339259,0.5792077,length,d43f1ef6a47de80b,0
+Cortiq / G6,quality,6,count_ru,534e801395b05c63,68,64,0.1464646,0.5632748,length,1dd74f377e97f839,0
+Cortiq / G6,quality,7,python,fd38e13a722fe6a2,81,57,0.1951406,0.6120306,stop,40123e0fa42a9310,0
+Cortiq / G6,quality,8,scope,c319ae9f45a524b4,84,4,0.180649,0.2279335,stop,93232623385ea242,0
+Cortiq / G6,quality,9,json_ru,242368d200fb1777,86,45,0.1934792,0.4573717,stop,c463971a5157fad0,0
+Cortiq / G6,quality,10,aggregate,a6a320bce1f77193,71,15,0.1698808,0.265373,stop,364728a884156b55,1
+Cortiq / G6,quality,11,extract,213f9a2469e6d556,78,5,0.1819362,0.2337396,stop,eba794b7afe72d0c,0
+Cortiq / G6,quality,12,logic_ru,6b93e1c304cc1e54,79,2,0.1701536,0.1926459,stop,dc9337ff5b423e68,1
+Cortiq / G6,quality,13,translation,a02f84415d45a4b8,42,2,0.1041592,0.127885,stop,fc2662062ffdef96,1
+Cortiq / G6,quality,14,missing,ca3bddcc05c4d4bf,71,4,0.1711857,0.194087,stop,37fa464bebea99e3,1
+Cortiq / G6,quality,15,long_lookup,5ad772569f57bac0,1501,5,0.8554146,0.9065329,stop,c73b27ea7035f309,1
+Cortiq / G6,quality,16,long_pair_ru,006ffb20092b0fc4,1751,9,0.9343845,0.9816206,stop,e3ec7cb0bad5e198,1
+Cortiq / G6,answers,1,python,cb1245d8d81eec08,70,256,0.2107954,1.9279782,length,dd6e8a89f8f7849c,
+Cortiq / G6,answers,2,jsonl,c7b4846ee65d035a,78,256,0.2340055,1.867505,length,9a080bc931329703,
+Cortiq / G6,answers,3,sql,264546002a0b5989,60,256,0.2044288,2.1455713,length,8cf490c31596b875,
+Cortiq / G6,answers,4,csv,2304f46ca5c642c1,79,256,0.2292544,1.9998709,length,e9753f8b9bc75e93,
+Cortiq / G6,answers,5,math,55846a7cd16a806a,76,256,0.2146283,1.9192328,length,9aa5f4d7a56887af,
+Cortiq / G6,answers,6,prose,0dc84b5e9d71b78c,71,256,0.2247301,2.8344389,length,dba0dba2816e68ed,
+Cortiq / G6,answers,7,ru,b4ea298c3e36890e,90,256,0.1898908,2.7392804,length,d8117b95760614e7,
+Cortiq / G6,answers,8,python,6bdeb0d5a3f7dae3,70,256,0.2406933,1.9873769,length,d591864e90d474a0,
+Cortiq / G6,answers,9,jsonl,d6d85326039f370d,78,256,0.2392786,1.8324733,length,9e51f7fc19ea56bc,
+Cortiq / G6,answers,10,sql,1bbad9350296e979,60,256,0.2062584,2.081772,length,9ebeb235662ead2a,
+Cortiq / G6,answers,11,csv,8696859a39e8a428,79,256,0.2361999,2.1529672,length,14c57e41b0c4c513,
+Cortiq / G6,answers,12,math,537c820549ca7d53,76,256,0.2161712,1.851483,length,97e0671eb3276f52,
+Cortiq / G6,answers,13,prose,369a15ae112c1280,71,256,0.2235511,2.7967644,length,ad59c969557a1d5a,
+Cortiq / G6,answers,14,ru,e2a944e24b9c8ef8,90,256,0.197643,2.6842617,length,777d1519e95d2377,
+Cortiq / G6,answers,15,python,d36a043c96e2930d,70,256,0.2416376,1.8649398,length,d3e5f437ae19c76f,
+Cortiq / G6,answers,16,jsonl,06e4d0bfce26ac2a,78,256,0.2373947,1.8547821,length,3584739b70d517ed,
+Cortiq / G6,answers,17,sql,98e9279f8ad6feb2,60,256,0.2039365,2.147497,length,b8b2eaf6cbf516d3,
+Cortiq / G6,answers,18,csv,4d066d2f45cc74a3,79,256,0.2327619,2.1988022,length,3e37cd58c0cf6d57,
+Cortiq / G6,answers,19,math,f798baf839915e9b,76,256,0.2147933,1.8232874,length,93652f6ce83eee1d,
+Cortiq / G6,answers,20,prose,dd816bb0007dd918,71,256,0.2232762,2.8871511,length,b929d5bddd1156af,
+Cortiq / G6,answers,21,ru,9ae9178ae5501236,90,256,0.2053413,2.6946195,length,616042f018321c68,
+Cortiq / 4096,prefill,1,Archive,90d13bbccb8f7b89,7691,6,3.0655244,3.111558,stop,aec0573e66eba645,1
+Cortiq / 4096,prefill,2,Directory,c89a8c77d1181077,7691,6,3.0663645,3.1299031,stop,bcaf6c01250d4b98,1
+Cortiq / 4096,prefill,3,Catalog,9bc66dabf2d8363d,7691,6,3.0688555,3.1378591,stop,926adaf7a6d122d3,1
+Cortiq / 4096,mixed,1,review,ab57f161071ede8b,1569,192,1.1166231,2.9011631,length,c775bdfba8df11c5,
+Cortiq / 4096,mixed,2,russian,329abbf9468545ec,1961,192,1.2281795,3.1862821,length,6d8be2cb3fb4a8eb,
+Cortiq / 4096,mixed,3,combined,f8e440695219799f,4787,192,1.9393049,3.5882624,length,557fa5d7e2a0ae41,
+Cortiq / 4096,quality,1,arithmetic,84e3330e334011a8,42,5,0.2140912,0.255368,stop,4ab34cdf3e765ab1,1
+Cortiq / 4096,quality,2,time_ru,a99c95634e12d03f,66,8,0.1592142,0.2200618,stop,677e01ac7a320a7a,0
+Cortiq / 4096,quality,3,format,076072005cbe2102,67,17,0.164928,0.2781366,stop,78df3222d255bbe9,1
+Cortiq / 4096,quality,4,filter_ru,7f16ecf0812cbfdb,72,6,0.150607,0.2098425,stop,1ec6602af47a2dd6,0
+Cortiq / 4096,quality,5,logic,43b88df352332dfb,53,64,0.1503053,0.6507726,length,cd929537988c3a2d,0
+Cortiq / 4096,quality,6,count_ru,534e801395b05c63,68,64,0.1764659,0.6314994,length,e30ec1cd8bd9866c,0
+Cortiq / 4096,quality,7,python,fd38e13a722fe6a2,81,57,0.2276668,0.6974117,stop,5bf1c5ccecaf9efa,0
+Cortiq / 4096,quality,8,scope,c319ae9f45a524b4,84,4,0.2079797,0.2553423,stop,93232623385ea242,0
+Cortiq / 4096,quality,9,json_ru,242368d200fb1777,86,45,0.2184076,0.5119425,stop,c463971a5157fad0,0
+Cortiq / 4096,quality,10,aggregate,a6a320bce1f77193,71,15,0.1948516,0.3008765,stop,364728a884156b55,1
+Cortiq / 4096,quality,11,extract,213f9a2469e6d556,78,5,0.2056636,0.2629265,stop,eba794b7afe72d0c,0
+Cortiq / 4096,quality,12,logic_ru,6b93e1c304cc1e54,79,2,0.1955846,0.2198677,stop,dc9337ff5b423e68,1
+Cortiq / 4096,quality,13,translation,a02f84415d45a4b8,42,2,0.1129245,0.1385703,stop,fc2662062ffdef96,1
+Cortiq / 4096,quality,14,missing,ca3bddcc05c4d4bf,71,4,0.192829,0.2166938,stop,37fa464bebea99e3,1
+Cortiq / 4096,quality,15,long_lookup,5ad772569f57bac0,1501,5,0.8903266,0.9408751,stop,c73b27ea7035f309,1
+Cortiq / 4096,quality,16,long_pair_ru,006ffb20092b0fc4,1751,9,0.9702363,1.0337245,stop,e3ec7cb0bad5e198,1
+Cortiq / 4096,answers,1,python,cb1245d8d81eec08,70,256,0.248893,2.0422153,length,652ec6661f6c6205,
+Cortiq / 4096,answers,2,jsonl,c7b4846ee65d035a,78,256,0.2643642,2.0872343,length,131596e04d156e88,
+Cortiq / 4096,answers,3,sql,264546002a0b5989,60,256,0.2321565,2.5150656,length,8f8cbc439d9f074d,
+Cortiq / 4096,answers,4,csv,2304f46ca5c642c1,79,256,0.2587918,2.0930759,length,8c01d9082d5871d9,
+Cortiq / 4096,answers,5,math,55846a7cd16a806a,76,256,0.2473981,2.1164526,length,9aa5f4d7a56887af,
+Cortiq / 4096,answers,6,prose,0dc84b5e9d71b78c,71,256,0.2576323,3.2291077,length,3bd7e81262d299da,
+Cortiq / 4096,answers,7,ru,b4ea298c3e36890e,90,256,0.2338391,2.6777009,length,f833e16d1a7106dd,
+Cortiq / 4096,answers,8,python,6bdeb0d5a3f7dae3,70,256,0.2740702,2.108876,length,a02e7d985995a8a9,
+Cortiq / 4096,answers,9,jsonl,d6d85326039f370d,78,256,0.2655494,1.9265746,length,9e51f7fc19ea56bc,
+Cortiq / 4096,answers,10,sql,1bbad9350296e979,60,256,0.2356592,2.1757463,length,02b3e800916bd1ba,
+Cortiq / 4096,answers,11,csv,8696859a39e8a428,79,256,0.2612371,2.1978859,length,e96394f4397143d5,
+Cortiq / 4096,answers,12,math,537c820549ca7d53,76,256,0.2442058,1.9558556,length,680c377faa447ce3,
+Cortiq / 4096,answers,13,prose,369a15ae112c1280,71,256,0.2505613,2.8001364,length,944d1f5a0d5b84d0,
+Cortiq / 4096,answers,14,ru,e2a944e24b9c8ef8,90,256,0.228348,3.3301336,length,644a584f128a7a9c,
+Cortiq / 4096,answers,15,python,d36a043c96e2930d,70,256,0.2705501,2.1014344,length,34710e76c9340862,
+Cortiq / 4096,answers,16,jsonl,06e4d0bfce26ac2a,78,256,0.2591188,1.9032429,length,a3435aacf38aa18e,
+Cortiq / 4096,answers,17,sql,98e9279f8ad6feb2,60,256,0.2332867,2.4096446,length,f13d6de1b62eca73,
+Cortiq / 4096,answers,18,csv,4d066d2f45cc74a3,79,256,0.2535684,2.3876169,length,f89dab2798ce3de3,
+Cortiq / 4096,answers,19,math,f798baf839915e9b,76,256,0.2477568,2.129572,length,44e61399c09d90d2,
+Cortiq / 4096,answers,20,prose,dd816bb0007dd918,71,256,0.2494697,3.411597,length,f6bbd24f6ebdd38f,
+Cortiq / 4096,answers,21,ru,9ae9178ae5501236,90,256,0.2386954,3.6047454,length,e214eec93aeb9ead,

@@ -32,7 +32,7 @@ permissions:
 jobs:
   build:
     if: ${{ !inputs.verify_qwen_image }}
-    name: ${{ matrix.target }}
+    name: ${{ matrix.target }}${{ matrix.suffix }}
     runs-on: ${{ matrix.os }}
     # The macos-13 (Intel) runner pool is retired: jobs queue forever with
     # zero steps and die at the 24h cap (v0.1.8–v0.1.10 all lost the
@@ -49,6 +49,12 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          # Keep the regular archive portable. Native CUDA is opt-in, with
+          # driver, NVRTC and cuBLAS loaded dynamically on the user's host.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            suffix: -cuda
+            extra_features: ',cuda'
           - os: macos-latest
             target: aarch64-apple-darwin
           - os: macos-latest
@@ -94,7 +100,10 @@ jobs:
         # ran CPU-only at 1.9 tok/s because Linux/Windows builds carried no
         # GPU backend at all. macOS keeps native Metal as the default; wgpu
         # there remains opt-in via CMF_GPU=wgpu.
-        run: cargo build --locked --release -p cortiq-cli --features gpu,phonon --target ${{ matrix.target }}
+        run: cargo build --locked --release -p cortiq-cli --features gpu,phonon${{ matrix.extra_features }} --target ${{ matrix.target }}
+      - name: Smoke test CUDA build without a driver
+        if: matrix.suffix == '-cuda'
+        run: target/${{ matrix.target }}/release/cortiq --version
       - name: Build FFI library (android)
         if: matrix.target == 'aarch64-linux-android'
         # libcortiq_ffi.so for APK embedding (see crates/cortiq-ffi).
@@ -128,8 +137,9 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           bindir="target/${{ matrix.target }}/release"
-          tar -C "$bindir" -czf "cortiq-${{ matrix.target }}.tar.gz" cortiq
-          shasum -a 256 "cortiq-${{ matrix.target }}.tar.gz" > "cortiq-${{ matrix.target }}.tar.gz.sha256"
+          archive="cortiq-${{ matrix.target }}${{ matrix.suffix }}.tar.gz"
+          tar -C "$bindir" -czf "$archive" cortiq
+          shasum -a 256 "$archive" > "$archive.sha256"
       - name: Package (windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -146,9 +156,9 @@ jobs:
         if: ${{ inputs.build_only }}
         uses: actions/upload-artifact@v4
         with:
-          name: cortiq-${{ matrix.target }}
+          name: cortiq-${{ matrix.target }}${{ matrix.suffix }}
           path: |
-            cortiq-${{ matrix.target }}.*
+            cortiq-${{ matrix.target }}${{ matrix.suffix }}.*
           if-no-files-found: error
       - name: Attach to release (unix)
         if: ${{ runner.os != 'Windows' && !inputs.build_only }}
@@ -156,8 +166,8 @@ jobs:
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           files: |
-            cortiq-${{ matrix.target }}.tar.gz
-            cortiq-${{ matrix.target }}.tar.gz.sha256
+            cortiq-${{ matrix.target }}${{ matrix.suffix }}.tar.gz
+            cortiq-${{ matrix.target }}${{ matrix.suffix }}.tar.gz.sha256
       - name: Attach to release (windows)
         if: ${{ runner.os == 'Windows' && !inputs.build_only }}
         uses: softprops/action-gh-release@v2

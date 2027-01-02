@@ -6,6 +6,9 @@ cortiq работает на GPU через wgpu (Vulkan, DX12, Metal) и чер
 есть третий путь — нативный бэкенд CUDA. Он экспериментальный и по умолчанию выключен: его включает
 feature сборки, а выбирает переменная окружения.
 
+С версии 0.9.85 для Linux x86-64 есть отдельный архив `cortiq-x86_64-unknown-linux-gnu-cuda.tar.gz`.
+В нём уже включена поддержка CUDA. Задайте `CMF_GPU=cuda` и установите драйвер и библиотеки, перечисленные ниже.
+
 ```bash
 cargo install cortiq-cli --features cuda      # или в рабочей копии: cargo build --release -p cortiq-cli --features cuda
 CMF_GPU=cuda cortiq run spark-x2.6-4b-q4tp-turbo.cmf --prompt "..." --greedy --no-think

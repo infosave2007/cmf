@@ -6963,16 +6963,27 @@ fn flash_beside(layers: &[Layer]) -> bool {
 /// greedy: 104 with both, 97 with the block alone; Russian 80 and 70). `dflash` and `mtp` pin one of them,
 /// `CMF_DFLASH=1` (the web panel's "DFlash") the block.
 #[cfg(feature = "cuda")]
-fn race_on() -> bool {
+fn race_on(layers: &[Layer]) -> bool {
     match std::env::var("CMF_DFLASH_PICK").as_deref().map(str::trim) {
-        Ok("auto") => true,
-        Ok("dflash" | "mtp") => false,
-        _ => {
-            let one = crate::gpu_cuda::spread_ords().0.len() <= 1;
-            (crate::gpu_cuda::volta() || one && (crate::gpu_cuda::cc_major() == 12 || crate::gpu_cuda::cc_86()))
-                && std::env::var("CMF_DFLASH").as_deref().map(str::trim) != Ok("1")
-        }
+        Ok("auto") => return true,
+        Ok("dflash" | "mtp") => return false,
+        _ => {}
     }
+    if std::env::var("CMF_DFLASH").as_deref().map(str::trim) == Ok("1") {
+        return false;
+    }
+    let one = crate::gpu_cuda::spread_ords().0.len() <= 1;
+    if one && crate::gpu_cuda::cc_86() {
+        return true;
+    }
+    // The file-size test counts the 11.4 GB host n-gram table. On an L4 the
+    // Q4TP experts (15.7 GiB) fit alongside both drafters. Avoid displacing
+    // experts on a busy or capped card just to add the second drafter.
+    if one && measured_default() && crate::gpu_cuda::device_name().as_deref() == Some("NVIDIA L4") {
+        return layers.first().and_then(|l| l.moe.experts.first()).is_some_and(|e| e.gate_proj.model_dtype() == Some(TensorDtype::Q4TiledP))
+            && crate::gpu_cuda::card_free().min(crate::gpu_cuda::card_total()) >= 21 << 30;
+    }
+    (crate::gpu_cuda::volta() || one && crate::gpu_cuda::cc_major() == 12) && cards_hold(layers)
 }
 
 /// Whether the cards hold the whole file with 2 GB to spare: only then is there room for a second drafter. Where experts
@@ -6983,7 +6994,7 @@ fn race_on() -> bool {
 fn cards_hold(layers: &[Layer]) -> bool {
     let file = model_of(layers).and_then(|m| std::fs::metadata(&m.path).ok()).map_or(u64::MAX, |m| m.len());
     let cards = crate::gpu_cuda::spread_ords().0.len() as u64;
-    std::env::var("CMF_DFLASH_PICK").is_ok_and(|v| v.trim() == "auto") || crate::gpu_cuda::cc_86() || file.saturating_add(2 << 30) <= cards * crate::gpu_cuda::vram_budget()
+    file.saturating_add(2 << 30) <= cards * crate::gpu_cuda::vram_budget()
 }
 
 /// `CMF_QWEN_DRAFT_TRACE=1`: every round drafts with both, the answer moves by one token, and the round's drafts, their
@@ -7346,7 +7357,7 @@ fn cuda_open(globals: &Globals, layers: &[Layer], cfg: &Cfg, state: &mut State, 
         if state.mtp.is_none() && !state.mtp_tried {
             state.mtp_tried = true;
             if globals.looped.as_ref().is_none_or(loop_drafts)
-                && (!flash_beside(layers) || behind_beside(layers) || (race_on() && cards_hold(layers)))
+                && (!flash_beside(layers) || behind_beside(layers) || race_on(layers))
                 && let Some(model) = layers.first().and_then(|l| l.moe.experts.first()).and_then(|f| f.gate_proj.model_arc())
             {
                 state.mtp = MtpHead::load(&model, model.arch());
