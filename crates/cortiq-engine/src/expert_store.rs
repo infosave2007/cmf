@@ -215,6 +215,8 @@ pub(crate) struct FileReader {
     file: Option<std::fs::File>,
     #[cfg(target_os = "macos")]
     nocache: bool,
+    #[cfg(target_os = "macos")]
+    pair_gate_up: bool,
     #[cfg(target_os = "linux")]
     direct: Option<std::fs::File>,
     /// O_DIRECT failed once (filesystem without support): buffered from then on
@@ -243,9 +245,8 @@ impl FileReader {
         let direct_ok = false;
         // On macOS when the model exceeds physical RAM, mmap faults 16 KiB pages
         // under the VM map lock and doubles unified-memory pressure. Default to
-        // positioned reads with F_NOCACHE so each expert is read in one DMA
-        // transfer straight to Metal without thrashing the unified buffer cache
-        // (measured on M4 24 GB: prompt 58.0 s -> 6.2 s, decode 5.0 -> 9.0 tok/s).
+        // positioned reads with F_NOCACHE to avoid thrashing the unified buffer
+        // cache (M4 24 GB: prompt 58.0 s -> 6.2 s, decode 5.0 -> 9.0 tok/s).
         #[cfg(target_os = "macos")]
         let auto_pread_nc = want.is_empty() && file.is_some() && {
             let model_bytes: u64 = model.tensors.iter().map(|t| t.nbytes).sum();
@@ -278,6 +279,8 @@ impl FileReader {
             file,
             #[cfg(target_os = "macos")]
             nocache,
+            #[cfg(target_os = "macos")]
+            pair_gate_up: nocache && std::env::var("CMF_QWEN_PAIR_GU").as_deref() != Ok("0"),
             #[cfg(target_os = "linux")]
             direct,
             direct_broken: AtomicBool::new(false),
@@ -312,24 +315,11 @@ impl FileReader {
             }
             return Some((r, cached));
         }
-        // parts far apart: one aligned region each
-        let mut r: Ranges = [(0, 0); 3];
-        let mut off = 0usize;
-        let mut all_cached = true;
-        for (i, p) in loc.parts.iter().enumerate() {
-            let s_al = p.abs & !(ALIGN as u64 - 1);
-            let shift = (p.abs - s_al) as usize;
-            let need = (shift + p.len).next_multiple_of(ALIGN);
-            if off + need > buf.len() {
-                return None;
-            }
-            let cached =
-                self.read_span(p.abs, p.abs + p.len as u64, s_al, &mut buf[off..off + need])?;
-            all_cached &= cached;
-            r[i] = ((off + shift) as u32, p.len as u32);
-            off += need;
-        }
-        Some((r, all_cached))
+        #[cfg(target_os = "macos")]
+        let pair = self.pair_gate_up;
+        #[cfg(not(target_os = "macos"))]
+        let pair = false;
+        read_separate(loc, buf, pair, |s, e, a, dst| self.read_span(s, e, a, dst))
     }
 
     /// File bytes [s, e) into `buf`, laid out from the aligned start `s_al`
@@ -414,6 +404,46 @@ impl FileReader {
         }
         Some(r)
     }
+}
+
+/// Qwen4 Q4TP often stores down in a different bank but gate and up back
+/// to back, with only the tensor alignment gap between them. On uncached
+/// macOS reads, fetch that pair in one request. Never expose the padding.
+fn read_separate(
+    loc: &ExpertLoc,
+    buf: &mut [u8],
+    pair_gate_up: bool,
+    mut read: impl FnMut(u64, u64, u64, &mut [u8]) -> Option<bool>,
+) -> Option<(Ranges, bool)> {
+    let [gate, up, _] = loc.parts;
+    let gate_end = gate.abs.checked_add(gate.len as u64)?;
+    let pair = pair_gate_up
+        && up
+            .abs
+            .checked_sub(gate_end)
+            .is_some_and(|gap| gap < ALIGN as u64);
+    let mut r: Ranges = [(0, 0); 3];
+    let mut off = 0usize;
+    let mut all_cached = true;
+    for (i, p) in loc.parts.iter().enumerate() {
+        if pair && i == 1 {
+            continue;
+        }
+        let last = if pair && i == 0 { up } else { *p };
+        let end = last.abs.checked_add(last.len as u64)?;
+        let s_al = p.abs & !(ALIGN as u64 - 1);
+        let need = usize::try_from(end - s_al)
+            .ok()?
+            .checked_next_multiple_of(ALIGN)?;
+        let next = off.checked_add(need)?;
+        all_cached &= read(p.abs, end, s_al, buf.get_mut(off..next)?)?;
+        r[i] = ((off + (p.abs - s_al) as usize) as u32, p.len as u32);
+        if pair && i == 0 {
+            r[1] = ((off + (up.abs - s_al) as usize) as u32, up.len as u32);
+        }
+        off = next;
+    }
+    Some((r, all_cached))
 }
 
 /// Raw segment pointer (the tier hands out disjoint slots by protocol).
@@ -1457,6 +1487,57 @@ mod tests {
             ],
         };
         assert!(!far.contiguous());
+    }
+
+    #[test]
+    fn paired_gate_up_reads_preserve_all_three_parts() {
+        let gate = Part {
+            abs: 100_051,
+            len: 4213,
+        };
+        let down = Part { abs: 53, len: 171 };
+        let bytes: Vec<u8> = (0..128_000).map(|n| (n % 251) as u8).collect();
+        for (pair, gap, reads) in [
+            (true, 0, 2),
+            (true, 2048, 2),
+            (false, 2048, 3),
+            (true, ALIGN, 3),
+        ] {
+            let up = Part {
+                abs: gate.abs + (gate.len + gap) as u64,
+                len: 3131,
+            };
+            let loc = ExpertLoc {
+                parts: [gate, up, down],
+            };
+            assert!(!loc.contiguous());
+            let mut buf = vec![0; slot_bytes_for(loc.total())];
+            let mut requests = Vec::new();
+            let (ranges, cached) = read_separate(&loc, &mut buf, pair, |s, e, a, dst| {
+                requests.push((s, e));
+                dst[(s - a) as usize..(e - a) as usize]
+                    .copy_from_slice(&bytes[s as usize..e as usize]);
+                Some(s != gate.abs)
+            })
+            .unwrap();
+            assert!(!cached);
+            assert_eq!(requests.len(), reads);
+            assert_eq!(
+                requests.last(),
+                Some(&(down.abs, down.abs + down.len as u64))
+            );
+            if reads == 2 {
+                assert_eq!(requests[0], (gate.abs, up.abs + up.len as u64));
+            }
+            let expected = loc
+                .parts
+                .map(|p| &bytes[p.abs as usize..p.abs as usize + p.len]);
+            assert_eq!(split(&buf, &ranges), expected);
+            let short = read_separate(&loc, &mut buf[..ALIGN], pair, |_, _, _, _| {
+                panic!("short buffer")
+            });
+            assert!(short.is_none());
+        }
     }
 
     #[test]
