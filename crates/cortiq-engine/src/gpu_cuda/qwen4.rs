@@ -6401,6 +6401,9 @@ enum Land {
     Later,
     /// The two land together.
     Both,
+    /// A layer-major read keeps the previous FFN in the arena. Attention only reads it;
+    /// the MLP lands it together with attention's output in the usual scratch.
+    Prompt { block: u64, gates: u64, store: bool },
 }
 
 /// A prompt chunk's host rows on their way to the card while it runs the chunk before (`Dev::forward_parts` on one card):
@@ -10171,17 +10174,21 @@ impl Core {
     /// The projection as a dense plane in the GEMM operand type. A q8 or q4tp
     /// weight is expanded into the one scratch plane (valid until the next one).
     fn plane(&self, w: &DW, rows: usize, cols: usize) -> Res<u64> {
+        self.plane_into(w, rows, cols, self.s.wq.ptr)
+    }
+
+    fn plane_into(&self, w: &DW, rows: usize, cols: usize, dst: u64) -> Res<u64> {
         match w {
             DW::Plane(b) => Ok(b.ptr),
             DW::Q8(m) => {
                 go!(self.c, self.q.expand_q8, (blocks(rows * cols / 4), 1), 256;
-                    m.w.ptr, m.aux0(), m.aux1(), self.s.wq.ptr, rows as i32, cols as i32, self.hi);
-                Ok(self.s.wq.ptr)
+                    m.w.ptr, m.aux0(), m.aux1(), dst, rows as i32, cols as i32, self.hi);
+                Ok(dst)
             }
             DW::Q4(m) => {
                 go!(self.c, self.q.expand_q4t, (blocks(rows * cols / 8), 1), 256;
-                    m.w.ptr, m.aux0(), m.aux1(), self.s.wq.ptr, rows as i32, cols as i32, self.hi);
-                Ok(self.s.wq.ptr)
+                    m.w.ptr, m.aux0(), m.aux1(), dst, rows as i32, cols as i32, self.hi);
+                Ok(dst)
             }
         }
     }
@@ -10565,7 +10572,12 @@ impl Core {
         }
         // one float4 a thread: rows of up to 4096 values, aligned (CMF_QWEN_GRMS4=0 keeps the 256-thread kernels)
         let t4 = d.h.div_ceil(4).next_multiple_of(32);
-        if land != Land::Now {
+        if let Land::Prompt { block, gates, store } = land {
+            debug_assert!(self.up_folds(hc, n) && !self.aside.load(Ordering::Relaxed));
+            go!(self.c, self.q.grms_late, ((n * d.hc) as u32, 1), t4;
+                hyper, hc.norm.ptr, nh, d.h as i32, d.hc as i32, d.eps, block, gates,
+                if store { s.blk.ptr } else { 0u64 }, s.iw.ptr, store as i32);
+        } else if land != Land::Now {
             let both = land == Land::Both;
             let (b1, b2) = (if inj { s.blk.ptr } else { 0 }, if both { self.blk_at() } else { 0 });
             go!(self.c, self.q.grms_late, ((n * d.hc) as u32, 1), t4;
@@ -11259,8 +11271,28 @@ impl Core {
     /// on the tape and leaves the new state aside: `Dev::settle` makes it (or a
     /// shorter prefix of it) current.
     fn gdn(&self, g: &mut GdnW, n: usize, hold: bool) -> Res<()> {
+        self.gdn_with_planes(g, n, hold, None)
+    }
+
+    /// Across the chunks of a layer-major read, the experts' expansion planes are idle until
+    /// all the mixer GEMMs have run on this stream. Keep wq free for HC, PLE and the router.
+    fn gdn_read_planes(&self, g: &GdnW) -> Res<Option<[u64; 3]>> {
+        let (d, s) = (&self.d, &self.s);
+        let vd = d.nv * d.dv;
+        let per = d.h * self.es;
+        if d.c_dim > s.wg.bytes / per || vd > s.wu.bytes / per || vd > s.wd.bytes / per {
+            return Ok(None);
+        }
+        Ok(Some([
+            self.plane_into(&g.qkv, d.c_dim, d.h, s.wg.ptr)?,
+            self.plane_into(&g.z, vd, d.h, s.wu.ptr)?,
+            self.plane_into(&g.out, d.h, vd, s.wd.ptr)?,
+        ]))
+    }
+
+    fn gdn_with_planes(&self, g: &mut GdnW, n: usize, hold: bool, planes: Option<[u64; 3]>) -> Res<()> {
         let own = GdnAt { row0: 0, n, ring: g.ring.ptr, s: g.s.ptr, ring2: g.ring2.ptr, s2: g.s2.ptr };
-        self.gdn_parts(g, n, hold, &[own])?;
+        self.gdn_parts_with_planes(g, n, hold, &[own], planes)?;
         gdn_moved(g, &self.d, hold);
         Ok(())
     }
@@ -11323,6 +11355,10 @@ impl Core {
 
     /// `gdn` of rows that meet states of their own: `parts` cover the `n` rows in order.
     fn gdn_parts(&self, g: &GdnW, n: usize, hold: bool, parts: &[GdnAt]) -> Res<()> {
+        self.gdn_parts_with_planes(g, n, hold, parts, None)
+    }
+
+    fn gdn_parts_with_planes(&self, g: &GdnW, n: usize, hold: bool, parts: &[GdnAt], planes: Option<[u64; 3]>) -> Res<()> {
         let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
         let vd = d.nv * d.dv;
         let small = self.small(n);
@@ -11332,9 +11368,9 @@ impl Core {
             let ops = [SOp::mat(mq, s1), SOp::mat(mz, s.z.ptr), SOp::small(&g.ab, s.ab.ptr)];
             self.mvb(&ops, s.folded.ptr, d.h, d.h, n)?;
         } else {
-            let w = self.plane(&g.qkv, d.c_dim, d.h)?;
+            let w = if let Some(p) = planes { p[0] } else { self.plane(&g.qkv, d.c_dim, d.h)? };
             self.gemm_w(w, d.c_dim, d.h, s.folded_h.ptr, n, s1, self.gw)?;
-            let w = self.plane(&g.z, vd, d.h)?;
+            let w = if let Some(p) = planes { p[1] } else { self.plane(&g.z, vd, d.h)? };
             self.gemm_w(w, vd, d.h, s.folded_h.ptr, n, s.z.ptr, self.gw)?;
             self.gemm_small_folded(&g.ab, n, s.ab.ptr)?;
         }
@@ -11353,7 +11389,7 @@ impl Core {
         if let Some(m) = direct {
             return self.mvb(&[SOp::mat(m, s.blk.ptr)], s.ofh.ptr, vd, vd, n);
         }
-        let w = self.plane(&g.out, d.h, vd)?;
+        let w = if let Some(p) = planes { p[2] } else { self.plane(&g.out, d.h, vd)? };
         self.gemm_w(w, d.h, vd, s.ofh.ptr, n, self.blk_at(), self.gw)
     }
 
@@ -12726,7 +12762,7 @@ impl Core {
                     n,
                     per,
                     Some((&miss_order, self.dma.done)),
-                    GroupedIo { folded: s.folded.ptr, folded_h: s.folded_h.ptr, logits: s.logits.ptr, wts: s.wts.ptr, inject_hyper_iw: None, places: 0 },
+                    GroupedIo { folded: s.folded.ptr, folded_h: s.folded_h.ptr, logits: s.logits.ptr, wts: s.wts.ptr, output: GroupedOutput::Block, places: 0 },
                 );
             }
         } else if prompt_overlap_on()
@@ -12792,7 +12828,7 @@ impl Core {
                 n,
                 per,
                 None,
-                GroupedIo { folded: s.folded.ptr, folded_h: s.folded_h.ptr, logits: s.logits.ptr, wts: s.wts.ptr, inject_hyper_iw: None, places: 0 },
+                GroupedIo { folded: s.folded.ptr, folded_h: s.folded_h.ptr, logits: s.logits.ptr, wts: s.wts.ptr, output: GroupedOutput::Block, places: 0 },
             )?;
             if !xg_check() {
                 return Ok(());
@@ -13186,7 +13222,7 @@ impl Core {
         // the FP4 tensor cores (`prompt_fp4`): the chunk's rows rounded to NVFP4 once, into an idle expansion plane;
         // a row of K values takes K / 2 + K / 16 bytes a term and its factor
         let tm = self.xf_terms(n);
-        let per_quant = io.inject_hyper_iw.is_some() || (tm > 0 && n > per);
+        let per_quant = !matches!(io.output, GroupedOutput::Block) || (tm > 0 && n > per);
         let planes = |at: u64, rows: usize, cols: usize| -> (u64, u64, u64, usize) {
             let (cb, sb) = (rows * tm * cols / 2, (rows * tm * cols / 16).next_multiple_of(16));
             (at, at + cb as u64, at + (cb + sb) as u64, (cb + sb + rows * 4).next_multiple_of(256))
@@ -13317,7 +13353,7 @@ impl Core {
                 launch_group(nu_b, rows_b, ptr(off_u_b), ptr(off_rt_b), ptr(off_rk_b), tp, fh)?;
             }
             // the FP4 form leaves the places in f16
-            let blk_dst = if io.inject_hyper_iw.is_some() { sums } else { s.blk.ptr + (t0 * d.h * 4) as u64 };
+            let blk_dst = io.output.sums(t0, d.h, s.blk.ptr, sums);
             let (sum, sum_per) = if tm > 0 {
                 (q.exp_sumh, 4)
             } else if exp_sum4_on() && d.h.is_multiple_of(4) {
@@ -13328,7 +13364,7 @@ impl Core {
             go!(c, sum, (blocks(nt * d.h / sum_per), 1), 256;
                 ptr(off_ref), places, io.wts + (t0 * topk * 4) as u64, io.logits + (t0 * lw.r * 4) as u64, blk_dst,
                 nt as i32, kk as i32, topk as i32, d.h as i32, lw.r as i32, lw.gcol);
-            if let Some((p_hyper, p_iw)) = io.inject_hyper_iw {
+            if let GroupedOutput::Inject(p_hyper, p_iw) = io.output {
                 self.inject_from(p_hyper + (t0 * d.w * 4) as u64, blk_dst, p_iw + (t0 * d.hc * 4) as u64, nt)?;
             }
             t0 = t1;
@@ -14729,6 +14765,36 @@ enum Out<'a> {
     Score { from: usize, targets: &'a [u32], lp: &'a mut Vec<f32>, arg: &'a mut Vec<u32> },
 }
 
+/// Where each pass leaves its f32 sum. Only immediate injection can recycle the
+/// same scratch rows: a deferred sum has to survive until the next layer.
+#[derive(Clone, Copy)]
+enum GroupedOutput {
+    Block,
+    Inject(u64, u64), // hyper state and injection weights
+    Carry(u64),
+}
+
+impl GroupedOutput {
+    fn sums(self, row: usize, h: usize, block: u64, scratch: u64) -> u64 {
+        let offset = (row * h * 4) as u64;
+        match self {
+            Self::Block => block + offset,
+            Self::Inject(..) => scratch,
+            Self::Carry(dst) => dst + offset,
+        }
+    }
+}
+
+#[test]
+fn grouped_output_keeps_deferred_rows_between_passes() {
+    for row in [0, 2048, 4096, 6144] {
+        let delta = row as u64 * 8192;
+        assert_eq!(GroupedOutput::Block.sums(row, 2048, 64, 96), 64 + delta);
+        assert_eq!(GroupedOutput::Inject(16, 32).sums(row, 2048, 64, 96), 96);
+        assert_eq!(GroupedOutput::Carry(128).sums(row, 2048, 64, 96), 128 + delta);
+    }
+}
+
 /// Input/output buffer pointers for [`Core::moe_grouped_inner`].
 #[derive(Clone, Copy)]
 struct GroupedIo {
@@ -14736,7 +14802,7 @@ struct GroupedIo {
     folded_h: u64,
     logits: u64,
     wts: u64,
-    inject_hyper_iw: Option<(u64, u64)>,
+    output: GroupedOutput,
     /// Nonzero for a larger layer-major pass: the places are in the arena and the mixer scratch is idle.
     places: u64,
 }
@@ -14806,6 +14872,9 @@ struct ReadAt {
     chunk: usize,
     places: u64,
     group: usize,
+    /// Optional f32 sums between layers, indexed by global prompt row.
+    pending: u64,
+    fuse: bool,
 }
 
 /// The parts of `n` rows a mixer takes one after another, `cap` rows at most and all about as long: a last part of a few rows
@@ -14933,7 +15002,16 @@ impl Seg {
             };
             let extra = group * (topk + 1) * d.h * 4;
             let wider = group > 0 && arena.n >= (total_b + extra).div_ceil(arena.slot) + 1024;
-            let need_slots = (total_b + if wider { extra } else { 0 }).div_ceil(arena.slot);
+            let used = total_b + if wider { extra } else { 0 };
+            // Keep the single sum per token, not four copies of the updated residual. Bound
+            // the temporary loan and preserve the arena's headroom on smaller cards.
+            let fuse = std::env::var("CMF_QWEN_FUSE_INJ").map_or(true, |v| v != "0");
+            let carry = fuse && (LAYER_MAJOR_LEAST + 1..=8192).contains(&n)
+                && k.ampere_prompt() && (!arena.zc_full || arena.tier.is_some())
+                && arena.n >= (used + n * d.h * 4).div_ceil(arena.slot) + 1024
+                && rows.iter().all(|&rn| read_parts(rn, k.n_cap).all(|(a, b)| b - a > SMALL_ROWS))
+                && lws.iter().all(|l| k.lands_late(&l.attn, &l.mlp, n.min(k.n_cap)));
+            let need_slots = (used + if carry { n * d.h * 4 } else { 0 }).div_ceil(arena.slot);
             if arena.n < need_slots + 512 || !lws.iter().all(|l| k.xg_per(&l.moe, arena.slot, n.min(k.n_cap)) > 0) {
                 return Ok(false);
             }
@@ -14955,7 +15033,8 @@ impl Seg {
             let iw = wts + sz_wts as u64;
             let taps = if sz_taps > 0 { iw + sz_iw as u64 } else { 0 };
             let places = if wider { hyper + total_b as u64 } else { 0 };
-            (ReadAt { hyper, folded, picks, logits, wts, iw, taps, tm, topk, chunk: k.n_cap, places, group }, need_slots)
+            let pending = if carry { hyper + used as u64 } else { 0 };
+            (ReadAt { hyper, folded, picks, logits, wts, iw, taps, tm, topk, chunk: k.n_cap, places, group, pending, fuse }, need_slots)
         };
         let timed = std::env::var("CMF_QWEN_KT_CHUNK").is_ok_and(|v| v.trim() == "1");
         if timed {
@@ -14981,6 +15060,8 @@ impl Seg {
         let k = &*k;
         let (d, s, c, q) = (&k.d, &k.s, k.c, k.q);
         let n: usize = rows.iter().sum();
+        // No in-flight Land::Later from a preceding pass owns this prompt's scratch.
+        k.aside.store(false, Ordering::Relaxed);
         // every conversation's first row, and the first of its rows for the drafter
         let mut starts = Vec::with_capacity(rows.len());
         let (mut row0, mut tap_row) = (0, 0);
@@ -14999,7 +15080,7 @@ impl Seg {
         let mut all_picks = vec![0i32; n * at.topk];
         let sticky = if arena.sticky_from == u32::MAX { 0 } else { arena.tbl_ne.get(arena.main_layers()).copied().unwrap_or(0) };
         let full = k.ampere_prompt() && n > LAYER_MAJOR_LEAST && arena.tier.is_none() && arena.pins.is_some() && !arena.zc_full;
-        let fuse = std::env::var("CMF_QWEN_FUSE_INJ").map(|v| v != "0").unwrap_or(true);
+        let fuse = at.fuse;
         let overlap = !xg_check() && prompt_overlap_on();
         // experts brought before the routes, those of them no row picked, experts brought after
         let mut brought = [0usize; 3];
@@ -15026,6 +15107,10 @@ impl Seg {
                     away.iter().for_each(|&e| coming[e] = true);
                 }
             }
+            let gdn_planes = match &lw.mix {
+                Mix::Gdn(g) if n > at.chunk && k.ampere_prompt() => k.gdn_read_planes(g)?,
+                _ => None,
+            };
             for ((r, &rn), &(row0, tap_row)) in reads.iter().zip(rows).zip(&starts) {
                 // this layer's state of the conversation, for its rows
                 talks.trade_layer(r.talk, li, lw);
@@ -15034,12 +15119,24 @@ impl Seg {
                     for (t0, t1) in read_parts(rn, at.chunk) {
                         let (nt, g0) = (t1 - t0, row0 + t0);
                         let h_ptr = at.hyper + (g0 * d.w * 4) as u64;
+                        let mut pending = at.pending != 0 && li > 0;
+                        let block = at.pending + (g0 * d.h * 4) as u64;
+                        let gates = at.iw + (g0 * d.hc * 4) as u64;
                         if let Some(p) = &mut lw.ple
                             && let Some(rows) = r.ple.get(li).filter(|r| r.len() == rn)
                         {
+                            // PLE consumes the updated state, not the state before the previous FFN.
+                            if pending {
+                                k.inject_from(h_ptr, block, gates, nt)?;
+                                pending = false;
+                            }
                             k.ple_at(p, &rows[t0..t1], nt, false, h_ptr)?;
                         }
-                        k.hc_mix(&lw.attn, h_ptr, nt)?;
+                        if pending {
+                            k.hc_mix_land(&lw.attn, h_ptr, nt, false, Land::Prompt { block, gates, store: false })?;
+                        } else {
+                            k.hc_mix(&lw.attn, h_ptr, nt)?;
+                        }
                         if let Some(f) = flash.as_ref()
                             && t1 > tap0
                         {
@@ -15048,7 +15145,7 @@ impl Seg {
                             k.flash_tap_to(f, *l0 + li, s.folded.ptr + ((s0 - t0) * d.h * 4) as u64, t1 - s0, to, s0 - tap0)?;
                         }
                         match &mut lw.mix {
-                            Mix::Gdn(g) => k.gdn(g, nt, false)?,
+                            Mix::Gdn(g) => k.gdn_with_planes(g, nt, false, gdn_planes)?,
                             Mix::Qsa(a) => {
                                 let gr = k.qsa(a, maskb, r.pos0 + t0, nt)?;
                                 *held += gr;
@@ -15058,7 +15155,11 @@ impl Seg {
                         if !fuse {
                             k.inject_at(h_ptr, s.iw.ptr, nt)?;
                         }
-                        k.hc_mix_inj(&lw.mlp, h_ptr, nt, fuse)?;
+                        if pending {
+                            k.hc_mix_land(&lw.mlp, h_ptr, nt, true, Land::Prompt { block, gates, store: true })?;
+                        } else {
+                            k.hc_mix_inj(&lw.mlp, h_ptr, nt, fuse)?;
+                        }
                         let (src, es) = if at.tm == 0 { (s.folded_h.ptr, k.es) } else { (s.folded.ptr, 4) };
                         unsafe { cu::memcpy_dtod_async(at.folded + (g0 * d.h * es) as u64, src, nt * d.h * es, c.stream) }.map_err(derr)?;
                         unsafe { cu::memcpy_dtod_async(at.iw + (g0 * d.hc * 4) as u64, s.iw.ptr, nt * d.hc * 4, c.stream) }.map_err(derr)?;
@@ -15097,7 +15198,11 @@ impl Seg {
                 folded_h: at.folded,
                 logits: at.logits,
                 wts: at.wts,
-                inject_hyper_iw: Some((at.hyper, at.iw)),
+                output: if at.pending != 0 && li + 1 < layers.len() {
+                    GroupedOutput::Carry(at.pending)
+                } else {
+                    GroupedOutput::Inject(at.hyper, at.iw)
+                },
                 places: at.places,
             };
             let ahead = coming.contains(&true);
