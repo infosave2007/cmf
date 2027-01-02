@@ -2629,6 +2629,32 @@ fn qsa_union() -> bool {
     *V.get_or_init(|| !std::env::var("CMF_QWEN_QSA_UNION").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// Both dense GEMMs traverse every key up to the last query of the tile. On the initial prefix,
+/// bound the work discarded by the causal mask, keeping a short tail with the preceding tile.
+fn dense_tile(pos0: usize, n: usize, left: usize) -> usize {
+    if pos0 == 0 && n >= 512 && left > 256 + 32 { 256 } else { left.min(2048) }
+}
+
+#[test]
+fn dense_tile_covers_prefix_once() {
+    for n in [1, 511, 512, 513, 1928, 2048, 2051, 4097] {
+        let mut done = 0;
+        let mut pairs = 0;
+        while done < n {
+            let r = dense_tile(0, n, n - done);
+            assert!(r > 0 && r <= n - done);
+            assert!(n < 512 || (33..=288).contains(&r));
+            done += r;
+            pairs += r * done;
+        }
+        assert_eq!(done, n);
+        if n == 2048 {
+            assert_eq!(pairs, n * n * 9 / 16);
+        }
+        assert_eq!(dense_tile(4096, n, n), n.min(2048));
+    }
+}
+
 /// `CMF_QWEN_LAT_T=1`: the parts of a decode window's latent expert stage, timed with a wait after each.
 fn lat_t() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
@@ -9741,7 +9767,9 @@ impl Dev {
     /// Whether this device can run a layer-major prompt over `n` tokens in borrowed arena tail slots.
     pub(crate) fn can_layer_major(&self, n: usize) -> bool {
         // with a host tier one of a single chunk too: its experts come up while the layer's mixer runs (`Arena::likely`)
-        let least = if self.segs.first().is_some_and(|s| s.arena.tier.is_some()) { LAYER_MAJOR_LEAST } else { self.segs[0].k.n_cap };
+        let first = &self.segs[0];
+        let pinned = !first.arena.zc_full && first.arena.pins.is_some() && first.k.ampere_prompt() && prompt_ahead_on() && prompt_overlap_on();
+        let least = if first.arena.tier.is_some() || pinned { LAYER_MAJOR_LEAST } else { first.k.n_cap };
         self.segs.len() == 1 && n > least && self.takes_layer_major()
     }
 
@@ -11134,9 +11162,13 @@ impl Core {
     }
 
     fn inject_at(&self, hyper: u64, iw: u64, n: usize) -> Res<()> {
-        let (d, s) = (&self.d, &self.s);
+        self.inject_from(hyper, self.s.blk.ptr, iw, n)
+    }
+
+    fn inject_from(&self, hyper: u64, blk: u64, iw: u64, n: usize) -> Res<()> {
+        let d = &self.d;
         go!(self.c, self.q.inject, (blocks(n * d.w), 1), 256;
-            hyper, s.blk.ptr, iw, n as i32, d.h as i32, d.hc as i32);
+            hyper, blk, iw, n as i32, d.h as i32, d.hc as i32);
         Ok(())
     }
 
@@ -11628,7 +11660,7 @@ impl Core {
                     t0 += r;
                     continue;
                 }
-                let mut r = (n_dense - t0).min(2048);
+                let mut r = if self.ampere_prompt() { dense_tile(pos0, n_dense, n_dense - t0) } else { (n_dense - t0).min(2048) };
                 while r > 1 && r * (p + r) > budget {
                     r -= r.div_ceil(8);
                 }
@@ -12694,7 +12726,7 @@ impl Core {
                     n,
                     per,
                     Some((&miss_order, self.dma.done)),
-                    GroupedIo { folded: s.folded.ptr, folded_h: s.folded_h.ptr, logits: s.logits.ptr, wts: s.wts.ptr, inject_hyper_iw: None },
+                    GroupedIo { folded: s.folded.ptr, folded_h: s.folded_h.ptr, logits: s.logits.ptr, wts: s.wts.ptr, inject_hyper_iw: None, places: 0 },
                 );
             }
         } else if prompt_overlap_on()
@@ -12760,7 +12792,7 @@ impl Core {
                 n,
                 per,
                 None,
-                GroupedIo { folded: s.folded.ptr, folded_h: s.folded_h.ptr, logits: s.logits.ptr, wts: s.wts.ptr, inject_hyper_iw: None },
+                GroupedIo { folded: s.folded.ptr, folded_h: s.folded_h.ptr, logits: s.logits.ptr, wts: s.wts.ptr, inject_hyper_iw: None, places: 0 },
             )?;
             if !xg_check() {
                 return Ok(());
@@ -13087,8 +13119,6 @@ impl Core {
             return 0;
         }
         let kk = lw.topk + lw.shared.is_some() as usize;
-        // and in `wd` its units (one an expert and one a 64 of the places at most) and three maps of the places
-        let maps = |t: usize| 16 * (t * kk / 64 + lw.ne + 2) + 12 * t * kk;
         let tm = self.xf_terms(n);
         let per = if tm > 0 {
             // FP4 prompt writes f16 places in `sbuf` and reserves quantized input + activation planes in `wg`.
@@ -13102,7 +13132,7 @@ impl Core {
         } else {
             (s.sbuf.bytes / (kk * d.h * 4)).min(s.wu.bytes / (kk * d.inter * 2))
         };
-        if per == 0 || maps(per) > s.wd.bytes {
+        if per == 0 || group_map_bytes(per * kk, lw.ne) > s.wd.bytes {
             return 0;
         }
         per
@@ -13211,6 +13241,9 @@ impl Core {
             }
             Ok((units, rt, rk))
         };
+        // In a layer-major pass the mixer has finished. Reuse its two large planes for the activations
+        // and sums; the places of the larger group live in the borrowed tail until the next layer.
+        let (act, places, sums) = if io.places != 0 { (&s.sbuf, io.places, s.mix.ptr) } else { (&s.wu, s.sbuf.ptr, s.blk.ptr) };
         let launch_group = |nu: usize, rows: usize, up: u64, rtp: u64, rkp: u64, tp: (u64, u64, u64, usize), fh: u64| -> Res<()> {
             if nu > 0 && tm > 0 {
                 let ap = planes(s.wg.ptr + tp.3 as u64, rows, d.inter);
@@ -13219,7 +13252,7 @@ impl Core {
                 }
                 self.xf_units(tm, nu, up, (rtp, rkp), (tp.0, tp.1, tp.2), || quant(s.wu.ptr, 1, ap, rows, d.inter), (ap.0, ap.1, ap.2), (inv, alpha))?;
             } else if nu > 0 {
-                self.xg_units(nu, up, (rtp, rkp), fh, (inv, alpha))?;
+                self.xg_units(nu, up, (rtp, rkp), fh, (inv, alpha), (act.ptr, places))?;
             }
             Ok(())
         };
@@ -13241,7 +13274,7 @@ impl Core {
             };
             let (nu_a, rows_a) = (units_a.len() / 4, rt_a.len());
             let (nu_b, rows_b) = (units_b.len() / 4, rt_b.len());
-            if rows_a * d.inter * 2 > s.wu.bytes || rows_b * d.inter * 2 > s.wu.bytes {
+            if rows_a * d.inter * 2 > act.bytes || rows_b * d.inter * 2 > act.bytes {
                 return Err("qwen4 cuda: the grouped experts' units do not fit their scratch".into());
             }
             let mut blob = Vec::with_capacity(
@@ -13268,7 +13301,12 @@ impl Core {
             if blob.len() * 4 > s.wd.bytes {
                 return Err("qwen4 cuda: the grouped experts' units do not fit their scratch".into());
             }
-            self.put(s.wd.ptr, &blob)?;
+            // Keep queuing the next pass while the GPU processes the previous one. A whole layer's
+            // maps can exceed a ring slot; a single oversized put_pin falls back to a blocking upload.
+            let words = self.up.as_ref().map_or(blob.len(), |up| up.slot / 4).max(1);
+            for (i, part) in blob.chunks(words).enumerate() {
+                self.put_pin(s.wd.ptr + (i * words * 4) as u64, part)?;
+            }
             let ptr = |wo: usize| s.wd.ptr + (wo * 4) as u64;
             launch_group(nu_a, rows_a, ptr(off_u_a), ptr(off_rt_a), ptr(off_rk_a), tp, fh)?;
             if let Some((_, dma_done)) = overlap {
@@ -13279,7 +13317,7 @@ impl Core {
                 launch_group(nu_b, rows_b, ptr(off_u_b), ptr(off_rt_b), ptr(off_rk_b), tp, fh)?;
             }
             // the FP4 form leaves the places in f16
-            let blk_dst = if io.inject_hyper_iw.is_some() { s.blk.ptr } else { s.blk.ptr + (t0 * d.h * 4) as u64 };
+            let blk_dst = if io.inject_hyper_iw.is_some() { sums } else { s.blk.ptr + (t0 * d.h * 4) as u64 };
             let (sum, sum_per) = if tm > 0 {
                 (q.exp_sumh, 4)
             } else if exp_sum4_on() && d.h.is_multiple_of(4) {
@@ -13288,10 +13326,10 @@ impl Core {
                 (q.sm.exp_sum, 1)
             };
             go!(c, sum, (blocks(nt * d.h / sum_per), 1), 256;
-                ptr(off_ref), s.sbuf.ptr, io.wts + (t0 * topk * 4) as u64, io.logits + (t0 * lw.r * 4) as u64, blk_dst,
+                ptr(off_ref), places, io.wts + (t0 * topk * 4) as u64, io.logits + (t0 * lw.r * 4) as u64, blk_dst,
                 nt as i32, kk as i32, topk as i32, d.h as i32, lw.r as i32, lw.gcol);
             if let Some((p_hyper, p_iw)) = io.inject_hyper_iw {
-                self.inject_at(p_hyper + (t0 * d.w * 4) as u64, p_iw + (t0 * d.hc * 4) as u64, nt)?;
+                self.inject_from(p_hyper + (t0 * d.w * 4) as u64, blk_dst, p_iw + (t0 * d.hc * 4) as u64, nt)?;
             }
             t0 = t1;
         }
@@ -13337,7 +13375,7 @@ impl Core {
         // the activations scaled into f16 and back, as `moe_grouped_inner` does
         let (inv, alpha) = (1.0f32 / 16.0, 16.0f32);
         if tm == 0 {
-            self.xg_units(nu, units, (rt, rk), s.folded_h.ptr, (inv, alpha))?;
+            self.xg_units(nu, units, (rt, rk), s.folded_h.ptr, (inv, alpha), (s.wu.ptr, s.sbuf.ptr))?;
             let (sum, per) = if exp_sum4_on() && d.h.is_multiple_of(4) { (q.sm.exp_sum4, 4) } else { (q.sm.exp_sum, 1) };
             go!(c, sum, (blocks(n * d.h / per), 1), 256;
                 refs, s.sbuf.ptr, s.wts.ptr, s.logits.ptr, s.blk.ptr, n as i32, kk as i32, topk as i32, d.h as i32, lw.r as i32, lw.gcol);
@@ -13352,10 +13390,17 @@ impl Core {
         Ok(true)
     }
 
-    /// The units `up` on the f16 tensor cores: gate and up from the f16 rows `x` into `wu`, down into the places' f32 rows of
-    /// `sbuf`. `maps`: a unit's rows to the inputs and to the places.
-    fn xg_units(&self, nu: usize, up: u64, maps: (u64, u64), x: u64, f: (f32, f32)) -> Res<()> {
-        let (d, s, c, q) = (&self.d, &self.s, self.c, self.q);
+    /// The measured single-card prompt path. Keep other sizes, devices and precisions on their existing schedules.
+    fn ampere_prompt(&self) -> bool {
+        let d = &self.d;
+        (d.h, d.inter, d.gbits) == (2048, 512, 4) && arch_num(self.c) == 86 && self.gw == Gemm::Half
+            && crate::qwen4_exp::measured_default()
+    }
+
+    /// The units `up` on the f16 tensor cores: gate and up from the f16 rows `x` into `out.0`, down into the places'
+    /// f32 rows in `out.1`. `maps`: a unit's rows to the inputs and to the places.
+    fn xg_units(&self, nu: usize, up: u64, maps: (u64, u64), x: u64, f: (f32, f32), out: (u64, u64)) -> Res<()> {
+        let (d, c, q) = (&self.d, self.c, self.q);
         let (gu, dn) = match d.gbits {
             2 => (q.xg_gu2, q.xg_dn),
             GB_NV => (q.xg_gu5, q.xg_dn5),
@@ -13364,9 +13409,11 @@ impl Core {
         };
         // the same with fewer instructions a product, for experts of 2048 x 512 (q8_2f's gate and up gain nothing: the bus is busy)
         let two = ask() && (d.h, d.inter) == (2048, 512);
+        // On SM86 the wide weight reads pay on the long reduction (gate/up), not the shorter down product.
+        let ampere_gu = self.ampere_prompt() && crate::qwen4_exp::measured_switch("CMF_QWEN_ASK");
         let (gu, gw) = match d.gbits {
             2 if two => (q.xg2_gu2, XG2_NW),
-            4 if two => (q.xg2_gu4, XG2_NW),
+            4 if two || ampere_gu => (q.xg2_gu4, XG2_NW),
             GB_NV if two => (q.xg2_gu5, XG2_NW),
             _ => (gu, 4),
         };
@@ -13376,11 +13423,11 @@ impl Core {
             _ if two => (q.xg2_dn4, XG2_NW),
             _ => (dn, 4),
         };
-        let wide = TC_ARCH.load(Ordering::Relaxed) == 89;
+        let wide = matches!(arch_num(c), 86 | 89);
         let sh = |w: usize| if w != XG2_NW { 0 } else if wide { XG2_SHARED_WIDE } else { XG2_SHARED };
         unsafe {
-            c.launch(gu, (nu as u32, (d.inter / (16 * gw)) as u32), 32 * gw as u32, sh(gw), kargs!(up, maps.0, x, s.wu.ptr, d.inter as i32, d.h as i32, f.0))?;
-            c.launch(dn, (nu as u32, (d.h / (32 * dw)) as u32), 32 * dw as u32, sh(dw), kargs!(up, maps.1, s.wu.ptr, s.sbuf.ptr, d.inter as i32, d.h as i32, d.gbits as i32, f.1))
+            c.launch(gu, (nu as u32, (d.inter / (16 * gw)) as u32), 32 * gw as u32, sh(gw), kargs!(up, maps.0, x, out.0, d.inter as i32, d.h as i32, f.0))?;
+            c.launch(dn, (nu as u32, (d.h / (32 * dw)) as u32), 32 * dw as u32, sh(dw), kargs!(up, maps.1, out.0, out.1, d.inter as i32, d.h as i32, d.gbits as i32, f.1))
         }
     }
 
@@ -14690,6 +14737,34 @@ struct GroupedIo {
     logits: u64,
     wts: u64,
     inject_hyper_iw: Option<(u64, u64)>,
+    /// Nonzero for a larger layer-major pass: the places are in the arena and the mixer scratch is idle.
+    places: u64,
+}
+
+/// Space in `wd` for the unit descriptors (at most one per expert plus one per 64 places)
+/// and the token, pick and reference maps. Includes the shared expert and alignment padding.
+fn group_map_bytes(places: usize, ne: usize) -> usize {
+    16 * (places / 64 + ne + 2) + 12 * places
+}
+
+/// Limit a layer-major group to the two idle mixer planes and one bounded window of places.
+/// Return zero if it would not remove a pass, or if the regular maps cannot describe it.
+fn larger_group(n: usize, chunk: usize, kk: usize, ne: usize, act_rows: usize, sum_rows: usize, map_bytes: usize) -> usize {
+    let rows = n.min(act_rows / kk).min(sum_rows).min(8192);
+    if rows > chunk && n.div_ceil(rows) < n.div_ceil(chunk) && group_map_bytes(rows * kk, ne) <= map_bytes { rows } else { 0 }
+}
+
+#[test]
+fn larger_group_fits_mixer_planes_and_maps() {
+    let maps = group_map_bytes(7691 * 9, 256);
+    let group = |n, acts, sums, wd| larger_group(n, 2048, 9, 256, acts, sums, wd);
+    assert_eq!(group(7691, 7691 * 9, 7691, maps), 7691);
+    assert_eq!(group(7691, 7691 * 9, 7691, maps - 1), 0);
+    assert_eq!(group(7691, 4096 * 9, 7691, maps), 4096);
+    assert_eq!(group(7691, 7691 * 9, 4096, maps), 4096);
+    assert_eq!(group(7691, 2100 * 9, 7691, maps), 0);
+    assert_eq!(group(2048, 7691 * 9, 7691, maps), 0);
+    assert_eq!(group(32768, 32768 * 9, 32768, usize::MAX), 8192);
 }
 
 /// What a segment's pass starts from.
@@ -14716,8 +14791,9 @@ pub(crate) struct Read<'a> {
 /// Where a layer-major pass keeps the rows of all its tokens: borrowed slots of the arena.
 struct ReadAt {
     hyper: u64,
+    /// Only the form the grouped experts read: f32 for NVFP4 quantization, native otherwise.
     folded: u64,
-    folded_h: u64,
+    picks: u64,
     logits: u64,
     wts: u64,
     iw: u64,
@@ -14728,6 +14804,8 @@ struct ReadAt {
     topk: usize,
     /// Rows a mixer takes at a time.
     chunk: usize,
+    places: u64,
+    group: usize,
 }
 
 /// The parts of `n` rows a mixer takes one after another, `cap` rows at most and all about as long: a last part of a few rows
@@ -14839,14 +14917,23 @@ impl Seg {
             let topk = lws.iter().map(|l| l.moe.topk).max().unwrap_or(8);
             let align = |x: usize| x.next_multiple_of(256);
             let sz_hyper = align(n * d.w * 4);
-            let sz_folded = align(n * d.h * 4);
-            let sz_folded_h = if tm == 0 { align(n * d.h * k.es) } else { 0 };
+            let sz_folded = align(n * d.h * if tm == 0 { k.es } else { 4 });
+            let sz_picks = align(n * topk * 4);
             let sz_logits = align(n * r_max * 4);
             let sz_wts = align(n * topk * 4);
             let sz_iw = align(n * d.hc * 4);
             let sz_taps = flash.as_ref().filter(|_| several).map_or(0, |f| align(rows.iter().map(|&n| dflash::Flash::kept(n)).sum::<usize>() * f.taps().1));
-            let total_b = sz_hyper + sz_folded + sz_folded_h + sz_logits + sz_wts + sz_iw + sz_taps;
-            let need_slots = total_b.div_ceil(arena.slot);
+            let total_b = sz_hyper + sz_folded + sz_picks + sz_logits + sz_wts + sz_iw + sz_taps;
+            // Without a host tier, zero-copy may still have unmapped residents in the tail.
+            // Do not evict those experts to make room for a larger group.
+            let group = if k.ampere_prompt() && (!arena.zc_full || arena.tier.is_some()) {
+                larger_group(n, k.n_cap, topk + 1, d.ne, k.s.sbuf.bytes / (d.inter * 2), k.s.mix.bytes / (d.h * 4), k.s.wd.bytes)
+            } else {
+                0
+            };
+            let extra = group * (topk + 1) * d.h * 4;
+            let wider = group > 0 && arena.n >= (total_b + extra).div_ceil(arena.slot) + 1024;
+            let need_slots = (total_b + if wider { extra } else { 0 }).div_ceil(arena.slot);
             if arena.n < need_slots + 512 || !lws.iter().all(|l| k.xg_per(&l.moe, arena.slot, n.min(k.n_cap)) > 0) {
                 return Ok(false);
             }
@@ -14862,14 +14949,26 @@ impl Seg {
                 eprintln!("qwen4 cuda: layer-major prompt ({n} tokens, {need_slots} borrowed arena slots)");
             }
             let folded = hyper + sz_hyper as u64;
-            let folded_h = folded + sz_folded as u64;
-            let logits = folded_h + sz_folded_h as u64;
+            let picks = folded + sz_folded as u64;
+            let logits = picks + sz_picks as u64;
             let wts = logits + sz_logits as u64;
             let iw = wts + sz_wts as u64;
             let taps = if sz_taps > 0 { iw + sz_iw as u64 } else { 0 };
-            (ReadAt { hyper, folded, folded_h, logits, wts, iw, taps, tm, topk, chunk: k.n_cap }, need_slots)
+            let places = if wider { hyper + total_b as u64 } else { 0 };
+            (ReadAt { hyper, folded, picks, logits, wts, iw, taps, tm, topk, chunk: k.n_cap, places, group }, need_slots)
         };
+        let timed = std::env::var("CMF_QWEN_KT_CHUNK").is_ok_and(|v| v.trim() == "1");
+        if timed {
+            self.profiler_range(true);
+        }
         let res = self.read_layers(layers, reads, &rows, &at).and_then(|()| self.read_ends(reads, &rows, &at));
+        if timed {
+            self.profiler_range(false);
+        }
+        if res.is_err() {
+            // A failed mixer can leave the DMA stream ahead of its matching wait on the main stream.
+            let _ = unsafe { cu::stream::synchronize(self.k.dma.stream) };
+        }
         let ret = self.arena.return_tail(c, need_slots);
         res?;
         ret?;
@@ -14898,6 +14997,9 @@ impl Seg {
             }
         }
         let mut all_picks = vec![0i32; n * at.topk];
+        let sticky = if arena.sticky_from == u32::MAX { 0 } else { arena.tbl_ne.get(arena.main_layers()).copied().unwrap_or(0) };
+        let full = k.ampere_prompt() && n > LAYER_MAJOR_LEAST && arena.tier.is_none() && arena.pins.is_some() && !arena.zc_full;
+        let fuse = std::env::var("CMF_QWEN_FUSE_INJ").map(|v| v != "0").unwrap_or(true);
         let overlap = !xg_check() && prompt_overlap_on();
         // experts brought before the routes, those of them no row picked, experts brought after
         let mut brought = [0usize; 3];
@@ -14906,7 +15008,13 @@ impl Seg {
             let mut slot_of = vec![0u64; lw.moe.ne];
             let mut coming = vec![false; lw.moe.ne];
             if overlap && prompt_ahead_on() {
-                let want = arena.likely(li, n);
+                // The pinned file has no tier scores. For long prompts transfer a whole layer's missing
+                // experts on the DMA stream while the mixer runs, provided its slots can all be retained.
+                let want = if full && lw.moe.ne <= arena.n.saturating_sub(sticky) {
+                    (0..lw.moe.ne).collect()
+                } else {
+                    arena.likely(li, n)
+                };
                 let away: Vec<usize> = want.iter().copied().filter(|&e| !arena.map.contains_key(&(((li as u32) << 16) | e as u32))).collect();
                 if !away.is_empty() && arena.all_pinned(li, &away) {
                     // (the layer before may still read the slots that go)
@@ -14924,7 +15032,7 @@ impl Seg {
                 let tap0 = rn - dflash::Flash::kept(rn);
                 let ran = (|| -> Res<()> {
                     for (t0, t1) in read_parts(rn, at.chunk) {
-                        let (nt, g0, g1) = (t1 - t0, row0 + t0, row0 + t1);
+                        let (nt, g0) = (t1 - t0, row0 + t0);
                         let h_ptr = at.hyper + (g0 * d.w * 4) as u64;
                         if let Some(p) = &mut lw.ple
                             && let Some(rows) = r.ple.get(li).filter(|r| r.len() == rn)
@@ -14947,26 +15055,26 @@ impl Seg {
                                 c.resident.fetch_add(gr, Ordering::Relaxed);
                             }
                         }
-                        k.inject_at(h_ptr, s.iw.ptr, nt)?;
-                        k.hc_mix(&lw.mlp, h_ptr, nt)?;
-                        unsafe { cu::memcpy_dtod_async(at.folded + (g0 * d.h * 4) as u64, s.folded.ptr, nt * d.h * 4, c.stream) }.map_err(derr)?;
-                        if at.tm == 0 {
-                            unsafe { cu::memcpy_dtod_async(at.folded_h + (g0 * d.h * k.es) as u64, s.folded_h.ptr, nt * d.h * k.es, c.stream) }
-                                .map_err(derr)?;
+                        if !fuse {
+                            k.inject_at(h_ptr, s.iw.ptr, nt)?;
                         }
+                        k.hc_mix_inj(&lw.mlp, h_ptr, nt, fuse)?;
+                        let (src, es) = if at.tm == 0 { (s.folded_h.ptr, k.es) } else { (s.folded.ptr, 4) };
+                        unsafe { cu::memcpy_dtod_async(at.folded + (g0 * d.h * es) as u64, src, nt * d.h * es, c.stream) }.map_err(derr)?;
                         unsafe { cu::memcpy_dtod_async(at.iw + (g0 * d.hc * 4) as u64, s.iw.ptr, nt * d.hc * 4, c.stream) }.map_err(derr)?;
                         let lp = at.logits + (g0 * lw.moe.r * 4) as u64;
                         let wp = at.wts + (g0 * topk * 4) as u64;
                         k.gemm_small_folded(&lw.moe.router, nt, lp)?;
-                        k.route(lp, s.picks.ptr, wp, nt, lw.moe.ne, lw.moe.r, topk, 0.0, 0)?;
-                        unsafe { cu::memcpy_dtoh_async(&mut all_picks[g0 * topk..g1 * topk], s.picks.ptr, c.stream) }.map_err(derr)?;
-                        c.sync()?;
+                        k.route(lp, at.picks + (g0 * topk * 4) as u64, wp, nt, lw.moe.ne, lw.moe.r, topk, 0.0, 0)?;
                     }
                     Ok(())
                 })();
                 talks.trade_layer(r.talk, li, lw);
                 ran?;
             }
+            // All chunks and conversations route in stream order. Only the layer's expert lists need the picks on the host.
+            unsafe { cu::memcpy_dtoh_async(&mut all_picks[..n * topk], at.picks, c.stream) }.map_err(derr)?;
+            c.sync()?;
             arena.note(li, &all_picks[..n * topk]);
             let valid = |e: i32| e >= 0 && (e as usize) < lw.moe.ne;
             let mut order: Vec<usize> = Vec::with_capacity(lw.moe.ne);
@@ -14983,18 +15091,21 @@ impl Seg {
             order.sort_unstable_by(|&a, &b| lists[b].len().cmp(&lists[a].len()));
             arena.asked_by(li, &lists);
             arena.tier_asked(li, &lists, n);
-            let per = k.xg_per(&lw.moe, arena.slot, n.min(k.n_cap)).min(k.n_cap);
+            let per = if at.places != 0 { at.group } else { k.xg_per(&lw.moe, arena.slot, n.min(k.n_cap)).min(k.n_cap) };
             let io = GroupedIo {
                 folded: at.folded,
-                folded_h: at.folded_h,
+                folded_h: at.folded,
                 logits: at.logits,
                 wts: at.wts,
                 inject_hyper_iw: Some((at.hyper, at.iw)),
+                places: at.places,
             };
             let ahead = coming.contains(&true);
             brought[1] += coming.iter().zip(&lists).filter(|(c, l)| **c && l.is_empty()).count();
             let mut ran_ov = false;
-            if overlap {
+            // If the whole layer has already landed, splitting it into hits and late units only adds launches.
+            let landed = full && ahead && unsafe { cs::cuEventQuery(k.dma.done) }.result().is_ok();
+            if overlap && !landed {
                 // the experts there already run while the others are on their way
                 let (mut hit_order, mut late_order, mut miss_order) = (Vec::with_capacity(order.len()), Vec::new(), Vec::new());
                 let pass = arena.pass;
