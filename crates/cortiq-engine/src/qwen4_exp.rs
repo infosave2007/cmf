@@ -1934,20 +1934,23 @@ impl QwenGpuPool {
         n
     }
 
-    /// Every routed expert of `layer` resident at once (a streamed prompt chunk runs the
-    /// layer's whole bank): the missing ones get slots — never one of this layer's own,
+    /// The streamed layer's bank (or just its winners and the slots that
+    /// survive the sweep). Misses get slots — never one of this layer's own,
     /// a shared expert's or a held layer's — and are uploaded in one parallel batch.
     /// The layer's remap and shared slot; None when the arena cannot hold them all.
     #[cfg(feature = "gpu")]
-    pub(crate) fn ensure_layer(
+    fn ensure_layer(
         &mut self,
         model: &Arc<CmfModel>,
         layer: usize,
         triples: &[(usize, usize, usize)],
         shared: Option<(usize, usize, usize)>,
+        wanted: Option<&[bool]>,
     ) -> Option<(Vec<u32>, u32)> {
         let ne = self.n_experts;
-        if triples.len() != ne || self.staging_base < ne + self.shared_slot.len() + 1 {
+        if triples.len() != ne || wanted.is_some_and(|m| m.len() != ne)
+            || self.staging_base < ne + self.shared_slot.len() + 1
+        {
             return None;
         }
         let (_, shared_slot) = self.ensure(model, layer, &[], triples, shared)?;
@@ -2001,6 +2004,27 @@ impl QwenGpuPool {
             self.seen[base + e] = self.seen[base + e].max(1);
             self.last[v] = now;
             jobs.push((v, e));
+        }
+        // The next layer pops this layer's newest reservations first
+        // (sweep_victim). Only those slots may skip a read: leaving the
+        // survivors cold changes how the tail sums its experts. Reserve
+        // everything first so seen counts, victims and timestamps match.
+        if let Some(wanted) = wanted
+            && self.free.is_empty() && self.pin.is_empty()
+            && let Some(next) = self.slot_for.get(base + ne..base + 2 * ne)
+        {
+            let transient = next.iter().filter(|&&s| s == u32::MAX).count();
+            let first = jobs.len().saturating_sub(transient);
+            let keep = first + compact_sweep(&mut jobs[first..], wanted, &mut self.slot_for[base..base + ne]);
+            for &(slot, expert) in &jobs[first..keep] {
+                self.owner[slot] = Some((layer, expert));
+            }
+            for &(slot, _) in &jobs[keep..] {
+                self.owner[slot] = None;
+                self.free.push(slot);
+                self.occupancy[layer] -= 1;
+            }
+            jobs.truncate(keep);
         }
         if let Some(store) = self.store.as_ref() {
             let es: Vec<usize> = jobs.iter().map(|&(_, e)| e).collect();
@@ -10461,6 +10485,58 @@ fn forward_tokens_card(
 #[cfg(all(test, feature = "gpu"))]
 static LOOP_STREAMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Keep winners in the front of a transient run of slots. Do not reorder
+/// the slots: returning the suffix to the free stack makes the next layer
+/// pop exactly the same slots in exactly the same order as a full sweep.
+#[cfg(feature = "gpu")]
+fn compact_sweep(jobs: &mut [(usize, usize)], wanted: &[bool], slots: &mut [u32]) -> usize {
+    let mut keep = 0;
+    for i in 0..jobs.len() {
+        let expert = jobs[i].1;
+        if wanted[expert] {
+            jobs[keep].1 = expert;
+            slots[expert] = jobs[keep].0 as u32;
+            keep += 1;
+        } else {
+            slots[expert] = u32::MAX;
+        }
+    }
+    keep
+}
+
+/// The last column is the already pinned shared expert, not a routed ID.
+/// Admit each winner once but keep every token's original rank order (and
+/// therefore the exact order of its weighted sum).
+#[cfg(feature = "gpu")]
+fn remap_stream_winners(
+    rows: &mut [u32],
+    top_k: usize,
+    ne: usize,
+    shared: u32,
+    fill: impl FnOnce(&[bool]) -> Option<Vec<u32>>,
+) -> Option<()> {
+    let stride = top_k + 1;
+    if rows.is_empty() || rows.len() % stride != 0 || shared == u32::MAX {
+        return None;
+    }
+    let mut wanted = vec![false; ne];
+    for row in rows.chunks_exact(stride) {
+        if row[top_k] != shared {
+            return None;
+        }
+        for &id in &row[..top_k] {
+            *wanted.get_mut(id as usize)? = true;
+        }
+    }
+    let slots = fill(&wanted)?;
+    for row in rows.chunks_exact_mut(stride) {
+        for id in &mut row[..top_k] {
+            *id = *slots.get(*id as usize).filter(|&&s| s != u32::MAX)?;
+        }
+    }
+    Some(())
+}
+
 #[cfg(feature = "gpu")]
 #[allow(clippy::too_many_arguments)]
 fn forward_stream_device(
@@ -10559,6 +10635,17 @@ fn forward_stream_device(
     if stream_dts {
         q4::dts_stream_line(None);
     }
+    // With F_NOCACHE every unnecessary admission means an actual disk read.
+    // A single prompt frame can keep its rows live and route before admission.
+    // Larger prompts amortize the full-bank upload across their frames.
+    // On M4 the extra readback stops paying for itself as picks approach
+    // the whole bank. Count body rows only (the head and tail run separately).
+    let selective = ntok <= 128 && frames.len() == 1 && slots.is_none() && !gu_q2
+        && (g.n_experts, g.hidden, g.inter) == (256, 2048, 512)
+        && state.gpu_pool.as_ref().is_some_and(|a| a.pin.is_empty() && a.store.as_ref().is_some_and(|s| s.is_nocache()))
+        && q4::can_split_route()
+        && std::env::var("CMF_QWEN_STREAM_SPARSE").as_deref() != Ok("0");
+    let identity: Vec<u32> = if selective { (0..g.n_experts as u32).collect() } else { Vec::new() };
     let fill_n0 = FILL_N.load(std::sync::atomic::Ordering::Relaxed);
     let mut prev: Option<wgpu::SubmissionIndex> = None;
     let mut failed: Option<&'static str> = None;
@@ -10576,11 +10663,25 @@ fn forward_stream_device(
         let arena = state.gpu_pool.as_mut().unwrap();
         arena.hold_layers = [None, None];
         let ta = Instant::now();
-        let Some((remap, shared_slot)) = arena.ensure_layer(&model, pl, &layer.expert_ids, layer.shared_ids) else {
+        // While free slots remain, this layer's uploads normally survive:
+        // keep overlapping them with the GPU instead of waiting for picks.
+        let split = selective && f + 1 < n && arena.free.len() < g.n_experts;
+        let full;
+        let (remap, shared_slot) = if split {
+            // Shared experts are pinned at device setup. The routed slots
+            // need not exist until this frame has its picks.
+            let Some(&shared) = arena.shared_slot.get(pl).filter(|&&s| s != u32::MAX) else {
+                failed = Some("missing pinned shared expert");
+                break;
+            };
+            (identity.as_slice(), shared)
+        } else if let Some((map, shared)) = arena.ensure_layer(&model, pl, &layer.expert_ids, layer.shared_ids, None) {
+            full = map;
+            (full.as_slice(), shared)
+        } else {
             failed = Some("the arena cannot hold a layer's experts");
             break;
         };
-        let mut uploads = arena.take_uploads();
         if f + 1 < n
             && std::env::var("CMF_QWEN_LOOKAHEAD").as_deref() == Ok("1")
             && let Some(store) = arena.store.as_ref()
@@ -10619,7 +10720,7 @@ fn forward_stream_device(
             if dts {
                 q4::dts_reset();
             }
-            if !dev.stream_swap(&mut enc, &g, k, nt, false, f > 0) {
+            if (!selective || f == 0) && !dev.stream_swap(&mut enc, &g, k, nt, false, f > 0) {
                 failed = Some("bank");
                 break 'layers;
             }
@@ -10638,23 +10739,42 @@ fn forward_stream_device(
                 }
                 inject_layer = false;
             }
-            if q4::encode_layer(&mut enc, dev, &model, &g, &w, f, pos0 + a, nt, inv_freq, &remap, shared_slot, ple, inject_layer, false)
-                .is_none()
-            {
+            let blocked_before = t_admit + t_wait;
+            let mut admit = |ids: &mut [u32], waited: Duration| {
+                t_wait += waited;
+                waits += 1;
+                quick_waits += usize::from(waited < Duration::from_micros(300));
+                remap_stream_winners(ids, g.top_k, g.n_experts, shared_slot, |wanted| {
+                    let t = Instant::now();
+                    let (map, shared) = arena.ensure_layer(&model, pl, &layer.expert_ids, layer.shared_ids, Some(wanted))?;
+                    t_admit += t.elapsed();
+                    (shared == shared_slot).then_some(map)
+                })
+            };
+            if q4::encode_layer_with_admission(
+                &mut enc, dev, &model, &g, &w, f, pos0 + a, nt, inv_freq, remap, shared_slot, ple, inject_layer, false,
+                if split { Some(&mut admit) } else { None },
+            ).is_none() {
                 failed = Some("layer frame declined");
                 break 'layers;
             }
             // the next layer adds this MoE output itself (`inject_prev`)
             dev.clear_pending();
             dev.route_cap_copy(&mut enc, &g, ((f * frames.len() + k) * q4::TROWS * cs) as u64, nt);
-            dev.stream_swap(&mut enc, &g, k, nt, true, true);
+            // No intervening frame overwrites hyper, MO or the injection
+            // weights. Save the final state for the MTP head's fill pass.
+            if (!selective || f + 1 == n) && !dev.stream_swap(&mut enc, &g, k, nt, true, true) {
+                failed = Some("bank");
+                break 'layers;
+            }
             if dts {
                 q4::dts_flush(&mut enc);
             }
             let cb = q4::finish_frame(enc);
-            t_enc += te.elapsed();
+            t_enc += te.elapsed().saturating_sub(t_admit + t_wait - blocked_before);
             let ts = Instant::now();
-            let Some(idx) = q4::submit_indexed(uploads.take(), cb) else {
+            let uploads = if k == 0 { arena.take_uploads() } else { None };
+            let Some(idx) = q4::submit_indexed(uploads, cb) else {
                 failed = Some("submit");
                 break 'layers;
             };
@@ -10668,8 +10788,11 @@ fn forward_stream_device(
                 }
                 q4::dts_take();
             }
+            // A selective frame has already waited for the earlier layer
+            // when reading this one's routes. Only the last submit remains.
             if k + 1 == frames.len()
                 && let Some(p) = prev.replace(idx)
+                && !split
             {
                 if lag_ms > 0 {
                     std::thread::sleep(Duration::from_millis(lag_ms));
@@ -12725,6 +12848,67 @@ fn spec_round_card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn transient_sweep_keeps_slot_order_for_every_mask() {
+        let ids = [3, 0, 4, 2];
+        let order = [21, 47, 8, 29];
+        for mask in 0..32 {
+            let wanted: Vec<_> = (0..5).map(|i| mask & (1 << i) != 0).collect();
+            for missing in 0..=5 {
+                let mut slots = [47, 17, 29, 21, 8];
+                let mut jobs = std::array::from_fn::<_, 4, _>(|i| (order[i], ids[i]));
+                let first = jobs.len().saturating_sub(missing);
+                let keep = first + compact_sweep(&mut jobs[first..], &wanted, &mut slots);
+                assert_eq!(slots[1], 17);
+                assert_eq!(keep, first + ids[first..].iter().filter(|&&i| wanted[i]).count());
+                for (pos, &i) in ids.iter().enumerate() {
+                    if pos < first {
+                        assert_eq!(jobs[pos], (order[pos], i));
+                        assert_eq!(slots[i], order[pos] as u32);
+                    } else if wanted[i] {
+                        assert!(jobs[first..keep].contains(&(slots[i] as usize, i)));
+                    } else {
+                        assert_eq!(slots[i], u32::MAX);
+                    }
+                }
+                // victim() empties free before it pops the sweep window.
+                let mut free: Vec<_> = jobs[keep..].iter().map(|j| j.0).collect();
+                let mut sweep: Vec<_> = jobs[..keep].iter().map(|j| j.0).collect();
+                for &slot in order.iter().rev().take(missing) {
+                    assert_eq!(free.pop().or_else(|| sweep.pop()), Some(slot));
+                }
+                assert!(free.is_empty());
+                assert_eq!(sweep, order[..first]);
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn stream_winners_preserve_ranks_and_shared_slot() {
+        // Three rows, repeated IDs, shared slot numerically equal to an ID.
+        let mut rows = [3, 1, 1, 1, 3, 1, 4, 3, 1];
+        let result = remap_stream_winners(&mut rows, 2, 5, 1, |wanted| {
+            assert_eq!(wanted, [false, true, false, true, true]);
+            Some(vec![u32::MAX, 43, u32::MAX, 18, 7])
+        });
+        assert_eq!(result, Some(()));
+        assert_eq!(rows, [18, 43, 1, 43, 18, 1, 7, 18, 1]);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn stream_winners_reject_incomplete_rows_and_missing_experts() {
+        for row in [vec![], vec![2, 1], vec![0, 1, 9], vec![0, 3, 7], vec![u32::MAX, 1, 7]] {
+            let mut row = row;
+            assert!(remap_stream_winners(&mut row, 2, 3, 7, |_| panic!("invalid row admitted")).is_none());
+        }
+        for map in [None, Some(vec![4]), Some(vec![4, u32::MAX, 5])] {
+            assert!(remap_stream_winners(&mut [0, 1, 7], 2, 3, 7, |_| map).is_none());
+        }
+    }
 
     /// Two drafts drawn at 0.4 of the temperature and the rule that leaves the second one out: the token after the first
     /// comes as often as the model's own shares say, whatever the rule.

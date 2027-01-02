@@ -14717,6 +14717,38 @@ pub(crate) fn encode_layer(
     inject_prev: bool,
     snapshot: bool,
 ) -> Option<LayerOut> {
+    encode_layer_with_admission(
+        enc, dev, model, g, w, li, pos0, nt, inv_freq, remap, shared_slot, ple_rows, inject_prev, snapshot, None,
+    )
+}
+
+/// Streaming an oversized file on Apple silicon: only the regular wgpu path can
+/// split a frame here. Native Metal 4 and timing probes own their encoders.
+pub(crate) fn can_split_route() -> bool {
+    cfg!(target_os = "macos") && apple_metal() && ctx().is_some_and(|c| !super::metal4::active(c))
+        && !ts_probe() && !skip("route") && !skip("experts")
+}
+
+/// With an identity remap the router writes expert IDs instead of slots. Allow
+/// the streamed prompt to fill just those slots before the expert dispatches.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_layer_with_admission(
+    enc: &mut wgpu::CommandEncoder,
+    dev: &mut Dev,
+    model: &Arc<CmfModel>,
+    g: &Geom,
+    w: &LayerW,
+    li: usize,
+    pos0: usize,
+    nt: usize,
+    inv_freq: &[f32],
+    remap: &[u32],
+    shared_slot: u32,
+    ple_rows: &[Vec<f32>],
+    inject_prev: bool,
+    snapshot: bool,
+    admit: Option<&mut dyn FnMut(&mut [u32], std::time::Duration) -> Option<()>>,
+) -> Option<LayerOut> {
     let c = ctx()?;
     let p = pipes(c)?;
     let uid = dev.uid;
@@ -16729,7 +16761,9 @@ pub(crate) fn encode_layer(
     let slots = g.top_k + 1;
     let logits = tbuf(c, T_LOGITS, g.n_experts * 4, false);
     let forced = tbuf_exact(c, T_FORCED, slots * 4, false);
-    let msel = tbuf_exact(c, T_MSEL, slots * 4, false);
+    // Usage must also allow writes on the first (non-streamed) frame:
+    // the buffer cache is keyed by tag and size, not by COPY_DST.
+    let msel = tbuf_exact(c, T_MSEL, slots * 4, cfg!(target_os = "macos"));
     let mwt = tbuf_exact(c, T_MWT, slots * 4, false);
     let mcnt = tbuf_exact(c, T_MCNT, 16, false);
     let mact = tbuf_exact(c, T_MACT, slots * g.inter * 4, false);
@@ -16845,6 +16879,20 @@ pub(crate) fn encode_layer(
     if let Some(pass) = pass_opt.as_mut() {
         ts_pass(pass, 6);
         capture_rows(c, pass, d.phys(li), nt, &x2, hs, &logits, es(g.n_experts * 4), hidden, g.n_experts);
+    }
+    if let Some(admit) = admit {
+        // One fence per layer, not per token. Keep the activations, router
+        // scores, softmax weights and shared gate on device. submit_readback
+        // rounds each part up to 16 bytes; padding is not another selection.
+        drop(pass_opt.take());
+        let route = std::mem::replace(enc, new_encoder("qwen4-stream-experts")?);
+        let bytes = nt * slots * 4;
+        let started = std::time::Instant::now();
+        let raw = submit_readback(route, &[(&msel, bytes as u64)])?;
+        let waited = started.elapsed();
+        let mut ids = bytemuck::pod_collect_to_vec::<u8, u32>(raw.get(..bytes)?);
+        admit(&mut ids, waited)?;
+        c.queue.write_buffer(&msel, 0, bytemuck::cast_slice(&ids));
     }
     if !skip("experts") {
         let moe_nw = nt * slots;
@@ -18926,9 +18974,19 @@ pub(crate) fn upload_expert_parts(
         (&b.down[seg], (local * b.d_len) as u64),
     ];
     for (part, (buf, off)) in parts.iter().zip(dst) {
-        if !st.is_some_and(|s| s.put(buf, off, part)) {
-            c.queue.write_buffer(buf, off, part);
+        if st.is_some_and(|s| s.put(buf, off, part)) {
+            continue;
         }
+        // On Metal, let admission workers copy different experts in parallel
+        // instead of copying under the queue's write_buffer lock.
+        #[cfg(target_os = "macos")]
+        if let Some(mut view) = std::num::NonZeroU64::new(part.len() as u64)
+            .and_then(|n| c.queue.write_buffer_with(buf, off, n))
+        {
+            view.copy_from_slice(part);
+            continue;
+        }
+        c.queue.write_buffer(buf, off, part);
     }
     true
 }
