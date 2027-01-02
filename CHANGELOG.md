@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.86] — 2027-01-02
+
+### Performance
+- Qwen4 on Apple silicon: when expert weights exceed unified memory, avoid reading
+  unused expert slots that the next layer will overwrite. Preserve the cache entries
+  needed by the prompt tail, the order of expert contributions and the MTP state.
+- Speed up long prompts on Metal with a dedicated attention kernel for groups of
+  eight 256-channel query heads, vectorized Q4TP loads and less padding work.
+- Overlap uncached expert reads with resident expert computation during generation.
+  Read adjacent gate and up weights together on macOS. No model conversion required.
+- On an Apple M4 with 24 GiB and Qwen4-35B-A3B Obliterated Q4TP, a 2,204-token
+  request with 128 output tokens took 23.13 s instead of 36.14 s **compared with
+  the short-prompt optimization alone**. See the [two-stage measurements](docs/research/QWEN4_M4.ru.md)
+  and [raw timings](docs/research/QWEN4_M4_LONG.csv) for baselines and limitations.
+
 ## [0.9.85] — 2027-01-02
 
 ### Performance
